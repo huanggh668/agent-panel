@@ -52,6 +52,19 @@ export function TopBar(p: TopBarProps): JSX.Element {
     }
   }, [themeOpen])
 
+  // 打开主题弹层后把焦点移到当前激活选项（找不到则第一个），不滚动页面
+  useEffect(() => {
+    if (!themeOpen) return
+    const rafId = window.requestAnimationFrame(() => {
+      const root = pickerRef.current
+      if (!root) return
+      const active = root.querySelector<HTMLButtonElement>('.theme-option[aria-pressed="true"]')
+      const first = root.querySelector<HTMLButtonElement>('.theme-option')
+      ;(active ?? first)?.focus({ preventScroll: true })
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [themeOpen])
+
   const pickTheme = (id: ThemeId): void => {
     p.onThemeChange(id)
     setThemeOpen(false)
@@ -104,7 +117,16 @@ export function TopBar(p: TopBarProps): JSX.Element {
           ✦
         </button>
         {themeOpen && (
-          <div className="theme-menu" role="dialog" aria-label={`选择主题（当前：${currentTheme.name}）`}>
+          <div
+            className="theme-menu"
+            role="dialog"
+            aria-label={`选择主题（当前：${currentTheme.name}）`}
+            onBlur={(e) => {
+              const next = e.relatedTarget
+              if (next instanceof Node && pickerRef.current?.contains(next)) return
+              setThemeOpen(false)
+            }}
+          >
             <div className="theme-menu-head">
               <span className="theme-menu-title">主题外观</span>
               <span className="theme-menu-sub">{THEMES.length} 套配色</span>

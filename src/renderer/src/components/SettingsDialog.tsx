@@ -117,11 +117,15 @@ export const SettingsDialog = memo(function SettingsDialog({
     }
   }, [])
 
-  // 主题下拉未被用户触碰时跟随外部 settings 更新，避免旧 draft 覆盖 TopBar 刚保存但尚未回包的主题
+  // 主题下拉跟随外部 settings 更新，避免旧 draft 覆盖 TopBar 刚保存但尚未回包的主题；
+  // 用户主动选了不同主题时保持 draft，直到双方重新一致（如保存成功回写或手动选回）。
   useEffect(() => {
-    if (themeTouchedRef.current) return
-    setDraft((d) => (d.theme === settings.theme ? d : { ...d, theme: settings.theme }))
-  }, [settings.theme])
+    if (draft.theme === settings.theme) {
+      themeTouchedRef.current = false
+      return
+    }
+    if (!themeTouchedRef.current) setDraft((d) => ({ ...d, theme: settings.theme }))
+  }, [settings.theme, draft.theme])
 
   useEffect(
     () =>
@@ -782,7 +786,7 @@ export const SettingsDialog = memo(function SettingsDialog({
                 onChange={(e) => {
                   const value = e.target.value
                   if (isThemeId(value)) {
-                    themeTouchedRef.current = true
+                    themeTouchedRef.current = value !== settings.theme
                     setDraft((d) => ({ ...d, theme: value }))
                   }
                 }}

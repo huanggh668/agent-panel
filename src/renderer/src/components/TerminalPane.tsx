@@ -10,7 +10,8 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
   const palette = useThemePalette()
 
   useEffect(() => {
-    if (!ref.current) return
+    const host = ref.current
+    if (!host) return
     const term = new Terminal({
       fontSize: 12,
       fontFamily: 'Consolas, "Cascadia Mono", "Courier New", monospace',
@@ -22,11 +23,17 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
     termRef.current = term
     const fit = new FitAddon()
     term.loadAddon(fit)
-    term.open(ref.current)
+    term.open(host)
+    let onHiddenMouseDown: ((e: MouseEvent) => void) | null = null
     if (!interactive) {
-      // 宫格预览不可交互：隐藏 textarea 不应进入 Tab 焦点序列，否则卡片会成为键盘陷阱
-      const helperTextarea = ref.current.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')
+      // 宫格预览不可交互：隐藏 textarea 不应进入 Tab 焦点序列，也不应被 mousedown 聚焦
+      const helperTextarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')
       if (helperTextarea) helperTextarea.tabIndex = -1
+      // 仅阻止默认聚焦，不阻止冒泡，保证卡片 onClick 仍可打开会话
+      onHiddenMouseDown = (e: MouseEvent): void => {
+        e.preventDefault()
+      }
+      host.addEventListener('mousedown', onHiddenMouseDown, true)
     }
     const doFit = (): void => {
       try {
@@ -60,7 +67,7 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
       doFit()
       syncResize()
     })
-    ro.observe(ref.current)
+    ro.observe(host)
     const inputSub = interactive ? term.onData((d) => window.panel.writeTerminal(taskId, d)) : null
 
     // 历史返回前先缓冲实时增量，避免实时数据被晚到的历史插到前面
@@ -91,6 +98,7 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
 
     return () => {
       disposed = true
+      if (onHiddenMouseDown) host.removeEventListener('mousedown', onHiddenMouseDown, true)
       if (rafId !== null) window.cancelAnimationFrame(rafId)
       off()
       inputSub?.dispose()

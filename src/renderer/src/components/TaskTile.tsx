@@ -31,7 +31,8 @@ export function TaskTile({
         : task.status === 'running'
           ? 'tile-running'
           : ''
-  const ariaLabel = `${task.title}，${meta.label}，${task.agent}${total > 0 ? `，清单 ${done}/${total}` : ''}`
+  const errorDetail = task.errorMessage && task.errorMessage !== action ? `，错误 ${task.errorMessage}` : ''
+  const ariaLabel = `${task.title}，${meta.label}，${task.agent}，provider ${provider}${model ? `，model ${model}` : ''}，耗时 ${elapsed}${action ? `，${action}` : ''}${errorDetail}，${usageText}${total > 0 ? `，清单 ${done}/${total}` : ''}`
 
   return (
     <div

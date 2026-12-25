@@ -28,7 +28,8 @@ export default function App(): JSX.Element {
   const settingsTheme = settings?.theme
   const [themeId, setThemeId] = useState<ThemeId>(() => normalizeTheme(settings?.theme))
   const requestedThemeRef = useRef<ThemeId | null>(null)
-  const lastSentThemeRef = useRef<ThemeId | null>(null)
+  const requestSeqRef = useRef(0)
+  const lastSentRef = useRef<{ id: ThemeId; seq: number } | null>(null)
   const latestSettingsRef = useRef(settings)
   latestSettingsRef.current = settings
 
@@ -37,30 +38,35 @@ export default function App(): JSX.Element {
     return () => clearInterval(t)
   }, [])
 
+  // 主题持久化不变式：
+  // 1) requestedThemeRef 仅表示"最新一次用户点击意图"，由 handleThemeChange 写入；
+  // 2) 只有最新请求（seq === requestSeqRef.current）的回包/失败才结算意图并清空 lastSentRef；
+  //    更早请求的迟到回包一律忽略，避免 B→C→B 时旧回包提前清空或回写主题；
+  // 3) settings-changed 事件不结算意图（可能来自较早请求）；仅当意图尚未发出时补发。
   const persistTheme = useCallback((id: ThemeId): void => {
     const cur = latestSettingsRef.current
     if (!cur) return
-    lastSentThemeRef.current = id
+    const seq = ++requestSeqRef.current
+    lastSentRef.current = { id, seq }
     void window.panel
       .saveSettings({ ...cur, theme: id })
       .then((saved) => {
-        if (requestedThemeRef.current === id && saved?.theme === id) {
-          requestedThemeRef.current = null
-          lastSentThemeRef.current = null
-          setThemeId(id)
-        }
+        if (seq !== requestSeqRef.current) return
+        requestedThemeRef.current = null
+        lastSentRef.current = null
+        // 主进程按 settings-changed 回写；若回包缺失或主题被规范化成别的值，则回退到已持久化的主题
+        setThemeId(saved?.theme === id ? id : normalizeTheme(latestSettingsRef.current?.theme))
       })
       .catch(() => {
-        if (requestedThemeRef.current === id) {
-          requestedThemeRef.current = null
-          lastSentThemeRef.current = null
-          setThemeId(normalizeTheme(latestSettingsRef.current?.theme))
-        }
+        if (seq !== requestSeqRef.current) return
+        requestedThemeRef.current = null
+        lastSentRef.current = null
+        setThemeId(normalizeTheme(latestSettingsRef.current?.theme))
       })
   }, [])
 
   // 设置从主进程加载/其他窗口保存时同步主题：
-  // 有未确认的本地意图时忽略旧回调，并在需要时补发该意图；失败已在 persistTheme 中回退。
+  // 存在未决意图时不因 settings-changed 清空（可能是旧请求的迟到事件），仅在意图尚未发出时补发。
   useEffect(() => {
     const cur = latestSettingsRef.current
     if (!cur) return
@@ -70,13 +76,8 @@ export default function App(): JSX.Element {
       setThemeId(t)
       return
     }
-    if (t === target) {
-      requestedThemeRef.current = null
-      lastSentThemeRef.current = null
-      setThemeId(t)
-      return
-    }
-    if (lastSentThemeRef.current !== target) persistTheme(target)
+    const last = lastSentRef.current
+    if (last === null || last.id !== target) persistTheme(target)
   }, [settingsTheme, persistTheme])
 
   useEffect(() => {
@@ -86,6 +87,10 @@ export default function App(): JSX.Element {
   const themePalette = useMemo(() => getTheme(themeId), [themeId])
   const handleThemeChange = useCallback(
     (id: ThemeId): void => {
+      const cur = latestSettingsRef.current
+      if (!cur) return
+      // 已生效主题重复点击：不产生无意义的保存请求；有未决意图时仍需发出最新意图
+      if (requestedThemeRef.current === null && id === normalizeTheme(cur.theme)) return
       requestedThemeRef.current = id
       setThemeId(id)
       persistTheme(id)

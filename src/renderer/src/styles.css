@@ -215,8 +215,7 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
   background: var(--primary);
   border-color: var(--primary-border);
   color: var(--primary-text);
-  filter: brightness(1.1);
-  box-shadow: 0 4px 16px var(--glow);
+  box-shadow: 0 4px 18px var(--glow), 0 0 0 1px var(--primary-border);
 }
 .btn.danger { border-color: var(--danger-border); color: var(--danger-text); }
 .btn.danger:hover:not(:disabled) {
