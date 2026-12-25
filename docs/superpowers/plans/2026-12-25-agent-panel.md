@@ -3676,8 +3676,10 @@ function hmacBase64(key: string, data: string): string {
 export function buildDingtalkRequest(cfg: WebhookConfig, msg: WebhookMessage, nowSec: number): { url: string; body: Record<string, unknown> } {
   let url = cfg.url
   if (cfg.secret) {
-    const sign = encodeURIComponent(hmacBase64(cfg.secret, `${nowSec}\n${cfg.secret}`))
-    url += `${url.includes('?') ? '&' : '?'}timestamp=${nowSec}&sign=${sign}`
+    // 钉钉规范：timestamp 为毫秒级，待签串 `${timestampMs}\n${secret}`
+    const tsMs = nowSec * 1000
+    const sign = encodeURIComponent(hmacBase64(cfg.secret, `${tsMs}\n${cfg.secret}`))
+    url += `${url.includes('?') ? '&' : '?'}timestamp=${tsMs}&sign=${sign}`
   }
   return { url, body: { msgtype: 'markdown', markdown: { title: msg.title, text: `### ${msg.title}\n\n${msg.body}` } } }
 }
@@ -3841,7 +3843,7 @@ export class AlertService {
 }
 ```
 
-> 实现修订（质量审查后）：`sendWebhook` 要求响应体为 JSON 对象且业务码 `errcode ?? code ?? StatusCode` 明确为 0 才判成功（空/非 JSON 响应返回 `响应无法解析`）；错误消息兼容 `errmsg/msg/StatusMessage` 并脱敏（去 URL 查询串）限长；`deps` 支持 `sleep` 与 `requestTimeoutMs`（默认 10s，`AbortSignal.timeout`）；仅网络异常、HTTP 408/429/5xx 重试，4xx 与业务错误码立即失败；非法 `type` 返回 `不支持的 Webhook 类型`。`AlertService.raise` 先 `insertAlert` 成功再写去重键，渠道/webhook 配置缺失回退默认值，异步 webhook 链统一隔离异常并在失败/reject 时也写回 deliveries 与刷新托盘。测试注入 no-op sleep，alerts 用例总耗时 < 1s。
+> 实现修订（质量审查后）：`sendWebhook` 要求响应体为 JSON 对象且业务码 `errcode ?? code ?? StatusCode` 明确为 0 才判成功（空/非 JSON 响应返回 `响应无法解析`；业务码仅接受数字或纯整数字符串）；**钉钉加签 timestamp 使用毫秒（`nowSec * 1000`）**，飞书保持秒级；错误消息兼容 `errmsg/msg/StatusMessage` 并脱敏（去 URL 查询串）限长；`deps` 支持 `sleep` 与 `requestTimeoutMs`（默认 10s，`AbortSignal.timeout`）；仅网络异常、HTTP 408/429/5xx 重试，4xx 与业务错误码立即失败；非法 `type` 返回 `不支持的 Webhook 类型`。`AlertService.raise` 先 `insertAlert` 成功再写去重键，规则/渠道/webhook 配置缺失按字段回退默认值，异步 webhook 链统一隔离异常并在失败/reject 时也写回 deliveries 与刷新托盘。测试注入 no-op sleep，alerts 用例总耗时 < 1s。
 
 - [ ] **步骤 4：运行测试验证通过**
 
