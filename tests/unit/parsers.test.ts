@@ -400,6 +400,54 @@ describe('LogTailer', () => {
     tailer.poll()
     expect(lines).toEqual(['a', 'b', 'a', 'b'])
   })
+
+  it('多字节 UTF-8 字符跨 poll 边界时不输出损坏文本', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    const text = Buffer.from('中文', 'utf8')
+    fs.writeFileSync(file, text.subarray(0, 2))
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    tailer.poll()
+    expect(lines).toEqual([])
+
+    fs.appendFileSync(file, Buffer.concat([text.subarray(2), Buffer.from('\n', 'utf8')]))
+    tailer.poll()
+    expect(lines).toEqual(['中文'])
+  })
+
+  it('多字节 UTF-8 字符跨块边界时所有行完整无 U+FFFD', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    const expected = ['第一行中文', '第二行测试', 'abc中文def', '末尾汉字']
+    fs.writeFileSync(file, `${expected.join('\n')}\n`, 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l), 4)
+
+    tailer.poll()
+    expect(lines).toEqual(expected)
+    expect(lines.some((l) => l.includes('\uFFFD'))).toBe(false)
+  })
+
+  it('大文件按小分块读取时所有行完整且不重复', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    const expected: string[] = []
+    for (let i = 0; i < 500; i++) {
+      expected.push(i % 50 === 0 ? `long-${i}-${'x'.repeat(100)}` : `line-${i}-中文`)
+    }
+    fs.writeFileSync(file, `${expected.join('\n')}\n`, 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l), 16)
+
+    tailer.poll()
+    expect(lines).toEqual(expected)
+    expect(lines.some((l) => l.includes('\uFFFD'))).toBe(false)
+
+    tailer.poll()
+    expect(lines).toEqual(expected)
+  })
 })
 
 describe('transcriptLocator', () => {
