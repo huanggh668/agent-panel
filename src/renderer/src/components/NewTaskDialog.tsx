@@ -28,9 +28,18 @@ export function NewTaskDialog({
   const [refreshing, setRefreshing] = useState(false)
   // 用户手动修改过工作目录后，settings 晚到或变化时不再覆盖
   const workdirTouchedRef = useRef(false)
+  // 弹窗被强制关闭卸载后，在途的异步续体不得再调用 onCreated 或 setState
+  const mountedRef = useRef(true)
 
   const list = (providers?.providers ?? []).filter((p) => p.appType === agent)
   const recentWorkdirs = settings?.recentWorkdirs ?? []
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     const nextList = (providers?.providers ?? []).filter((p) => p.appType === agent)
@@ -85,11 +94,11 @@ export function NewTaskDialog({
           runNow
         }))
       )
-      onCreated()
+      if (mountedRef.current) onCreated()
     } catch (e) {
-      setError(formatIpcError(e))
+      if (mountedRef.current) setError(formatIpcError(e))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
@@ -129,9 +138,9 @@ export function NewTaskDialog({
                 try {
                   await window.panel.refreshProviders()
                 } catch (e) {
-                  setError(formatIpcError(e))
+                  if (mountedRef.current) setError(formatIpcError(e))
                 } finally {
-                  setRefreshing(false)
+                  if (mountedRef.current) setRefreshing(false)
                 }
               }}
             >
@@ -196,13 +205,13 @@ export function NewTaskDialog({
               onClick={async () => {
                 try {
                   const d = await window.panel.pickDirectory()
-                  if (d) {
+                  if (d && mountedRef.current) {
                     workdirTouchedRef.current = true
                     setWorkdir(d)
                     setError(null)
                   }
                 } catch (e) {
-                  setError(formatIpcError(e))
+                  if (mountedRef.current) setError(formatIpcError(e))
                 }
               }}
             >

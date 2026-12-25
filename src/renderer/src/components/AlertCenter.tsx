@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type { Alert, AlertType } from '../../../shared/types'
 import { formatIpcError, isImeComposing } from '../utils'
 
@@ -10,7 +10,7 @@ const TYPE_LABELS: Record<AlertType, string> = {
   completed: '任务完成'
 }
 
-export function AlertCenter({
+export const AlertCenter = memo(function AlertCenter({
   alerts,
   onClose,
   onOpenTask
@@ -21,6 +21,9 @@ export function AlertCenter({
 }): JSX.Element {
   const [error, setError] = useState<string | null>(null)
   const [markingAll, setMarkingAll] = useState(false)
+  const [readingIds, setReadingIds] = useState<Set<number>>(() => new Set())
+  // 同步记录在途标记请求，避免同一 tick 内的重复点击绕过 state 守卫
+  const readingRef = useRef<Set<number>>(new Set())
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -35,11 +38,17 @@ export function AlertCenter({
   const allRead = alerts.every((a) => a.read)
 
   const markRead = async (id: number): Promise<void> => {
+    if (readingRef.current.has(id)) return
+    readingRef.current.add(id)
+    setReadingIds(new Set(readingRef.current))
     setError(null)
     try {
       await window.panel.markAlertRead(id)
     } catch (e) {
       setError(formatIpcError(e))
+    } finally {
+      readingRef.current.delete(id)
+      setReadingIds(new Set(readingRef.current))
     }
   }
 
@@ -89,17 +98,15 @@ export function AlertCenter({
               </div>
               <div className="dim">{new Date(a.ts).toLocaleString()}</div>
             </div>
-            <button
-              className="btn"
-              onClick={() => {
-                onOpenTask(a.taskId)
-                onClose()
-              }}
-            >
+            <button className="btn" onClick={() => onOpenTask(a.taskId)}>
               查看
             </button>
             {!a.read && (
-              <button className="btn" onClick={() => void markRead(a.id)}>
+              <button
+                className="btn"
+                disabled={readingIds.has(a.id)}
+                onClick={() => void markRead(a.id)}
+              >
                 已读
               </button>
             )}
@@ -113,4 +120,4 @@ export function AlertCenter({
       </div>
     </div>
   )
-}
+})

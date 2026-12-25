@@ -55,6 +55,18 @@ export function elapsedLabel(view: TaskView, now: number): string {
   return view.task.startedAt == null ? '—' : fmtDuration(taskElapsed(view, now))
 }
 
+/**
+ * 解析数值输入框的字符串并在 [min, max] 内夹紧取整。
+ * 空白、非法或非有限数值返回 null（由调用方提示用户），不静默替换成边界值。
+ */
+export function parseClampedInt(raw: string, min: number, max: number): number | null {
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  const n = Number(trimmed)
+  if (!Number.isFinite(n)) return null
+  return Math.min(max, Math.max(min, Math.round(n)))
+}
+
 /** 去掉 Electron IPC 包装前缀，提取可直接展示给用户的错误消息。 */
 export function formatIpcError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err)

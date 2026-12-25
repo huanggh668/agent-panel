@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type {
   AgentKind,
   AlertChannel,
@@ -8,7 +8,7 @@ import type {
   ProviderSnapshot,
   VersionInfo
 } from '../../../shared/types'
-import { formatIpcError, isImeComposing } from '../utils'
+import { formatIpcError, isImeComposing, parseClampedInt } from '../utils'
 
 const ALERT_TYPES: { key: AlertType; label: string }[] = [
   { key: 'interrupted', label: '异常中断（强）' },
@@ -33,6 +33,7 @@ const MAX_CONCURRENT = { min: 1, max: 20 }
 const MAX_WEBHOOK_URL_LENGTH = 2048
 const MAX_WEBHOOK_SECRET_LENGTH = 512
 const MAX_UPGRADE_OUTPUT = 20_000
+const WEBHOOK_URL_ERROR = 'Webhook URL 无效，请填写 http(s):// 开头的完整地址'
 
 type Tab = 'alerts' | 'queue' | 'models' | 'versions' | 'integrations' | 'general'
 
@@ -41,9 +42,17 @@ interface Feedback {
   text: string
 }
 
-function clampIntLocal(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min
-  return Math.min(max, Math.max(min, Math.round(value)))
+type NumField = 'waiting' | 'stuck' | 'dedupe' | 'max'
+
+type NumInput = Record<NumField, string>
+
+const NUM_FIELD_KEYS: NumField[] = ['waiting', 'stuck', 'dedupe', 'max']
+
+const NUM_FIELD_META: Record<NumField, { label: string; min: number; max: number }> = {
+  waiting: { label: '等待确认超时', ...WAITING_PERMISSION_MINUTES },
+  stuck: { label: '疑似卡住', ...STUCK_MINUTES },
+  dedupe: { label: '去重窗口', ...DEDUPE_MINUTES },
+  max: { label: '并发上限', ...MAX_CONCURRENT }
 }
 
 function parseWebhookType(value: string): AppSettings['webhook']['type'] {
@@ -51,10 +60,16 @@ function parseWebhookType(value: string): AppSettings['webhook']['type'] {
 }
 
 function isValidWebhookUrl(url: string): boolean {
-  return /^https?:\/\//i.test(url)
+  if (url.length > MAX_WEBHOOK_URL_LENGTH) return false
+  try {
+    const parsed = new URL(url)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
+  } catch {
+    return false
+  }
 }
 
-export function SettingsDialog({
+export const SettingsDialog = memo(function SettingsDialog({
   settings,
   providers,
   versions,
@@ -71,6 +86,12 @@ export function SettingsDialog({
 }): JSX.Element {
   const [tab, setTab] = useState<Tab>('alerts')
   const [draft, setDraft] = useState<AppSettings>(settings)
+  const [numInput, setNumInput] = useState<NumInput>(() => ({
+    waiting: String(settings.alertRules.waitingPermissionMinutes),
+    stuck: String(settings.alertRules.stuckMinutes),
+    dedupe: String(settings.alertRules.dedupeMinutes),
+    max: String(settings.maxConcurrent)
+  }))
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<Feedback | null>(null)
@@ -79,23 +100,41 @@ export function SettingsDialog({
   const [upgradeOutput, setUpgradeOutput] = useState('')
   const [upgradeError, setUpgradeError] = useState<string | null>(null)
   const [modelMsg, setModelMsg] = useState<Feedback | null>(null)
-  const [defaultBusy, setDefaultBusy] = useState(false)
+  const [defaultBusy, setDefaultBusy] = useState<string | null>(null)
   const [refreshingProviders, setRefreshingProviders] = useState(false)
   const [checking, setChecking] = useState(false)
   const [versionMsg, setVersionMsg] = useState<Feedback | null>(null)
   const [revealError, setRevealError] = useState<string | null>(null)
 
+  const mountedRef = useRef(true)
+  // 本组件实例当前发起且仍在等待 upgradeAgent 返回的升级 agent
+  const activeAgentRef = useRef<AgentKind | null>(null)
+  const webhookSeqRef = useRef(0)
+  const upgradeOutputRef = useRef<HTMLDivElement | null>(null)
+
   const nodeUnavailable = appInfo !== null && !appInfo.nodeAvailable
   const providerList = providers?.providers ?? []
+  const busyBlockClose =
+    saving || upgrading !== null || defaultBusy !== null || refreshingProviders || checking || testingWebhook
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(
     () =>
       window.panel.onEvent((e) => {
         if (e.type === 'upgrade-output') {
+          if (activeAgentRef.current !== e.agent) return
           setUpgradeOutput((s) => (s + e.chunk).slice(-MAX_UPGRADE_OUTPUT))
         }
         if (e.type === 'upgrade-done') {
-          setUpgrading(null)
+          if (activeAgentRef.current !== e.agent) return
+          // 不在此处清除 upgrading：主进程在发出 upgrade-done 后仍需 checkAll，
+          // 只有 upgradeAgent Promise 返回才表示版本列表已刷新完成。
           if (e.ok) setUpgradeError(null)
           else setUpgradeError(e.error ?? '升级失败')
         }
@@ -104,24 +143,52 @@ export function SettingsDialog({
   )
 
   useEffect(() => {
+    const el = upgradeOutputRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [upgradeOutput])
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       if (isImeComposing({ isComposing: e.isComposing, keyCode: e.keyCode })) return
-      if (saving || upgrading !== null) return
+      if (busyBlockClose) return
       onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [saving, upgrading, onClose])
+  }, [busyBlockClose, onClose])
 
-  const updateRules = (
-    patch: Partial<
-      Pick<AppSettings['alertRules'], 'waitingPermissionMinutes' | 'stuckMinutes' | 'dedupeMinutes'>
-    >
-  ): void =>
-    setDraft((d) => ({ ...d, alertRules: { ...d.alertRules, ...patch } }))
+  const setNumField = (key: NumField, value: number): void => {
+    setDraft((d) => {
+      switch (key) {
+        case 'waiting':
+          return { ...d, alertRules: { ...d.alertRules, waitingPermissionMinutes: value } }
+        case 'stuck':
+          return { ...d, alertRules: { ...d.alertRules, stuckMinutes: value } }
+        case 'dedupe':
+          return { ...d, alertRules: { ...d.alertRules, dedupeMinutes: value } }
+        case 'max':
+          return { ...d, maxConcurrent: value }
+      }
+    })
+  }
+
+  const setNumInputField = (key: NumField, value: string): void => {
+    setNumInput((s) => ({ ...s, [key]: value }))
+  }
+
+  const blurNumField = (key: NumField): void => {
+    const meta = NUM_FIELD_META[key]
+    const parsed = parseClampedInt(numInput[key], meta.min, meta.max)
+    if (parsed === null) return
+    setNumInputField(key, String(parsed))
+    setNumField(key, parsed)
+  }
 
   const updateWebhook = (patch: Partial<AppSettings['webhook']>): void => {
+    // 编辑使在途的 webhook 测试结果失效
+    webhookSeqRef.current += 1
+    setTestingWebhook(false)
     setTestResult(null)
     setDraft((d) => ({ ...d, webhook: { ...d.webhook, ...patch } }))
   }
@@ -142,33 +209,43 @@ export function SettingsDialog({
     if (saving) return
     const webhookUrl = draft.webhook.url.trim()
     if (webhookUrl && !isValidWebhookUrl(webhookUrl)) {
-      setSaveError('Webhook URL 需以 http:// 或 https:// 开头')
+      setSaveError(WEBHOOK_URL_ERROR)
       return
+    }
+    const normalizedInputs: NumInput = { waiting: '', stuck: '', dedupe: '', max: '' }
+    const nums: Record<NumField, number> = { waiting: 0, stuck: 0, dedupe: 0, max: 0 }
+    for (const key of NUM_FIELD_KEYS) {
+      const meta = NUM_FIELD_META[key]
+      const n = parseClampedInt(numInput[key], meta.min, meta.max)
+      if (n === null) {
+        setSaveError(`请填写有效的数值：${meta.label}需为 ${meta.min}–${meta.max} 的整数`)
+        return
+      }
+      nums[key] = n
+      normalizedInputs[key] = String(n)
     }
     const payload: AppSettings = {
       ...draft,
-      maxConcurrent: clampIntLocal(draft.maxConcurrent, MAX_CONCURRENT.min, MAX_CONCURRENT.max),
+      maxConcurrent: nums.max,
       alertRules: {
         ...draft.alertRules,
-        waitingPermissionMinutes: clampIntLocal(
-          draft.alertRules.waitingPermissionMinutes,
-          WAITING_PERMISSION_MINUTES.min,
-          WAITING_PERMISSION_MINUTES.max
-        ),
-        stuckMinutes: clampIntLocal(draft.alertRules.stuckMinutes, STUCK_MINUTES.min, STUCK_MINUTES.max),
-        dedupeMinutes: clampIntLocal(draft.alertRules.dedupeMinutes, DEDUPE_MINUTES.min, DEDUPE_MINUTES.max)
+        waitingPermissionMinutes: nums.waiting,
+        stuckMinutes: nums.stuck,
+        dedupeMinutes: nums.dedupe
       },
       webhook: { ...draft.webhook, url: webhookUrl }
     }
+    setNumInput(normalizedInputs)
+    setDraft(payload)
     setSaveError(null)
     setSaving(true)
     try {
       const saved = await window.panel.saveSettings(payload)
-      onSaved(saved)
+      if (mountedRef.current) onSaved(saved)
     } catch (e) {
-      setSaveError(formatIpcError(e))
+      if (mountedRef.current) setSaveError(formatIpcError(e))
     } finally {
-      setSaving(false)
+      if (mountedRef.current) setSaving(false)
     }
   }
 
@@ -180,39 +257,53 @@ export function SettingsDialog({
       return
     }
     if (!isValidWebhookUrl(url)) {
-      setTestResult({ ok: false, text: 'Webhook URL 需以 http:// 或 https:// 开头' })
+      setTestResult({ ok: false, text: WEBHOOK_URL_ERROR })
       return
     }
+    const seq = ++webhookSeqRef.current
+    const cfg: AppSettings['webhook'] = { ...draft.webhook, url }
     setTestResult(null)
     setTestingWebhook(true)
     try {
-      const r = await window.panel.testWebhook({ ...draft.webhook, url })
+      const r = await window.panel.testWebhook(cfg)
+      if (!mountedRef.current || webhookSeqRef.current !== seq) return
       setTestResult(
         r.ok ? { ok: true, text: '发送成功' } : { ok: false, text: `发送失败：${r.error ?? '未知错误'}` }
       )
     } catch (e) {
+      if (!mountedRef.current || webhookSeqRef.current !== seq) return
       setTestResult({ ok: false, text: `发送失败：${formatIpcError(e)}` })
     } finally {
-      setTestingWebhook(false)
+      if (mountedRef.current && webhookSeqRef.current === seq) setTestingWebhook(false)
     }
   }
 
   const setDefault = async (agent: AgentKind, providerId: string): Promise<void> => {
-    if (defaultBusy) return
-    if (!window.confirm('“设为默认”会修改 cc-switch 与全局 ~/.claude / ~/.codex 配置，确定继续？')) return
+    if (defaultBusy !== null || providers?.fromCache) return
+    const provider = providerList.find((p) => p.id === providerId && p.appType === agent)
+    const name = provider?.name ?? providerId
+    const confirmText =
+      agent === 'claude'
+        ? `确定将 Claude 的默认配置设为「${name}」？\n将修改 cc-switch 与全局 ~/.claude/settings.json，原配置会自动备份。`
+        : `确定将 Codex 的默认配置设为「${name}」？\n将修改 cc-switch 与全局 ~/.codex 配置（config.toml / auth.json / 模型目录），原配置会自动备份。`
+    if (!window.confirm(confirmText)) return
     setModelMsg(null)
-    setDefaultBusy(true)
+    setDefaultBusy(`${agent}:${providerId}`)
     try {
       const r = await window.panel.setDefaultProvider(agent, providerId)
+      if (!mountedRef.current) return
       setModelMsg(
         r.ok
-          ? { ok: true, text: '已设为默认（原配置已备份）' }
+          ? {
+              ok: true,
+              text: r.backupDir ? `已设为默认（原配置已备份至 ${r.backupDir}）` : '已设为默认（原配置已备份）'
+            }
           : { ok: false, text: `失败：${r.error ?? '未知错误'}` }
       )
     } catch (e) {
-      setModelMsg({ ok: false, text: `失败：${formatIpcError(e)}` })
+      if (mountedRef.current) setModelMsg({ ok: false, text: `失败：${formatIpcError(e)}` })
     } finally {
-      setDefaultBusy(false)
+      if (mountedRef.current) setDefaultBusy(null)
     }
   }
 
@@ -223,42 +314,44 @@ export function SettingsDialog({
     try {
       await window.panel.refreshProviders()
     } catch (e) {
-      setModelMsg({ ok: false, text: `刷新失败：${formatIpcError(e)}` })
+      if (mountedRef.current) setModelMsg({ ok: false, text: `刷新失败：${formatIpcError(e)}` })
     } finally {
-      setRefreshingProviders(false)
+      if (mountedRef.current) setRefreshingProviders(false)
     }
   }
 
   const startUpgrade = async (agent: AgentKind): Promise<void> => {
-    if (upgrading !== null || nodeUnavailable) return
-    if (!window.confirm('升级会执行 npm i -g @latest，仅对新会话生效。确定升级？')) return
+    if (upgrading !== null || checking || nodeUnavailable) return
+    const pkg = agent === 'claude' ? 'Claude Code (@anthropic-ai/claude-code)' : 'Codex (@openai/codex)'
+    if (!window.confirm(`确定升级 ${pkg}？\n将执行 npm i -g @latest，仅对新会话生效。`)) return
+    activeAgentRef.current = agent
     setUpgradeError(null)
     setUpgradeOutput('')
     setUpgrading(agent)
     try {
       const r = await window.panel.upgradeAgent(agent)
-      setUpgrading(null)
-      if (r.ok === false) {
-        setUpgradeError(r.error ?? '升级失败')
-      } else {
-        setUpgradeError(null)
+      if (mountedRef.current && activeAgentRef.current === agent) {
+        if (r.ok === false) setUpgradeError(r.error ?? '升级失败')
+        else setUpgradeError(null)
       }
     } catch (e) {
-      setUpgrading(null)
-      setUpgradeError(formatIpcError(e))
+      if (mountedRef.current && activeAgentRef.current === agent) setUpgradeError(formatIpcError(e))
+    } finally {
+      activeAgentRef.current = null
+      if (mountedRef.current) setUpgrading(null)
     }
   }
 
   const checkVersions = async (): Promise<void> => {
-    if (checking || nodeUnavailable) return
+    if (checking || upgrading !== null || nodeUnavailable) return
     setVersionMsg(null)
     setChecking(true)
     try {
       await window.panel.checkVersions()
     } catch (e) {
-      setVersionMsg({ ok: false, text: `检查失败：${formatIpcError(e)}` })
+      if (mountedRef.current) setVersionMsg({ ok: false, text: `检查失败：${formatIpcError(e)}` })
     } finally {
-      setChecking(false)
+      if (mountedRef.current) setChecking(false)
     }
   }
 
@@ -268,7 +361,7 @@ export function SettingsDialog({
     try {
       await window.panel.revealPath(appInfo.paths.appData)
     } catch (e) {
-      setRevealError(formatIpcError(e))
+      if (mountedRef.current) setRevealError(formatIpcError(e))
     }
   }
 
@@ -276,7 +369,7 @@ export function SettingsDialog({
     <div
       className="overlay"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !saving) onClose()
+        if (e.target === e.currentTarget && !busyBlockClose) onClose()
       }}
     >
       <div className="modal" style={{ width: 760 }} onMouseDown={(e) => e.stopPropagation()}>
@@ -315,16 +408,9 @@ export function SettingsDialog({
                   min={WAITING_PERMISSION_MINUTES.min}
                   max={WAITING_PERMISSION_MINUTES.max}
                   style={{ width: 72 }}
-                  value={draft.alertRules.waitingPermissionMinutes}
-                  onChange={(e) =>
-                    updateRules({
-                      waitingPermissionMinutes: clampIntLocal(
-                        Number(e.target.value),
-                        WAITING_PERMISSION_MINUTES.min,
-                        WAITING_PERMISSION_MINUTES.max
-                      )
-                    })
-                  }
+                  value={numInput.waiting}
+                  onChange={(e) => setNumInputField('waiting', e.target.value)}
+                  onBlur={() => blurNumField('waiting')}
                 />
               </label>
               <label className="row">
@@ -335,12 +421,9 @@ export function SettingsDialog({
                   min={STUCK_MINUTES.min}
                   max={STUCK_MINUTES.max}
                   style={{ width: 72 }}
-                  value={draft.alertRules.stuckMinutes}
-                  onChange={(e) =>
-                    updateRules({
-                      stuckMinutes: clampIntLocal(Number(e.target.value), STUCK_MINUTES.min, STUCK_MINUTES.max)
-                    })
-                  }
+                  value={numInput.stuck}
+                  onChange={(e) => setNumInputField('stuck', e.target.value)}
+                  onBlur={() => blurNumField('stuck')}
                 />
               </label>
               <label className="row">
@@ -351,12 +434,9 @@ export function SettingsDialog({
                   min={DEDUPE_MINUTES.min}
                   max={DEDUPE_MINUTES.max}
                   style={{ width: 72 }}
-                  value={draft.alertRules.dedupeMinutes}
-                  onChange={(e) =>
-                    updateRules({
-                      dedupeMinutes: clampIntLocal(Number(e.target.value), DEDUPE_MINUTES.min, DEDUPE_MINUTES.max)
-                    })
-                  }
+                  value={numInput.dedupe}
+                  onChange={(e) => setNumInputField('dedupe', e.target.value)}
+                  onBlur={() => blurNumField('dedupe')}
                 />
               </label>
             </div>
@@ -450,13 +530,9 @@ export function SettingsDialog({
                 min={MAX_CONCURRENT.min}
                 max={MAX_CONCURRENT.max}
                 style={{ width: 100 }}
-                value={draft.maxConcurrent}
-                onChange={(e) =>
-                  setDraft((d) => ({
-                    ...d,
-                    maxConcurrent: clampIntLocal(Number(e.target.value), MAX_CONCURRENT.min, MAX_CONCURRENT.max)
-                  }))
-                }
+                value={numInput.max}
+                onChange={(e) => setNumInputField('max', e.target.value)}
+                onBlur={() => blurNumField('max')}
               />
             </div>
             <div className="dim">保存后立即按新上限调度排队任务。</div>
@@ -488,25 +564,29 @@ export function SettingsDialog({
                 <div key={agent}>
                   <div className="section-title">{agent === 'claude' ? 'Claude' : 'Codex'}</div>
                   {list.length === 0 && <div className="dim">（无可用 provider）</div>}
-                  {list.map((p) => (
-                    <div key={p.id} className="provider-row">
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div>
-                          <b>{p.name}</b> {p.isCurrent && <span className="chip">当前默认</span>}
+                  {list.map((p) => {
+                    const busyKey = `${agent}:${p.id}`
+                    return (
+                      <div key={p.id} className="provider-row">
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div>
+                            <b>{p.name}</b> {p.isCurrent && <span className="chip">当前默认</span>}
+                          </div>
+                          <div className="dim">
+                            倍率 {p.costMultiplier} · 模型 {p.models.join(', ') || '—'}
+                          </div>
                         </div>
-                        <div className="dim">
-                          倍率 {p.costMultiplier} · 模型 {p.models.join(', ') || '—'}
-                        </div>
+                        <button
+                          className="btn"
+                          disabled={p.isCurrent || defaultBusy !== null || !!providers?.fromCache}
+                          title={providers?.fromCache ? '配置来自缓存，请先刷新恢复连接' : undefined}
+                          onClick={() => void setDefault(agent, p.id)}
+                        >
+                          {defaultBusy === busyKey ? '处理中…' : '设为默认'}
+                        </button>
                       </div>
-                      <button
-                        className="btn"
-                        disabled={p.isCurrent || defaultBusy}
-                        onClick={() => void setDefault(agent, p.id)}
-                      >
-                        {defaultBusy ? '处理中…' : '设为默认'}
-                      </button>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )
             })}
@@ -523,8 +603,14 @@ export function SettingsDialog({
               <button
                 className="btn"
                 style={{ marginLeft: 'auto' }}
-                disabled={checking || nodeUnavailable}
-                title={nodeUnavailable ? '未检测到可用的 Node.js / npm' : undefined}
+                disabled={checking || upgrading !== null || nodeUnavailable}
+                title={
+                  nodeUnavailable
+                    ? '未检测到可用的 Node.js / npm'
+                    : upgrading !== null
+                      ? '正在升级中'
+                      : undefined
+                }
                 onClick={() => void checkVersions()}
               >
                 {checking ? '检查中…' : '检查更新'}
@@ -551,13 +637,17 @@ export function SettingsDialog({
                 </div>
                 <button
                   className="btn primary"
-                  disabled={upgrading !== null || !v.localVersion || nodeUnavailable}
+                  disabled={upgrading !== null || checking || !v.localVersion || nodeUnavailable}
                   title={
                     nodeUnavailable
                       ? '未检测到可用的 Node.js / npm'
                       : !v.localVersion
                         ? '未检测到本地版本'
-                        : undefined
+                        : checking
+                          ? '正在检查更新'
+                          : upgrading !== null
+                            ? '正在升级中'
+                            : undefined
                   }
                   onClick={() => void startUpgrade(v.agent)}
                 >
@@ -572,7 +662,7 @@ export function SettingsDialog({
             )}
             {upgradeError && <div style={{ color: '#f85149', marginTop: 6 }}>{upgradeError}</div>}
             {upgradeOutput && (
-              <div className="pre" style={{ marginTop: 8 }}>
+              <div className="pre" ref={upgradeOutputRef} style={{ marginTop: 8 }}>
                 {upgradeOutput}
               </div>
             )}
@@ -679,7 +769,7 @@ export function SettingsDialog({
           <div style={{ color: '#f85149', fontSize: 12, marginTop: 12 }}>{saveError}</div>
         )}
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 14 }}>
-          <button className="btn" disabled={saving} onClick={onClose}>
+          <button className="btn" disabled={busyBlockClose} onClick={onClose}>
             关闭
           </button>
           <button className="btn primary" disabled={saving} onClick={() => void save()}>
@@ -689,4 +779,4 @@ export function SettingsDialog({
       </div>
     </div>
   )
-}
+})

@@ -9,6 +9,7 @@ import {
   fmtTokens,
   formatIpcError,
   isImeComposing,
+  parseClampedInt,
   reconcileQueueOrder,
   taskElapsed,
   totalTokens
@@ -181,6 +182,39 @@ describe('reconcileQueueOrder', () => {
     expect(reconcileQueueOrder([], [])).toEqual([])
     expect(reconcileQueueOrder([], ['a', 'b'])).toEqual(['a', 'b'])
     expect(reconcileQueueOrder(['a'], [])).toEqual([])
+  })
+})
+
+describe('parseClampedInt', () => {
+  it('rejects empty, whitespace and non-numeric input', () => {
+    expect(parseClampedInt('', 1, 120)).toBeNull()
+    expect(parseClampedInt('   ', 1, 120)).toBeNull()
+    expect(parseClampedInt('abc', 1, 120)).toBeNull()
+    expect(parseClampedInt('10abc', 1, 120)).toBeNull()
+    expect(parseClampedInt('-', 1, 120)).toBeNull()
+  })
+
+  it('rejects non-finite numbers', () => {
+    expect(parseClampedInt('Infinity', 1, 120)).toBeNull()
+    expect(parseClampedInt('-Infinity', 1, 120)).toBeNull()
+    expect(parseClampedInt('NaN', 1, 120)).toBeNull()
+  })
+
+  it('accepts valid integers and trims whitespace', () => {
+    expect(parseClampedInt('1', 1, 120)).toBe(1)
+    expect(parseClampedInt(' 10 ', 1, 120)).toBe(10)
+    expect(parseClampedInt('120', 1, 120)).toBe(120)
+    expect(parseClampedInt('0', 1, 120)).toBe(1)
+    expect(parseClampedInt('121', 1, 120)).toBe(120)
+    expect(parseClampedInt('-5', 1, 120)).toBe(1)
+  })
+
+  it('rounds decimals before clamping', () => {
+    expect(parseClampedInt('10.4', 1, 120)).toBe(10)
+    expect(parseClampedInt('10.5', 1, 120)).toBe(11)
+    expect(parseClampedInt('10.6', 1, 120)).toBe(11)
+    expect(parseClampedInt('0.4', 1, 120)).toBe(1)
+    expect(parseClampedInt('999.9', 1, 120)).toBe(120)
   })
 })
 
