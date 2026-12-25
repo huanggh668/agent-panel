@@ -5505,6 +5505,8 @@ export {}
 运行：`npm run typecheck && npm run build && npm test`
 预期：均通过。
 
+> 实现修订（质量审查后）：主进程新增纯函数校验模块 `src/main/validation.ts`：`sanitizeSettings`（以既有设置与默认值为底合并校验：`maxConcurrent` 夹紧 1..20、枚举/布尔/数值/渠道/webhook 校验，`recentWorkdirs` 始终保留主进程侧值防渲染层旧值覆盖）、`validateTaskInputs`（数组/条目/agent/长度上限校验并规范化 trim）、`isSafeId`/`isSafeProviderId`/`sanitizeWebhookConfig`/`isValidTerminalData`；`TaskService.saveSettings` 存/发合并后设置；`ipc.ts` 对任务创建、终端写入（≤256KB）、各 id、告警 id、webhook 配置、providerId 做边界校验，设置保存切换到 global 钩子模式时尝试 `ensureGlobalClaudeHooks`（失败仅记录）。`AlertService` 增加 `onChange` 回调，插入告警与 webhook 结果写回时广播 `alerts-changed`（实时刷新 UI）；`alertsMarkRead` 不再重复 `updateTray`。`index.ts`：`AppInfo.nodeAvailable`、`loadURL/loadFile` 失败提示、`uncaughtException/unhandledRejection` 记录、timer 回调隔离、`recoverOnStartup` 移到窗口/托盘创建后、`emit` 对 `new-task/open-task/play-sound` 在渲染层未就绪时缓冲并在 did-finish-load 冲刷、`close` 仅在托盘存在时隐藏、`before-quit` 幂等并停止 HookServer/销毁托盘/关闭 DB、`updateTray` 用 SQL 聚合计数并缓存图标、`app.setAppUserModelId`、`sandbox: true`、tasklist 绝对路径、npm registry 缓存进行中 Promise、升级 busy/取消时不重复 checkAll。新增 `tests/unit/validation.test.ts` 与 alerts `onChange` 断言。
+
 - [ ] **步骤 5：Commit**
 
 ```bash
