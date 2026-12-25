@@ -6019,6 +6019,8 @@ createRoot(document.getElementById('root')!).render(<App />)
 
 - [ ] **步骤 5：类型检查与提交**
 
+> 实现修订（质量审查后）：重命名输入框处理 IME 组合态（`isComposing`/keyCode 229 时不提交/Escape），空标题或未变化不发 IPC，`maxLength=60`，编辑 token 防晚到请求关闭新编辑；右键菜单坐标 clamp 到视口并支持 Escape/捕获阶段 mousedown 关闭；恢复菜单项仅在 `cliSessionId` 存在且状态非 running/waiting_permission/queued 时可用；侧栏 token 用 `totalTokens`、排队按 `queueOrder`、无开始时间显示 `—`、显示 agent 徽标。`usePanelData` 对 tasks/daily/alerts 刷新用容错并行并在失败后补拉；`TerminalPane` 增加交互模式自动聚焦、resize 去重、交互模式 `convertEol:false`；`TopBar` 增加 `maxConcurrent` 显示 `并发 {running+waiting}/{max} · 排队 {queued}`；`utils` 数值兜底与单例 AudioContext；`preload.onEvent` 改为单监听 + Set 分发。新增 `tests/unit/rendererUtils.test.ts`。
+
 运行：`npm run typecheck`
 预期：通过（`App.tsx` 仍为任务 1 的占位实现，不引用未创建组件）。
 

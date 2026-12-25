@@ -1,4 +1,3 @@
-// @ts-nocheck tsconfig.node 未包含 src/renderer，测试仅覆盖纯函数；运行时由 vitest 编译
 import { describe, expect, it } from 'vitest'
 import type { Task, TaskView } from '../../src/shared/types'
 import {
@@ -8,7 +7,7 @@ import {
   fmtTokens,
   taskElapsed,
   totalTokens
-} from '../../src/renderer/src/utils'
+} from '../../src/shared/rendererUtils'
 
 function makeView(task: Partial<Task> = {}, usage: TaskView['usage'] = null): TaskView {
   return {
