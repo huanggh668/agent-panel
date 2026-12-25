@@ -669,12 +669,31 @@ export const SettingsDialog = memo(function SettingsDialog({
             <div className="kv">
               <span>Claude 钩子模式</span>
               <span>
-                {appInfo
-                  ? appInfo.hooksMode === 'global'
-                    ? '全局 settings.json（已备份）'
-                    : '独立 --settings 文件'
-                  : '—'}
+                <select
+                  className="input"
+                  aria-label="Claude 钩子模式"
+                  value={draft.claudeHooksMode}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      claudeHooksMode: e.target.value as AppSettings['claudeHooksMode']
+                    }))
+                  }
+                >
+                  <option value="flag">独立 --settings 文件（默认）</option>
+                  <option value="global">全局 settings.json（保存时自动备份并合并）</option>
+                </select>
               </span>
+            </div>
+            <div className="dim" style={{ fontSize: 12, marginTop: 4 }}>
+              flag 模式不改动全局 ~/.claude/settings.json；global 模式在保存或下次启动时写入全局 hooks（会先备份原文件、保留未知键与既有 hooks，需 node 在 PATH）。保存后对新启动的 Claude 会话生效。
+              {appInfo && (
+                <>
+                  {' '}
+                  当前生效（启动时读取）：
+                  {appInfo.hooksMode === 'global' ? '全局 settings.json' : '独立 --settings 文件'}。
+                </>
+              )}
             </div>
             <div className="kv">
               <span>钩子接收地址</span>
