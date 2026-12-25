@@ -196,4 +196,5 @@ export interface AppInfo {
   hookUrl: string
   hooksMode: 'flag' | 'global'
   registry: string
+  nodeAvailable: boolean
 }

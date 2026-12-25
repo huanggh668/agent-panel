@@ -1,8 +1,9 @@
-export interface PanelApi {
-  ping(): string
-}
+import type { PanelApi } from './index'
+
 declare global {
   interface Window {
     panel: PanelApi
   }
 }
+
+export {}
