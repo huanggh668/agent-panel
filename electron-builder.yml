@@ -1,0 +1,30 @@
+appId: com.oksec.agent-panel
+productName: Agent Panel
+directories:
+  output: release
+files:
+  - out/**
+  - package.json
+extraResources:
+  - from: resources
+    to: .
+    filter:
+      - hook-reporter.cjs
+      - pricing-fallback.json
+      - tray.png
+      - tray-alert.png
+# 原生模块必须解包，保证 node-pty 的辅助进程/原生二进制可按真实路径加载
+asarUnpack:
+  - node_modules/node-pty/**
+  - node_modules/better-sqlite3/**
+# 不重新编译原生模块：当前环境无 VS Build Tools，模块自带预编译二进制；更换 Electron 大版本/平台时请复核（见 README）
+npmRebuild: false
+win:
+  target:
+    - nsis
+    - dir
+  icon: resources/icon.png
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true

@@ -1354,7 +1354,8 @@ describe('scheduler', () => {
       t('e', 'waiting_permission', 4),
       t('f', 'queued', 6)
     ]
-    expect(pickNextTasks(tasks, 3)).toEqual(['c', 'b'])
+    expect(pickNextTasks(tasks, 3)).toEqual(['c'])
+    expect(pickNextTasks(tasks, 4)).toEqual(['c', 'b'])
     expect(pickNextTasks(tasks, 2)).toEqual([])
     expect(pickNextTasks(tasks, 5)).toEqual(['c', 'b', 'f'])
   })
@@ -1517,17 +1518,17 @@ function makeCcSwitchDir(): string {
   db.exec(`CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, website_url TEXT, category TEXT, notes TEXT, cost_multiplier TEXT, is_current INTEGER)
            CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)`)
   db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-    'c1', 'claude', 'oksec',
-    JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
-    'https://oksec.com', 'custom', '备注', '1.5', 1
+    'c1', 'claude', 'demo',
+    JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
+    'https://example.com', 'custom', '备注', '1.5', 1
   )
   db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-    'x1', 'codex', 'oksec-codex',
+    'x1', 'codex', 'demo-codex',
     JSON.stringify({ auth: { OPENAI_API_KEY: 'sk-x' }, config: 'model = "deepseek-flash"\nmodel_provider = "custom"', modelCatalog: { models: [{ model: 'deepseek-flash' }, { model: 'gpt-5' }] } }),
     null, null, null, 1.0, 1
   )
   db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('g1', 'gemini', 'ignored', '{}', null, null, null, '1', 1)
-  db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.oksec.com')
+  db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.example.com')
   db.close()
   fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ currentProviderClaude: 'c1', currentProviderCodex: 'x1' }))
   return dir
@@ -1546,7 +1547,7 @@ describe('ccSwitch', () => {
     const c = snap.providers.find((p) => p.id === 'c1')!
     expect(c.isCurrent).toBe(true)
     expect(c.costMultiplier).toBe(1.5)
-    expect(c.endpoints).toEqual(['https://ai.oksec.com'])
+    expect(c.endpoints).toEqual(['https://ai.example.com'])
     expect(c.models).toEqual(['deepseek-v4-flash[1M]'])
     expect(snap.providers.find((p) => p.id === 'x1')!.models).toEqual(['deepseek-flash', 'gpt-5'])
     expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
@@ -1793,6 +1794,12 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 ## 任务 7：会话启动配置生成
 
+> **根据 `docs/superpowers/verification-notes.md` §1–§2 的备注：**
+> - `--settings <file>` 已在 claude 2.1.358 帮助中确认，非法 JSON 实测会报 hooks 未生效；但 hooks 真实触发需在任务 20 真机确认（可用 `--debug=hooks`）。默认保持 `claudeHooksMode='flag'`。
+> - Codex `-m` 放在 `resume` 子命令前后都能过参数解析，但真正作用于 resume 会话尚未实测；若任务 20 发现 `-m` 在子命令前无效，把 `buildCodexLaunch` 中的 resume 形式调整为 `['resume', id, '-m', model, prompt]` 并更新测试。
+> - `claude --session-id <uuid>` 可固定会话 ID（便于日志定位，任务 9 的定位器在拿不到 SessionStart 钩子时有帮助）；本任务不强制启用，任务 9 优先按 sessionId 精确路径定位。
+> - `codex "<prompt>"`、`claude "<prompt>"` 位置参数已在帮助中确认，真实启动行为待任务 20 确认。
+
 **文件：**
 - 创建：`src/main/sessions/launchTypes.ts`、`src/main/sessions/hooksSettings.ts`、`src/main/sessions/claudeLaunch.ts`、`src/main/sessions/codexLaunch.ts`
 - 测试：`tests/unit/launch.test.ts`
@@ -1822,15 +1829,15 @@ afterEach(() => {
 })
 
 const claudeProvider: ProviderInfo = {
-  id: 'c1', appType: 'claude', name: 'oksec',
-  settingsConfig: { env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test' } },
+  id: 'c1', appType: 'claude', name: 'demo',
+  settingsConfig: { env: { ANTHROPIC_BASE_URL: 'https://ai.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-test' } },
   category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: true, endpoints: [], models: []
 }
 const codexProvider: ProviderInfo = {
-  id: 'x1', appType: 'codex', name: 'oksec-codex',
+  id: 'x1', appType: 'codex', name: 'demo-codex',
   settingsConfig: {
     auth: { OPENAI_API_KEY: 'sk-x' },
-    config: 'model_provider = "custom"\nmodel = "deepseek-flash"\n[model_providers.custom]\nbase_url = "https://ai.hangxia.cc/v1"',
+    config: 'model_provider = "custom"\nmodel = "deepseek-flash"\n[model_providers.custom]\nbase_url = "https://api.example.com/v1"',
     modelCatalog: { models: [{ model: 'deepseek-flash' }] }
   },
   category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: true, endpoints: [], models: []
@@ -1874,7 +1881,7 @@ describe('claudeLaunch', () => {
     })
     expect(spec.command).toBe('claude')
     expect(spec.args).toEqual(['--settings', 'C:\\app\\hooks.json', '--model', 'deepseek-v4-flash[1M]', '修复 bug'])
-    expect(spec.env.ANTHROPIC_BASE_URL).toBe('https://ai.oksec.com')
+    expect(spec.env.ANTHROPIC_BASE_URL).toBe('https://ai.example.com')
     expect(spec.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-test')
     expect(spec.env.AGENT_PANEL_TASK_ID).toBe('t1')
     expect(spec.env.PATH).toBe('C:\\bin')
@@ -2183,7 +2190,15 @@ async function main() {
   let payload = {}
   try {
     if (source === 'codex') {
-      payload = JSON.parse(process.argv[3] || '{}')
+      // notify 协议未实测：JSON 可能位于 argv 末位并伴随其它参数，倒序找第一个可解析的 JSON
+      for (const arg of process.argv.slice(3).reverse()) {
+        try {
+          payload = JSON.parse(arg)
+          break
+        } catch {
+          // 不是 JSON，继续尝试更早的参数
+        }
+      }
     } else {
       const raw = await readStdin()
       payload = raw.trim() ? JSON.parse(raw) : {}
@@ -2321,6 +2336,13 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 ## 任务 9：日志定位、增量追踪与解析器
 
+> **根据 `docs/superpowers/verification-notes.md` §4 的修正（本任务代码与测试已同步更新）：**
+> - Claude：同一 `message.id` 的 content 拆成多条 assistant 行 → 任务 11 的 `seenUsageIds` 去重必须保留；`assistant_final` 仅在 `stop_reason` 为 `end_turn` / `stop_sequence` 时发出；`summarizeToolUse` 增加 `PowerShell`。
+> - Claude 真实日志里 `TodoWrite` 出现 0 次（当前 CLI 工具集中没有）：TodoWrite 解析保留作前向兼容，但任务 18/20 不能假定一定有 Todo 数据。
+> - Claude 会话目录下存在 `<sessionId>/subagents/agent-*.jsonl`，回退「最新 jsonl」可能误命中 subagent 文件 → 定位器始终优先 `<sessionId>.jsonl` 精确路径（已有 SessionStart 钩子提供 id 时即可命中），回退扫描仅作兜底。
+> - Codex：`response_item/function_call` 与 `item_completed(CommandExecution)` 成对出现 → 只解析 `item_completed`，忽略 `function_call`；`AgentMessage` 仅 `phase==='final_answer'` 或缺失时发 `assistant_final`；新增 `turn_aborted` 事件；`FileChange` 分支保留但真实日志目前无此类型。
+> - 单个 Codex 日志可能超过 1GB → LogTailer 必须增量读取，不得整文件读入。
+
 **文件：**
 - 创建：`src/main/monitor/parsedEvent.ts`、`src/main/monitor/claudeParser.ts`、`src/main/monitor/codexParser.ts`、`src/main/monitor/logTailer.ts`、`src/main/monitor/transcriptLocator.ts`
 - 测试：`tests/unit/parsers.test.ts`
@@ -2411,10 +2433,21 @@ describe('claudeParser', () => {
 
   it('summarizes common tools', () => {
     expect(summarizeToolUse('Bash', { command: 'npm test' })).toBe('运行 npm test')
+    expect(summarizeToolUse('PowerShell', { command: 'Get-ChildItem' })).toBe('运行 Get-ChildItem')
     expect(summarizeToolUse('Read', { file_path: '/a/b.ts' })).toBe('读取 /a/b.ts')
     expect(summarizeToolUse('Write', { file_path: '/a/b.ts' })).toBe('写入 /a/b.ts')
     expect(summarizeToolUse('Grep', { pattern: 'TODO' })).toBe('搜索 TODO')
     expect(summarizeToolUse('UnknownTool', {})).toBe('调用 UnknownTool')
+  })
+
+  it('does not treat text-only rows with stop_reason=tool_use as final', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-25T10:00:02.000Z',
+      message: { id: 'msg-3', model: 'm', stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'text', text: '先看一下代码' }] }
+    })
+    const evts = parseClaudeLine(line)
+    expect(evts.some((e) => e.kind === 'assistant_final')).toBe(false)
   })
 })
 
@@ -2428,12 +2461,20 @@ describe('codexParser', () => {
     expect(parseCodexLine(tokenLine)).toEqual([{ kind: 'usage_total', input: 1000, output: 50, cacheRead: 200, cacheWrite: 0, ts: Date.parse('2026-12-25T10:00:00.000Z') }])
     const done = JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } })
     expect(parseCodexLine(done)[0].kind).toBe('turn_end')
+    const aborted = JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted' } })
+    expect(parseCodexLine(aborted)[0].kind).toBe('turn_aborted')
     const ctx = JSON.stringify({ type: 'turn_context', payload: { model: 'deepseek-flash' } })
     expect(parseCodexLine(ctx)).toEqual([{ kind: 'model', model: 'deepseek-flash', ts: expect.any(Number) }])
     const item = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', command: ['bash', '-lc', 'npm test'] } } })
     expect((parseCodexLine(item)[0] as any).summary).toBe('运行 bash -lc npm test')
-    const call = JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: ['npm', 'test'] }) } })
-    expect((parseCodexLine(call)[0] as any).summary).toBe('运行 npm test')
+    // 实测 exec_command 的 function_call 与 item_completed(CommandExecution) 成对出现，只取 item_completed 避免重复
+    const call = JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: 'npm test' }) } })
+    expect(parseCodexLine(call)).toEqual([])
+    // AgentMessage 仅在 final_answer 或缺少 phase 时视为最终回复，commentary 忽略
+    const finalMsg = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', phase: 'final_answer', content: 'done' } } })
+    expect(parseCodexLine(finalMsg)[0].kind).toBe('assistant_final')
+    const commentary = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', phase: 'commentary', content: 'thinking' } } })
+    expect(parseCodexLine(commentary)).toEqual([])
   })
 })
 
@@ -2495,6 +2536,7 @@ export type ParsedEvent =
   | { kind: 'model'; model: string; ts: number }
   | { kind: 'assistant_final'; ts: number }
   | { kind: 'turn_end'; ts: number }
+  | { kind: 'turn_aborted'; ts: number }
 
 export function eventTs(o: Record<string, unknown>): number {
   const t = typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN
@@ -2524,6 +2566,7 @@ export function summarizeToolUse(tool: string, input: Record<string, unknown>): 
     case 'Write':
       return `写入 ${fp}`
     case 'Bash':
+    case 'PowerShell':
       return truncate(`运行 ${typeof input.command === 'string' ? input.command : ''}`)
     case 'Grep':
       return truncate(`搜索 ${typeof input.pattern === 'string' ? input.pattern : ''}`)
@@ -2567,12 +2610,10 @@ export function parseClaudeLine(line: string): ParsedEvent[] {
   if (typeof msg.model === 'string' && msg.model) events.push({ kind: 'model', model: msg.model, ts })
   const content = Array.isArray(msg.content) ? msg.content : []
   let hasText = false
-  let hasTool = false
   for (const b of content) {
     if (!b || typeof b !== 'object') continue
     if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) hasText = true
     if (b.type === 'tool_use') {
-      hasTool = true
       const name = String(b.name ?? 'tool')
       const input = (b.input && typeof b.input === 'object' ? b.input : {}) as Record<string, unknown>
       events.push({ kind: 'tool_use', tool: name, summary: summarizeToolUse(name, input), ts })
@@ -2587,7 +2628,9 @@ export function parseClaudeLine(line: string): ParsedEvent[] {
       }
     }
   }
-  if (hasText && (!hasTool || msg.stop_reason === 'end_turn')) events.push({ kind: 'assistant_final', ts })
+  // 实测：同一 message.id 的内容拆成多条 assistant 行，text-only 行也可能带 stop_reason='tool_use'，
+  // 因此只在 end_turn / stop_sequence 时判定回合收尾（兜底用）
+  if (hasText && (msg.stop_reason === 'end_turn' || msg.stop_reason === 'stop_sequence')) events.push({ kind: 'assistant_final', ts })
   return events
 }
 ```
@@ -2636,26 +2679,26 @@ export function parseCodexLine(line: string): ParsedEvent[] {
       ]
     }
     if (p.type === 'task_complete') return [{ kind: 'turn_end', ts }]
+    if (p.type === 'turn_aborted') return [{ kind: 'turn_aborted', ts }]
     if (p.type === 'item_completed' && p.item) {
       const item = p.item
       if (item.type === 'CommandExecution') {
         return [{ kind: 'tool_use', tool: 'shell', summary: truncate(`运行 ${commandText(item.command)}`), ts }]
       }
+      if (item.type === 'McpToolCall') {
+        const name = String(item.tool ?? item.name ?? 'mcp')
+        return [{ kind: 'tool_use', tool: 'mcp', summary: truncate(`调用 MCP ${name}`), ts }]
+      }
       if (item.type === 'FileChange') return [{ kind: 'tool_use', tool: 'file_change', summary: '修改文件', ts }]
-      if (item.type === 'AgentMessage') return [{ kind: 'assistant_final', ts }]
+      if (item.type === 'AgentMessage') {
+        // 实测 phase 可能为 commentary / final_answer / 缺失：只有 final_answer 或缺失才算最终回复
+        if (item.phase === undefined || item.phase === null || item.phase === 'final_answer') return [{ kind: 'assistant_final', ts }]
+        return []
+      }
     }
   }
-  if (o.type === 'response_item' && p.type === 'function_call') {
-    const name = String(p.name ?? 'tool')
-    let args: Record<string, unknown> = {}
-    try {
-      args = JSON.parse(p.arguments ?? '{}')
-    } catch {
-      args = {}
-    }
-    const cmd = commandText(args.command)
-    return [{ kind: 'tool_use', tool: name, summary: truncate(cmd ? `运行 ${cmd}` : `调用 ${name}`), ts }]
-  }
+  // 实测 response_item/function_call(exec_command) 与 item_completed(CommandExecution) 成对出现，
+  // 为避免同一条命令产出两个 tool_use 事件，这里不再解析 function_call。
   return []
 }
 ```
@@ -2881,6 +2924,7 @@ describe('SessionManager', () => {
 
 ```ts
 import { execFile } from 'node:child_process'
+import path from 'node:path'
 import type { LaunchSpec } from './launchTypes'
 
 export interface PtyLike {
@@ -2908,7 +2952,9 @@ export function defaultPtySpawner(): PtySpawner {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const pty = require('node-pty') as typeof import('node-pty')
     if (process.platform === 'win32') {
-      const shell = process.env.ComSpec || 'cmd.exe'
+      // 实测：Windows 下 node-pty 不能直接 spawn 'claude'/'codex'（.cmd shim 报 error code 2），
+      // 必须通过完整路径的 cmd.exe 解析；ComSpec 通常已是完整路径，这里再给 System32 兜底。
+      const shell = process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe')
       return pty.spawn(shell, ['/d', '/c', file, ...args], {
         name: 'xterm-256color',
         cols: opts.cols,
@@ -3000,6 +3046,8 @@ export class SessionManager {
   }
 }
 ```
+
+> 实现修订（真机验证后）：Windows 下不要用 `cmd.exe /d /c <command> <args...>` 承载用户参数——cmd.exe 会二次解析 `& | " %VAR%`、截断换行，并有约 8191 字符上限。实现应新增导出的 `buildSpawnSpec(file, args, opts, env, platform)`：在 Windows 上按 PATH/PATHEXT 优先直连 `.exe`；对 npm 生成的 `.cmd` 垫片解析 `"%dp0%\node_modules\...\*.exe"`（直接 spawn 该 exe）或 `"%dp0%\node_modules\...\*.js"`（用垫片旁或 PATH 中的 `node.exe` spawn `[jsEntry, ...args]`）；参数数组原样传递。解析失败才回退完整路径 `cmd.exe ['/d','/c', ...]`（ComSpec 需去引号并校验绝对路径且 basename 为 `cmd.exe`）。`defaultPtySpawner` 改用 `buildSpawnSpec`；`ptyOpts.env` 过滤掉非字符串值。会话管理加固：`killPty` 幂等（`killing` 标志），Windows 下先 `execFile` 绝对路径 `taskkill.exe`（`{ windowsHide: true }`）再 `pty.kill()`，且仅对真实 pty 生效；同 taskId 重启先杀旧会话并删表，`onData/onExit` 以 pty 同一性门控；`interrupt` 定时器校验目标 pty 同一性；`write`/`resize` 吞异常。单元测试需覆盖 `buildSpawnSpec`（临时 PATH + 伪垫片）与重入/定时器场景。
 
 - [ ] **步骤 4：运行测试验证通过**
 
@@ -3152,6 +3200,33 @@ describe('MonitorService (claude)', () => {
     svc.poll()
     expect(log.turnEnds).toBe(1)
   })
+
+  it('resume tasks skip historical transcript and codex baseline', () => {
+    const claudeFile = tmpFile()
+    fs.writeFileSync(claudeFile, claudeLine('old', 999))
+    const c = setup(task({ resumeOf: 't0' }), claudeFile)
+    c.svc.poll()
+    expect(c.log.usage).toEqual([])
+    expect(c.log.tools).toEqual([])
+    fs.appendFileSync(claudeFile, claudeLine('new', 50))
+    c.svc.poll()
+    expect(c.log.usage).toHaveLength(1)
+    expect(c.log.usage[0]).toMatchObject({ input: 50, output: 10 })
+
+    const codexFile = tmpFile()
+    const tok = (i: number, o: number) =>
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: i, output_tokens: o, cached_input_tokens: 0, cache_write_input_tokens: 0 } } } }) + '\n'
+    fs.writeFileSync(codexFile, tok(1000, 50))
+    const x = setup(task({ agent: 'codex', resumeOf: 't0' }), codexFile)
+    x.svc.poll()
+    fs.appendFileSync(codexFile, tok(1600, 70))
+    x.svc.poll()
+    expect(x.log.usage).toEqual([]) // 恢复后首个累计用量作为基线，不计入本任务
+    fs.appendFileSync(codexFile, tok(1800, 80))
+    x.svc.poll()
+    expect(x.log.usage).toHaveLength(1)
+    expect(x.log.usage[0]).toMatchObject({ input: 200, output: 10 })
+  })
 })
 ```
 
@@ -3189,6 +3264,8 @@ interface Runtime {
   agent: 'claude' | 'codex'
   locate: () => string | null
   tailer: LogTailer | null
+  resume: boolean
+  codexBaselinePending: boolean
   status: TaskStatus
   sessionId: string | null
   seenUsageIds: Set<string>
@@ -3214,6 +3291,8 @@ export class MonitorService {
       agent: task.agent,
       locate,
       tailer: null,
+      resume: task.resumeOf != null,
+      codexBaselinePending: task.resumeOf != null && task.agent === 'codex',
       status: task.status,
       sessionId: task.cliSessionId,
       seenUsageIds: new Set(),
@@ -3267,7 +3346,8 @@ export class MonitorService {
       if (!rt.tailer) {
         const file = rt.locate()
         if (!file) continue
-        rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line))
+        // 恢复任务沿用旧会话日志：从当前末尾起读，避免历史内容回放污染用量与回合状态
+        rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line), rt.resume ? { startAtEnd: true } : {})
       }
       rt.tailer.poll()
     }
@@ -3298,6 +3378,12 @@ export class MonitorService {
         return
       }
       case 'usage_total': {
+        if (rt.codexBaselinePending) {
+          // resume 后首个累计用量包含历史会话，仅作为基线，不计入本任务
+          rt.codexTotals = { input: e.input, output: e.output, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite }
+          rt.codexBaselinePending = false
+          return
+        }
         const next = {
           input: Math.max(rt.codexTotals.input, e.input),
           output: Math.max(rt.codexTotals.output, e.output),
@@ -3335,15 +3421,19 @@ export class MonitorService {
       case 'turn_end':
         this.applyEngine(rt, { kind: 'turn_end' })
         return
+      case 'turn_aborted':
+        // 用户中止回合：回到 idle 但不发“任务完成”告警
+        this.applyEngine(rt, { kind: 'turn_end' }, { silent: true })
+        return
     }
   }
 
-  private applyEngine(rt: Runtime, e: EngineEvent): void {
+  private applyEngine(rt: Runtime, e: EngineEvent, opts: { silent?: boolean } = {}): void {
     const next = nextStatus(rt.status, e)
     if (next === rt.status) return
     rt.status = next
     this.cb.onStatus(rt.taskId, next)
-    if (e.kind === 'turn_end') this.cb.onTurnEnd(rt.taskId)
+    if (e.kind === 'turn_end' && !opts.silent) this.cb.onTurnEnd(rt.taskId)
   }
 
   private recordSessionId(rt: Runtime, sessionId: string): void {
@@ -3370,6 +3460,8 @@ export class MonitorService {
 ```
 
 > 说明：测试中在 `registerTask` 之后才写入文件并 `poll()`，覆盖了首帧就在文件里的情况；`touch()` 仅在钩子/新日志事件时触发，因此 `getLastActivityAt` 在测试时钟固定为 10000 时等于 10000。
+>
+> 实现修订（质量审查后）：Claude 权限等待的解除只在 `tool_use`/`usage` 事件时间 `e.ts > permissionRequestedAt` 时发生（排除触发弹窗的同一条 pending 日志），并支持 `PostToolUse` 钩子解除；`assistant_final` 不参与解除（由 `turn_end` 直接转 `idle`）。`UserPromptSubmit` 记录 `lastPromptAt`，早于它的陈旧 `assistant_final`/`turn_end`/`turn_aborted` 被忽略。每行事件只 `touch` 一次，每个事件回调与每个 runtime 的 poll 均 try/catch 隔离；`recordSessionId`/`applyEngine` 先回调成功再改内存状态。Codex `usage_total` 任一字段回退视为计数器重置（新值作为基线并全额计入 delta），token 字段统一做有限非负清洗。恢复任务在 `registerTask` 时记录 `locate()` 文件大小作为基线偏移，`LogTailer.seek(offset)` 从该偏移起读；`startAtEnd` 为 pending 语义（首次成功 poll 到文件时定位到末尾），文件不存在则等待重试。重复注册同 id 同 agent 保留 tailer/去重集合/累计值。`ParsedEvent` 新增 `turn_start`（Codex `task_started` → `user_prompt`，支持多回合）；`snapshotProgress` 返回 todos 浅拷贝且 `updatedAt` 取最近一次进度变更时刻。
 
 - [ ] **步骤 4：运行测试验证通过**
 
@@ -3584,8 +3676,10 @@ function hmacBase64(key: string, data: string): string {
 export function buildDingtalkRequest(cfg: WebhookConfig, msg: WebhookMessage, nowSec: number): { url: string; body: Record<string, unknown> } {
   let url = cfg.url
   if (cfg.secret) {
-    const sign = encodeURIComponent(hmacBase64(cfg.secret, `${nowSec}\n${cfg.secret}`))
-    url += `${url.includes('?') ? '&' : '?'}timestamp=${nowSec}&sign=${sign}`
+    // 钉钉规范：timestamp 为毫秒级，待签串 `${timestampMs}\n${secret}`
+    const tsMs = nowSec * 1000
+    const sign = encodeURIComponent(hmacBase64(cfg.secret, `${tsMs}\n${cfg.secret}`))
+    url += `${url.includes('?') ? '&' : '?'}timestamp=${tsMs}&sign=${sign}`
   }
   return { url, body: { msgtype: 'markdown', markdown: { title: msg.title, text: `### ${msg.title}\n\n${msg.body}` } } }
 }
@@ -3749,10 +3843,12 @@ export class AlertService {
 }
 ```
 
+> 实现修订（质量审查后）：`sendWebhook` 要求响应体为 JSON 对象且业务码 `errcode ?? code ?? StatusCode` 明确为 0 才判成功（空/非 JSON 响应返回 `响应无法解析`；业务码仅接受数字或纯整数字符串）；**钉钉加签 timestamp 使用毫秒（`nowSec * 1000`）**，飞书保持秒级；错误消息兼容 `errmsg/msg/StatusMessage` 并脱敏（去 URL 查询串）限长；`deps` 支持 `sleep` 与 `requestTimeoutMs`（默认 10s，`AbortSignal.timeout`）；仅网络异常、HTTP 408/429/5xx 重试，4xx 与业务错误码立即失败；非法 `type` 返回 `不支持的 Webhook 类型`。`AlertService.raise` 先 `insertAlert` 成功再写去重键，规则/渠道/webhook 配置缺失按字段回退默认值，异步 webhook 链统一隔离异常并在失败/reject 时也写回 deliveries 与刷新托盘。测试注入 no-op sleep，alerts 用例总耗时 < 1s。
+
 - [ ] **步骤 4：运行测试验证通过**
 
 运行：`npx vitest run tests/unit/alerts.test.ts`
-预期：全部 PASS（`sendWebhook` 重试测试总耗时约 1.5s）。
+预期：全部 PASS（注入 no-op sleep 后应快速完成）。
 
 - [ ] **步骤 5：Commit**
 
@@ -3981,7 +4077,7 @@ import { buildClaudeLaunch } from '../sessions/claudeLaunch'
 import { buildCodexHome, buildCodexLaunch } from '../sessions/codexLaunch'
 import { writeClaudeHooksSettings } from '../sessions/hooksSettings'
 import type { LaunchSpec } from '../sessions/launchTypes'
-import { loadProviderSnapshot } from '../config/ccSwitch'
+import { loadProviderSnapshot, redactSnapshot } from '../config/ccSwitch'
 import { computeCost, loadPricing, type ModelPrice } from '../config/pricing'
 import { locateClaudeTranscript, locateCodexTranscript } from '../monitor/transcriptLocator'
 import type { PanelEvent } from '../../shared/ipc'
@@ -4078,8 +4174,9 @@ export class TaskService {
   refreshProviders(): ProviderSnapshot {
     this.snapshot = loadProviderSnapshot(this.deps.db, this.deps.ccSwitchDir, this.clock())
     this.pricing = loadPricing(this.deps.ccSwitchDir, this.deps.pricingFallbackPath)
-    this.deps.emit({ type: 'providers-changed', snapshot: this.snapshot })
-    return this.snapshot
+    // 发给渲染层的快照必须脱敏（去掉 settingsConfig 里的凭证）；主进程内部仍保留完整快照
+    this.deps.emit({ type: 'providers-changed', snapshot: redactSnapshot(this.snapshot) })
+    return redactSnapshot(this.snapshot)
   }
 
   listTaskViews(): TaskView[] {
@@ -4114,6 +4211,14 @@ export class TaskService {
         )
       )
     }
+    if (created.length > 0) {
+      const settings = this.getSettings()
+      const newestFirst = created.map((t) => t.workdir).reverse()
+      const workdirs = [...new Set([...newestFirst, ...settings.recentWorkdirs])].slice(0, 8)
+      if (JSON.stringify(workdirs) !== JSON.stringify(settings.recentWorkdirs)) {
+        this.saveSettings({ ...settings, recentWorkdirs: workdirs })
+      }
+    }
     this.emitTasksChanged()
     this.schedule()
     return created
@@ -4122,7 +4227,7 @@ export class TaskService {
   schedule(): void {
     if (this.shuttingDown) return
     const settings = this.getSettings()
-    const ids = pickNextTasks(listTasks(this.deps.db), settings.maxConcurrent)
+    const ids = pickNextTasks(listTasks(this.deps.db).filter((t) => !t.archived), settings.maxConcurrent)
     for (const id of ids) void this.startTask(id)
   }
 
@@ -4278,7 +4383,7 @@ export class TaskService {
     const task = getTask(this.deps.db, taskId)
     if (!task || task.status !== 'queued') return
     const settings = this.getSettings()
-    const provider = this.snapshot.providers.find((p) => p.id === task.providerId) ?? null
+    const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent) ?? null
     const panelEnv: Record<string, string> = {
       AGENT_PANEL_TASK_ID: task.id,
       AGENT_PANEL_HOOK_URL: this.deps.hookUrl,
@@ -4348,7 +4453,7 @@ export class TaskService {
     if (!task) return
     const u = getUsage(this.deps.db, taskId)
     if (!u) return
-    const provider = this.snapshot.providers.find((p) => p.id === task.providerId)
+    const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent)
     const r = computeCost(
       { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, cacheWrite: u.cacheWriteTokens },
       u.model ?? task.model,
@@ -4439,6 +4544,8 @@ export class TaskService {
 
 运行：`npx vitest run tests/unit/taskService.test.ts`
 预期：全部 PASS。
+
+> 实现修订（质量审查后）：`deleteTask` 以 `sessions.isAlive` 判活（含 idle），先注销监控/删 DB 行/清内存与去重键再 kill，结束后 `schedule()`；删除共享 `codexHome` 前检查剩余引用并通过 `appData/codex-homes` 路径校验（异常值忽略/拒绝删除）。`schedule()` 过滤 `!(t.archived && t.status === 'queued')`（归档活跃任务仍计并发）并加同步重入保护。`handleTerminalData` 按 UTF-8 字节计 5MB 上限（超限保留旧尾部+新数据尾部并加提示头，任务不存在直接返回）。`startTask` 同步化并整体 try/catch/finally，失败时清理/告警/调度全部 `safeRaise`/`safeEmit` 隔离、失败信息截断 500；`handleMonitorStatus`/`handleTurnEnd` 在 `cancelRequested` 时忽略；`shutdown` 注销全部监控 runtime 并确保 `killAll` 执行。`runNow` 批量按输入顺序分配 queueOrder；`archiveTask(false)` 与 `recoverOnStartup()` 触发调度；`reorderQueue` 全量归一化 queued 顺序；`logFilePath`/`getTerminalHistory` 校验 taskId 与任务存在；`recentWorkdirs` 静默持久化不广播 settings-changed。
 
 - [ ] **步骤 5：运行全部单测并提交**
 
@@ -4698,6 +4805,8 @@ export class VersionManager {
 运行：`npx vitest run tests/unit/versionManager.test.ts`
 预期：全部 PASS。
 
+> 实现修订（质量审查后）：`defaultVersionDeps` 不使用 `shell: true`，统一经 `buildSpawnSpec` 直连可执行入口；`exec`/`runStream` 支持超时与 `AbortSignal`，超时/取消时用 `taskkill /PID <pid> /T /F`（Windows）清理进程树；`runStream` 输出仅保留尾部 256KB、`onChunk` 异常隔离、统一 settle 一次。`VersionManager` 对 agent 做运行时白名单校验，新增 `cancel(agent)` / `dispose()`；`check` 与 `npm view` 并行并用 `epoch/checkSeq` 防止旧结果覆盖升级后的缓存；`upgrade` 成功直接读本地版本刷新缓存（不依赖 `npm view`），失败输出过滤堆栈/日志路径、脱敏并限长；`compareSemver`/`parseLocalVersion`/npm 输出解析补强（前导 v、预发布、构建元数据、带引号输出）。测试补齐非法 agent、并发升级/检查、取消与 dispose、错误文案与解析边界。
+
 - [ ] **步骤 5：Commit**
 
 ```bash
@@ -4710,6 +4819,13 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 ---
 
 ## 任务 15：cc-switch「设为默认」写回
+
+> **根据 `docs/superpowers/verification-notes.md` §3 的修正（实现前必读）：**
+> 1. 真实 live 写回是「合并」而非整文件替换：`~/.claude/settings.json` 含 CLI/用户写入的 `autoMode`、`modelSettings` 等未知顶层键，写回时只能替换 `env`（以及 provider 提供的键），必须保留未知顶层键；写前备份。
+> 2. `~/.codex/config.toml` 里有 provider config 不包含的内容：用户段（`[projects.*]`、`[tui]`、`[windows]`、`[mcp_servers.*]`）、`approval_policy` / `sandbox_mode` 等顶层键，以及 `[model_providers.custom]` 里的 `experimental_bearer_token`；且当前没有 `~/.codex/auth.json`。写回时**不能**用 provider config 整文件覆盖，而应合并：以 provider config 为基础更新它声明的顶层键与表，同时保留现有文件中 provider 未声明的顶层键、表与表内未知键（如 `experimental_bearer_token`、`projects.*`、`[mcp_servers.*]`）；若 provider `auth.OPENAI_API_KEY` 存在且现有文件使用 `experimental_bearer_token`，同步更新该值；`modelCatalog` 仍写 `cc-switch-model-catalog.json`；只有在无法判断时再写 `auth.json`。
+> 3. `cc-switch.db` 的 `settings` 表存在 `common_config_claude`（JSON）、`common_config_codex`（TOML）；本任务默认**不**注入它们（保持现有文件里已有的内容），除非任务实施时实测一次真实 cc-switch 切换证明 cc-switch 会合并它们——改前先 `git`/文件备份，实测结论追加到 `verification-notes.md`。
+> 4. 实现 `mergeCodexConfig(existingToml, providerConfig)` 纯函数并单测：输入现有 config.toml（含 `[projects.'c:\demo']`、`[model_providers.custom]` 内 `experimental_bearer_token`、`[mcp_servers.rea]`）与 provider config，断言结果包含 provider 的 `model`/`[model_providers.custom]` 字段，同时保留用户段、未知顶层键与 `experimental_bearer_token`。测试 fixture 相应更新。
+> 5. 备注：provider 主键是 `id + app_type`，更新 `is_current` 时已按 `app_type` 限定，保持不变。
 
 **文件：**
 - 创建：`src/main/config/ccSwitchWriter.ts`
@@ -4946,6 +5062,8 @@ export function setDefaultProvider(opts: SetDefaultOptions): { ok: boolean; erro
 预期：全部 PASS。
 
 > 注意：规格 §14 第 3 项验证完成后，若实测 cc-switch 写盘内容与本实现（`env` 整体替换、`config.toml` 原样写入）不同，须在此处按实测结果调整并更新测试。`assertNotRunning` 在任务 16 的 IPC 层接入（Windows 下用 `tasklist` 检查 `cc-switch` 进程；实现一个 `isCcSwitchRunning()`：执行 `tasklist /FI "IMAGENAME eq cc-switch.exe" /NH`，输出包含 `cc-switch` 则返回“请先关闭 cc-switch 再操作”）。
+>
+> 实现修订（质量审查后）：`mergeCodexConfig` 不再手写 TOML 解析，改用 `smol-toml` 的 `parse`/`stringify` 做深度合并（plain object 递归合并，数组/标量替换，保留未知顶层键、用户段与表内未知键；写入前重新 parse 复核合法性；幂等）；bearer 判定基于合并后目标表是否含 `experimental_bearer_token`。非 bearer 路径写 `auth.json` 前先与既有内容合并（保留 `tokens` 等未知键），bearerUpdated 时不写 auth。备份包含 `cc-switch.db` 的 `-wal`/`-shm` sidecar，恢复按 db→wal→shm 覆盖/删除；写库 `{ fileMustExist: true, timeout: 5000 }`；备份目录冲突时递增后缀、POSIX 收紧权限；`restoreBackups` 返回失败列表，失败列表非空时错误文案如实提示“已恢复部分文件”。catalog 存在时统一将顶层 `model_catalog_json` 设为 `cc-switch-model-catalog.json` 并写文件，不存在且指向该托管文件时移除键与旧文件。写后校验额外直查 DB `is_current`。`mergeClaudeSettings` 对非 env 的 plain object 做深度合并，`env` 整体替换。
 
 - [ ] **步骤 5：Commit**
 
@@ -5001,6 +5119,7 @@ import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
 import { getDailyTotals, dayKey } from './db/usageRepo'
 import { sendWebhook } from './alerts/webhook'
 import { setDefaultProvider } from './config/ccSwitchWriter'
+import { redactSnapshot } from './config/ccSwitch'
 import type { AppContext } from './appContext'
 
 function isCcSwitchRunning(): boolean {
@@ -5041,7 +5160,7 @@ export function registerIpc(ctx: AppContext): void {
   ipcMain.on(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => taskService.resizeTerminal(id, cols, rows))
   ipcMain.handle(IPC.dailyTotals, () => getDailyTotals(db, dayKey(Date.now())))
 
-  ipcMain.handle(IPC.providersGet, () => taskService.getSnapshot())
+  ipcMain.handle(IPC.providersGet, () => redactSnapshot(taskService.getSnapshot()))
   ipcMain.handle(IPC.providersRefresh, () => taskService.refreshProviders())
   ipcMain.handle(IPC.providersSetDefault, (_e, agent: 'claude' | 'codex', providerId: string) => {
     const r = setDefaultProvider({
@@ -5385,6 +5504,8 @@ export {}
 
 运行：`npm run typecheck && npm run build && npm test`
 预期：均通过。
+
+> 实现修订（质量审查后）：主进程新增纯函数校验模块 `src/main/validation.ts`：`sanitizeSettings`（以既有设置与默认值为底合并校验：`maxConcurrent` 夹紧 1..20、枚举/布尔/数值/渠道/webhook 校验，`recentWorkdirs` 始终保留主进程侧值防渲染层旧值覆盖）、`validateTaskInputs`（数组/条目/agent/长度上限校验并规范化 trim）、`isSafeId`/`isSafeProviderId`/`sanitizeWebhookConfig`/`isValidTerminalData`；`TaskService.saveSettings` 存/发合并后设置；`ipc.ts` 对任务创建、终端写入（≤256KB）、各 id、告警 id、webhook 配置、providerId 做边界校验，设置保存切换到 global 钩子模式时尝试 `ensureGlobalClaudeHooks`（失败仅记录）。`AlertService` 增加 `onChange` 回调，插入告警与 webhook 结果写回时广播 `alerts-changed`（实时刷新 UI）；`alertsMarkRead` 不再重复 `updateTray`。`index.ts`：`AppInfo.nodeAvailable`、`loadURL/loadFile` 失败提示、`uncaughtException/unhandledRejection` 记录、timer 回调隔离、`recoverOnStartup` 移到窗口/托盘创建后、`emit` 对 `new-task/open-task/play-sound` 在渲染层未就绪时缓冲并在 did-finish-load 冲刷、`close` 仅在托盘存在时隐藏、`before-quit` 幂等并停止 HookServer/销毁托盘/关闭 DB、`updateTray` 用 SQL 聚合计数并缓存图标、`app.setAppUserModelId`、`sandbox: true`、tasklist 绝对路径、npm registry 缓存进行中 Promise、升级 busy/取消时不重复 checkAll。新增 `tests/unit/validation.test.ts` 与 alerts `onChange` 断言。
 
 - [ ] **步骤 5：Commit**
 
@@ -5897,6 +6018,8 @@ createRoot(document.getElementById('root')!).render(<App />)
 ```
 
 - [ ] **步骤 5：类型检查与提交**
+
+> 实现修订（质量审查后）：重命名输入框处理 IME 组合态（`isComposing`/keyCode 229 时不提交/Escape），空标题或未变化不发 IPC，`maxLength=60`，编辑 token 防晚到请求关闭新编辑；右键菜单坐标 clamp 到视口并支持 Escape/捕获阶段 mousedown 关闭；恢复菜单项仅在 `cliSessionId` 存在且状态非 running/waiting_permission/queued 时可用；侧栏 token 用 `totalTokens`、排队按 `queueOrder`、无开始时间显示 `—`、显示 agent 徽标。`usePanelData` 对 tasks/daily/alerts 刷新用容错并行并在失败后补拉；`TerminalPane` 增加交互模式自动聚焦、resize 去重、交互模式 `convertEol:false`；`TopBar` 增加 `maxConcurrent` 显示 `并发 {running+waiting}/{max} · 排队 {queued}`；`utils` 数值兜底与单例 AudioContext；`preload.onEvent` 改为单监听 + Set 分发。新增 `tests/unit/rendererUtils.test.ts`。
 
 运行：`npm run typecheck`
 预期：通过（`App.tsx` 仍为任务 1 的占位实现，不引用未创建组件）。
@@ -6466,6 +6589,8 @@ export default function App(): JSX.Element {
 
 运行：`npm run typecheck && npm run build`
 预期：通过。
+
+> 实现修订（审查后）：App 按 TopBar 必填 `maxConcurrent` 传 `settings?.maxConcurrent ?? 3`；顶栏 running/waiting 统计全部任务（归档运行中任务仍占并发槽）、queued 排除已归档，与调度器 active 口径一致。QueueDrawer 排除 `archived && queued`；采用乐观顺序 + 串行 flush（共享 `reconcileQueueOrder`）修复快速重排竞态；保存并发夹紧 1..20 并反馈失败/回滚；取消排队二次确认。NewTaskDialog 与 QueueDrawer 的 overlay 改用 `onMouseDown` 判定 `e.target === e.currentTarget`，避免在弹窗内拖选到外部松开时误关闭。SessionView：重命名 IME 防护/`maxLength=60`/防重复提交、复制摘要检测剪贴板并反馈失败、操作失败行内错误（`formatIpcError`）、恢复附加消息 `maxLength=20000` 且主进程 `tasksResume` 校验 `MAX_PROMPT_LENGTH`、App 传 `key={task.id}` 重置状态；会话视图任务暂不可见时显示占位与返回宫格。NewTaskDialog：settings 晚到回填工作目录、切 agent/provider 清 model、prompt 逐条长度 20000 与条数 100 校验、刷新 busy。App：弹窗互斥、`new-task`/`open-task` 事件关闭弹窗、错误提示统一。共享 `canResumeTask`/`isImeComposing`/`elapsedLabel`/`formatIpcError`/`reconcileQueueOrder` 并补单测（15 文件 / 324 用例）；`styles.css` 增加 `.session-title` 省略。已知限制（后续迭代）：宫格 xterm 未做懒挂载、每秒 tick 未下沉、Sidebar 操作失败仍静默、长度/条数上限常量在渲染层与主进程各有一份。
 
 - [ ] **步骤 5：Commit**
 
@@ -7046,6 +7171,8 @@ export default function App(): JSX.Element {
 运行：`npm run typecheck && npm run build`
 预期：通过。
 
+> 实现修订（审查后）：AlertCenter 与 SettingsDialog 采用 overlay `onMouseDown` 目标判定 + Escape（IME 防护）+ 统一 `busyBlockClose`（saving/upgrading/设为默认/刷新/检查/Webhook 测试）约束关闭与保存；全部异步 IPC 失败用 `formatIpcError` 行内反馈并加 `mountedRef` 防卸载后回调/状态更新；SettingsDialog 升级状态机用 `activeAgentRef` 过滤事件并按 agent 匹配，`upgrading` 仅在 `await upgradeAgent`（主进程完成 checkAll 后）的 `finally` 清除，检查与升级互斥、输出自动滚动；告警/队列数值改为字符串输入态，失焦/保存时用共享 `parseClampedInt` 解析夹紧（空/非法行内报错，不静默改值）；Webhook 测试用序号守卫丢弃过期结果，URL 校验抽到共享 `isValidWebhookUrl`（前缀 + new URL + 无空白/控制字符 + 2048 与主进程对齐），secret 输入为 password；cc-switch 来自缓存时禁用“设为默认”，确认文案按 agent 精确到全局文件并展示备份目录，升级确认含包名；集成状态显示 Node.js 可用性并在 `nodeAvailable=false` 时黄色告警且禁用检查/升级；两弹窗 `memo` 防每秒 tick 重渲染；AlertCenter “查看”仅调 `onOpenTask`、已读操作加同步防重。单测 15 文件 / 333 用例。已知限制：App 事件（new-task/open-task）仍可在升级中强制关闭设置弹窗（主进程升级继续，完成后 versions-changed 刷新；残留输出被忽略）；主进程 Webhook URL 校验仍仅前缀正则+长度（渲染层更严格，方向安全）。
+
 - [ ] **步骤 5：Commit**
 
 ```bash
@@ -7257,6 +7384,8 @@ describe('端到端任务流（假 Codex agent）', () => {
 
 - [ ] **步骤 3：运行全部测试并提交**
 
+> 实现修订（审查后）：fake-agent 在写入 `turn_context/token_count/item_completed` 后同步调用 reporter（先完成 hook 的 `thread-id` 与 `turn_end`），再追加 `task_complete`，消除日志先 idle 而 `cliSessionId` 未写入的竞态；reporter 路径经 spawner 子进程 env 注入（不修改 `process.env`），`CODEX_HOME` 为空时明确失败。集成测试用 `import.meta.url` 定位脚本、捕获 stdout/stderr 尾部与轮询异常用于诊断、`waitFor` 5s、`close` 事件 + UTF-8 编码、cleanup 逆序并等待子进程退出后再删临时目录、清理失败 `console.warn`；保留 usage 1200/30/100、model、tool_use、turn_end/completed 各 1 次、closed+exitCode 0 断言，并新增无 notify 时仅靠日志解析进入 idle 的 fallback 用例（16 文件 / 335 用例）。为让真机验收第 11 条可执行，`SettingsDialog` 集成状态页新增 `claudeHooksMode` 下拉（flag/global，保存时主进程 `settingsSave` 负责备份合并全局 hooks），并补充说明文字。`smoke-checklist.md` 修正第 5 条告警类型（failed/interrupted 视退出码）、第 11 条改用 UI 入口与可观察判据（6 个 hook 事件含 SessionEnd）、第 12 条 notify 观察判据、第 13 条 `--` 参数顺序、第 14 条无 node PATH 需用构建后的 electron.exe 验收、第 9 条并入 cc-switch 写回真实切换流程与风险提示。
+
 运行：`npm test && npm run typecheck`
 预期：全部 PASS。
 
@@ -7426,6 +7555,8 @@ npm run package      # 构建并打包到 release/（NSIS 安装包 + 免安装�
 运行：`npm run package`
 预期：`release/` 下生成安装包与 `win-unpacked/` 目录；启动 `release/win-unpacked/Agent Panel.exe` 能打开面板（无真实 API 调用时也应正常显示空状态）。若打包环境暂时缺少签名/网络，可用 `npx electron-builder --dir` 先验证免安装目录版。
 
+> 实现修订（打包验证后）：`npmRebuild: true` 在本机因缺少 Visual Studio Build Tools（node-gyp 找不到 VS）失败，改为 `npmRebuild: false`：`better-sqlite3@13.2.0` 与 `node-pty` 自带 win32-x64 预编译二进制，经 `asarUnpack` 解包后在 Electron 45.8.2 下以 `ELECTRON_RUN_AS_NODE=1 "release/win-unpacked/Agent Panel.exe"` 从打包 asar 实测 `better-sqlite3` 查询与 `node-pty` spawn 均可用；README 已说明原因与更换 Electron/平台时的复核方式。`src/main/index.ts` 的 `setAppUserModelId` 改为 `com.oksec.agent-panel` 与 `appId` 对齐。`npx electron-builder --dir` 与 `npm run package` 均成功：`release/Agent Panel Setup 0.1.0.exe`（约 130MB，未签名）与 `release/win-unpacked/`（约 407MB）；`resources/` 下四个 extraResources 文件与 `app.asar.unpacked` 两个原生模块的预编译二进制均已核对存在。未启动真实 GUI（窗口/托盘/Toast AUMID/安装流程留待 smoke-checklist 第 16 条真机验收）。`gen-assets.mjs` 以脚本位置定位仓库根并生成三张 PNG；`scripts/gen-assets.mjs`、图标、`pricing-fallback.json`、`electron-builder.yml`（含注释）、README 已提交。已知非阻塞优化（未做）：裁剪 asarUnpack 中非 win32-x64 平台二进制/源码与多余 Electron locales 可减小约 30MB+ 解包体积；托盘 16×16 图标在高 DPI 下可补 `@2x` 变体。
+
 - [ ] **步骤 4：最终检查与提交**
 
 运行：`npm test && npm run typecheck && npm run build`
@@ -7442,3 +7573,5 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 删除头脑风暴阶段留在 `C:\Projects\tmp\agent-panel-brainstorm` 的原型文件（不属于项目仓库）。
 
+
+> 最终整体审查修订（合并前）：修复 Claude transcript 错挂问题——无 sessionId 的回退扫描阈值由 `startedAt - 5000` 收紧为 `startedAt`；`MonitorService` 记录 `tailerPath` 并隔离跨任务占用（模糊绑定时排除其它 Claude runtime 已占用路径，自定义 locate 也做二次防御）；`SessionStart`/会话 ID 到达且精确路径与当前 tailer 不同时丢弃旧 tailer，待精确文件出现后从 0 读取。删除任务后补发 `alerts-changed`，Toast Notification 以 `liveNotifications` Set 持有直至 click/close/failed 或退出；测试夹具与验证笔记中的内部域名/Provider 名替换为 `example.com` / `demo`。已知残余（非阻塞，记录备查）：会话 ID 到达前窗口期内若 hooks 不可用仍可能发生模糊匹配互换/错挂（后续可评估启动时 `--session-id <uuid>` 预生成）；切换精确文件时之前已发出的用量增量无法回滚、内存进度计数可能残留；stuck 告警未计入终端输出增长；运行时长按墙钟计算（idle 期间仍累加）；recentWorkdirs 写入后不主动广播；新建任务不校验目录存在/CLI 可用；会话视图无 Esc 退出/最近事件展示；Webhook 消息字段与连续失败提示从简；global hooks 保存失败仅主进程日志；CMD 兜底路径仍存在参数二次解析风险（npm 标准 shim 已解析为直接启动）；Codex 多行 notify 去重未处理；版本升级无取消入口。
