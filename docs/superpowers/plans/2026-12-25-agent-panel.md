@@ -4031,7 +4031,7 @@ import { buildClaudeLaunch } from '../sessions/claudeLaunch'
 import { buildCodexHome, buildCodexLaunch } from '../sessions/codexLaunch'
 import { writeClaudeHooksSettings } from '../sessions/hooksSettings'
 import type { LaunchSpec } from '../sessions/launchTypes'
-import { loadProviderSnapshot } from '../config/ccSwitch'
+import { loadProviderSnapshot, redactSnapshot } from '../config/ccSwitch'
 import { computeCost, loadPricing, type ModelPrice } from '../config/pricing'
 import { locateClaudeTranscript, locateCodexTranscript } from '../monitor/transcriptLocator'
 import type { PanelEvent } from '../../shared/ipc'
@@ -4128,8 +4128,9 @@ export class TaskService {
   refreshProviders(): ProviderSnapshot {
     this.snapshot = loadProviderSnapshot(this.deps.db, this.deps.ccSwitchDir, this.clock())
     this.pricing = loadPricing(this.deps.ccSwitchDir, this.deps.pricingFallbackPath)
-    this.deps.emit({ type: 'providers-changed', snapshot: this.snapshot })
-    return this.snapshot
+    // 发给渲染层的快照必须脱敏（去掉 settingsConfig 里的凭证）；主进程内部仍保留完整快照
+    this.deps.emit({ type: 'providers-changed', snapshot: redactSnapshot(this.snapshot) })
+    return redactSnapshot(this.snapshot)
   }
 
   listTaskViews(): TaskView[] {
@@ -4164,6 +4165,14 @@ export class TaskService {
         )
       )
     }
+    if (created.length > 0) {
+      const settings = this.getSettings()
+      const newestFirst = created.map((t) => t.workdir).reverse()
+      const workdirs = [...new Set([...newestFirst, ...settings.recentWorkdirs])].slice(0, 8)
+      if (JSON.stringify(workdirs) !== JSON.stringify(settings.recentWorkdirs)) {
+        this.saveSettings({ ...settings, recentWorkdirs: workdirs })
+      }
+    }
     this.emitTasksChanged()
     this.schedule()
     return created
@@ -4172,7 +4181,7 @@ export class TaskService {
   schedule(): void {
     if (this.shuttingDown) return
     const settings = this.getSettings()
-    const ids = pickNextTasks(listTasks(this.deps.db), settings.maxConcurrent)
+    const ids = pickNextTasks(listTasks(this.deps.db).filter((t) => !t.archived), settings.maxConcurrent)
     for (const id of ids) void this.startTask(id)
   }
 
@@ -4328,7 +4337,7 @@ export class TaskService {
     const task = getTask(this.deps.db, taskId)
     if (!task || task.status !== 'queued') return
     const settings = this.getSettings()
-    const provider = this.snapshot.providers.find((p) => p.id === task.providerId) ?? null
+    const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent) ?? null
     const panelEnv: Record<string, string> = {
       AGENT_PANEL_TASK_ID: task.id,
       AGENT_PANEL_HOOK_URL: this.deps.hookUrl,
@@ -4398,7 +4407,7 @@ export class TaskService {
     if (!task) return
     const u = getUsage(this.deps.db, taskId)
     if (!u) return
-    const provider = this.snapshot.providers.find((p) => p.id === task.providerId)
+    const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent)
     const r = computeCost(
       { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, cacheWrite: u.cacheWriteTokens },
       u.model ?? task.model,
@@ -5058,6 +5067,7 @@ import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
 import { getDailyTotals, dayKey } from './db/usageRepo'
 import { sendWebhook } from './alerts/webhook'
 import { setDefaultProvider } from './config/ccSwitchWriter'
+import { redactSnapshot } from './config/ccSwitch'
 import type { AppContext } from './appContext'
 
 function isCcSwitchRunning(): boolean {
@@ -5098,7 +5108,7 @@ export function registerIpc(ctx: AppContext): void {
   ipcMain.on(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => taskService.resizeTerminal(id, cols, rows))
   ipcMain.handle(IPC.dailyTotals, () => getDailyTotals(db, dayKey(Date.now())))
 
-  ipcMain.handle(IPC.providersGet, () => taskService.getSnapshot())
+  ipcMain.handle(IPC.providersGet, () => redactSnapshot(taskService.getSnapshot()))
   ipcMain.handle(IPC.providersRefresh, () => taskService.refreshProviders())
   ipcMain.handle(IPC.providersSetDefault, (_e, agent: 'claude' | 'codex', providerId: string) => {
     const r = setDefaultProvider({
