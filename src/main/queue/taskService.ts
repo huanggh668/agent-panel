@@ -783,6 +783,10 @@ export class TaskService {
       if (updated) {
         if (next === 'failed') this.safeRaise(updated, 'failed', `任务失败（退出码 ${exitCode}）：${task.title}`)
         else if (next === 'interrupted') this.safeRaise(updated, 'interrupted', `会话意外中断：${task.title}`)
+        else if (next === 'closed' && task.agent === 'opencode') {
+          // opencode run 正常退出即视为完成（无 transcript/hook 触发 turn_end）
+          this.safeRaise(updated, 'completed', `${task.title} 已完成本轮任务`)
+        }
       }
       this.safeEmit({ type: 'terminal-exit', taskId, exitCode })
       this.emitTasksChanged()

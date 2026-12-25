@@ -41,11 +41,13 @@ export function buildOpenCodeLaunch(input: {
   const cfg = buildOpenCodeConfig(input.provider)
   if (cfg) env.OPENCODE_CONFIG_CONTENT = JSON.stringify(cfg)
 
-  const args: string[] = []
+  // 非交互 run：session idle 后退出，便于面板按进程退出判定完成
+  const args: string[] = ['run']
+  // 当前面板不捕获 opencode sessionId，因此无法恢复；若后续捕获可直接使用 -s。
   if (input.resumeSessionId) args.push('-s', input.resumeSessionId)
   const model = typeof input.model === 'string' ? input.model.trim() : ''
   if (model) args.push('-m', model)
   const prompt = typeof input.prompt === 'string' ? input.prompt : ''
-  if (prompt.trim()) args.push('--prompt', prompt)
+  if (prompt.trim()) args.push(prompt.startsWith('-') ? ` ${prompt}` : prompt)
   return { command: 'opencode', args, env, codexHome: null }
 }

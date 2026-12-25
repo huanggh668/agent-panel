@@ -406,6 +406,64 @@ describe('ompLaunch', () => {
     expect(fs.readFileSync(path.join(home, 'config.yml'), 'utf8')).toBe('skills:\n  enableClaudeUser: true\n')
   })
 
+  it('selects the providers-map key by name, then id, then first key and uses its first model', () => {
+    const providers = {
+      alpha: { name: 'Alpha', models: [{ id: 'alpha-1' }, { id: 'alpha-2' }] },
+      beta: { name: 'Beta', models: ['beta-1', { id: 'beta-2' }] },
+      gamma: { name: 'Gamma', models: [{ id: 'gamma-1' }] }
+    }
+    const mk = (over: Partial<ProviderInfo>): ProviderInfo => ({
+      ...piProvider,
+      id: 'p1',
+      models: ['provider-first'],
+      settingsConfig: { name: 'beta', providers, models: [{ id: 'cfg-first' }] },
+      ...over
+    })
+
+    // cfg.name 命中 map key，默认模型取该条目的 models[0]（优先于 provider.models / cfg.models）
+    const byName = mk({})
+    expect(ompProviderKey(byName)).toBe('beta')
+    expect(ompModelRef(byName, null)).toBe('beta/beta-1')
+    expect(ompModelRef(byName, 'explicit')).toBe('beta/explicit')
+
+    // name 未命中时用 provider.id 命中的 key
+    const byId = mk({ id: 'alpha', settingsConfig: { name: 'nope', providers, models: [{ id: 'cfg-first' }] } })
+    expect(ompProviderKey(byId)).toBe('alpha')
+    expect(ompModelRef(byId, null)).toBe('alpha/alpha-1')
+
+    // 都不命中时取第一个 key
+    const byFirst = mk({ id: 'p1', settingsConfig: { providers, models: [{ id: 'cfg-first' }] } })
+    expect(ompProviderKey(byFirst)).toBe('alpha')
+    expect(ompModelRef(byFirst, null)).toBe('alpha/alpha-1')
+
+    // map 条目缺 models 时回退 provider.models[0] / cfg.models[0]
+    const emptyEntry = mk({
+      id: 'p1',
+      settingsConfig: { name: 'gamma', providers: { gamma: { name: 'Gamma' } }, models: [{ id: 'cfg-first' }] }
+    })
+    expect(ompProviderKey(emptyEntry)).toBe('gamma')
+    expect(ompModelRef(emptyEntry, null)).toBe('gamma/provider-first')
+    const noProviderModels = mk({
+      id: 'p1',
+      models: [],
+      settingsConfig: { name: 'gamma', providers: { gamma: { name: 'Gamma', models: [] } }, models: [{ id: 'cfg-first' }] }
+    })
+    expect(ompModelRef(noProviderModels, null)).toBe('gamma/cfg-first')
+
+    // writeOmpHome 与 --model 使用同一个 key
+    const home = path.join(tmp(), 'omp-map-home')
+    writeOmpHome(home, byName)
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'models.json'), 'utf8'))).toEqual({ providers })
+    const spec = buildOmpLaunch({
+      provider: byName, model: null, prompt: 'p', ompHome: home,
+      baseEnv: {}, panelEnv: {}, sessionId: 'uuid-1'
+    })
+    expect(spec.args.slice(0, 2)).toEqual(['--model', 'beta/beta-1'])
+    const modelRef = spec.args[1]!
+    expect(modelRef.split('/')[0]).toBe(ompProviderKey(byName))
+    expect(Object.prototype.hasOwnProperty.call(providers, modelRef.split('/')[0])).toBe(true)
+  })
+
   it('builds a new omp session with model, session dir, session id and prompt', () => {
     const home = path.join(tmp(), 'omp-home')
     const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', EMPTY: undefined }
@@ -515,14 +573,14 @@ describe('opencodeLaunch', () => {
     expect(buildOpenCodeConfig({ ...opencodeProvider, settingsConfig: { model: 'only-model' } })).toBeNull()
   })
 
-  it('injects OPENCODE_CONFIG_CONTENT and builds args', () => {
+  it('injects OPENCODE_CONFIG_CONTENT and builds non-interactive run args', () => {
     const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', EMPTY: undefined }
     const spec = buildOpenCodeLaunch({
       provider: opencodeProvider, model: ' acme/gpt-x ', prompt: 'hello', baseEnv,
       panelEnv: { AGENT_PANEL_TASK_ID: 't1' }, resumeSessionId: 'sid-1'
     })
     expect(spec.command).toBe('opencode')
-    expect(spec.args).toEqual(['-s', 'sid-1', '-m', 'acme/gpt-x', '--prompt', 'hello'])
+    expect(spec.args).toEqual(['run', '-s', 'sid-1', '-m', 'acme/gpt-x', 'hello'])
     expect(JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT)).toEqual(buildOpenCodeConfig(opencodeProvider))
     expect(spec.env.PATH).toBe('C:\\bin')
     expect(spec.env.AGENT_PANEL_TASK_ID).toBe('t1')
@@ -536,13 +594,27 @@ describe('opencodeLaunch', () => {
       provider: null, model: '  ', prompt: ' \n ', baseEnv: { PATH: 'C:\\bin' }, panelEnv: {}
     })
     expect(spec.env).not.toHaveProperty('OPENCODE_CONFIG_CONTENT')
-    expect(spec.args).toEqual([])
+    expect(spec.args).toEqual(['run'])
 
     const withModel = buildOpenCodeLaunch({
       provider: { ...opencodeProvider, settingsConfig: {} }, model: 'm', prompt: 'p', baseEnv: {}, panelEnv: {}
     })
     expect(withModel.env).not.toHaveProperty('OPENCODE_CONFIG_CONTENT')
-    expect(withModel.args).toEqual(['-m', 'm', '--prompt', 'p'])
+    expect(withModel.args).toEqual(['run', '-m', 'm', 'p'])
+  })
+
+  it('passes dash-leading opencode prompts with a leading space and never uses --prompt', () => {
+    const dash = buildOpenCodeLaunch({
+      provider: null, model: null, prompt: '- hello', baseEnv: {}, panelEnv: {}
+    })
+    expect(dash.args).toEqual(['run', ' - hello'])
+    expect(dash.args).not.toContain('--prompt')
+    expect(dash.args).not.toContain('--')
+
+    const resumeOnly = buildOpenCodeLaunch({
+      provider: null, model: null, prompt: '继续', baseEnv: {}, panelEnv: {}, resumeSessionId: 'sid-2'
+    })
+    expect(resumeOnly.args).toEqual(['run', '-s', 'sid-2', '继续'])
   })
 })
 

@@ -7,7 +7,11 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
-function firstCfgModelId(raw: unknown): string {
+function providersMapOf(cfg: Record<string, unknown>): Record<string, unknown> | null {
+  return isPlainObject(cfg.providers) ? cfg.providers : null
+}
+
+function firstModelId(raw: unknown): string {
   if (!Array.isArray(raw)) return ''
   const first = raw[0]
   if (typeof first === 'string') return first.trim()
@@ -18,16 +22,35 @@ function firstCfgModelId(raw: unknown): string {
 export function ompProviderKey(provider: ProviderInfo): string {
   const cfg = provider.settingsConfig ?? {}
   const name = typeof cfg.name === 'string' ? cfg.name.trim() : ''
+  const map = providersMapOf(cfg)
+  if (map) {
+    const keys = Object.keys(map)
+    if (keys.length > 0) {
+      const hasKey = (k: string): boolean => Object.prototype.hasOwnProperty.call(map, k)
+      if (name && hasKey(name)) return name
+      if (hasKey(provider.id)) return provider.id
+      return keys[0]
+    }
+  }
   return name || provider.id
+}
+
+function selectedMapEntry(provider: ProviderInfo, cfg: Record<string, unknown>): Record<string, unknown> | null {
+  const map = providersMapOf(cfg)
+  if (!map) return null
+  const entry = map[ompProviderKey(provider)]
+  return isPlainObject(entry) ? entry : null
 }
 
 export function ompModelRef(provider: ProviderInfo, model: string | null): string | null {
   const cfg = provider.settingsConfig ?? {}
   const key = ompProviderKey(provider)
+  const mapEntry = selectedMapEntry(provider, cfg)
   const m =
     (typeof model === 'string' ? model.trim() : '') ||
+    (mapEntry ? firstModelId(mapEntry.models) : '') ||
     (provider.models[0] ?? '').trim() ||
-    firstCfgModelId(cfg.models)
+    firstModelId(cfg.models)
   if (!m) return null
   return m.startsWith(`${key}/`) ? m : `${key}/${m}`
 }

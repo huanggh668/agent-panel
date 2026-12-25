@@ -1,4 +1,9 @@
 import { eventTs, type ParsedEvent } from './parsedEvent'
+import type { TodoItem } from '../../shared/types'
+
+export interface OmpTodoState {
+  todos: TodoItem[]
+}
 
 function truncate(s: string, n = 80): string {
   const one = s.replace(/\s+/g, ' ').trim()
@@ -29,30 +34,137 @@ const USAGE_FIELDS = {
   cacheWrite: ['cacheWrite', 'cache_creation_input_tokens', 'cacheWriteTokens', 'cache_creation']
 } as const
 
+function pickDisplay(...values: unknown[]): string {
+  for (const v of values) {
+    if (v === undefined || v === null) continue
+    return typeof v === 'string' ? v : String(v)
+  }
+  return ''
+}
+
+function editPathFromInput(input: unknown): string {
+  if (typeof input !== 'string') return ''
+  const firstLine = input.split(/\r?\n/, 1)[0] ?? ''
+  const match = firstLine.match(/^\s*\[([^\]]+)\]/)
+  if (!match) return ''
+  const inner = match[1]
+  const hash = inner.indexOf('#')
+  return (hash >= 0 ? inner.slice(0, hash) : inner).trim()
+}
+
+function parseUsageEvent(
+  o: Record<string, unknown>,
+  rawUsage: unknown,
+  model: string | null,
+  ts: number
+): ParsedEvent | null {
+  if (typeof o.id !== 'string' || o.id.length === 0 || !isPlainObject(rawUsage)) return null
+  const input = finiteField(rawUsage, USAGE_FIELDS.input)
+  const output = finiteField(rawUsage, USAGE_FIELDS.output)
+  const cacheRead = finiteField(rawUsage, USAGE_FIELDS.cacheRead)
+  const cacheWrite = finiteField(rawUsage, USAGE_FIELDS.cacheWrite)
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) {
+    return null
+  }
+  return {
+    kind: 'usage',
+    messageId: o.id,
+    model,
+    input: finiteNonNeg(input),
+    output: finiteNonNeg(output),
+    cacheRead: finiteNonNeg(cacheRead),
+    cacheWrite: finiteNonNeg(cacheWrite),
+    ts
+  }
+}
+
+const TODO_STATUSES: readonly TodoItem['status'][] = ['pending', 'in_progress', 'completed']
+
+function normalizeTodoStatus(v: unknown): TodoItem['status'] | null {
+  return typeof v === 'string' && (TODO_STATUSES as readonly string[]).includes(v)
+    ? (v as TodoItem['status'])
+    : null
+}
+
+function normalizeTodoItems(itemsRaw: unknown, listRaw: unknown): TodoItem[] {
+  const out: TodoItem[] = []
+  const visit = (raw: unknown): void => {
+    if (typeof raw === 'string') {
+      const content = raw.trim()
+      if (content) out.push({ content, status: 'pending' })
+      return
+    }
+    if (Array.isArray(raw)) {
+      for (const item of raw) visit(item)
+      return
+    }
+    if (isPlainObject(raw)) {
+      // { items: string[], phase } 形式的阶段包装：展平 items
+      if (Array.isArray(raw.items)) {
+        visit(raw.items)
+        return
+      }
+      const content =
+        typeof raw.content === 'string'
+          ? raw.content.trim()
+          : typeof raw.text === 'string'
+            ? raw.text.trim()
+            : ''
+      if (!content) return
+      out.push({ content, status: normalizeTodoStatus(raw.status) ?? 'pending' })
+    }
+  }
+  visit(itemsRaw)
+  visit(listRaw)
+  return out
+}
+
+function applyTodoTool(args: Record<string, unknown>, state: OmpTodoState): TodoItem[] | null {
+  const op = typeof args.op === 'string' ? args.op : ''
+  if (op === 'init' || (!op && (args.items !== undefined || args.list !== undefined))) {
+    state.todos = normalizeTodoItems(args.items, args.list)
+    return state.todos.length > 0 ? state.todos.map((t) => ({ ...t })) : null
+  }
+  if (op === 'done') {
+    const task = typeof args.task === 'string' ? args.task.trim() : ''
+    if (!task || state.todos.length === 0) return null
+    let idx = state.todos.findIndex((t) => t.content === task)
+    if (idx < 0) {
+      idx = state.todos.findIndex((t) => t.content.includes(task) || task.includes(t.content))
+    }
+    if (idx < 0) idx = state.todos.findIndex((t) => t.status === 'pending')
+    if (idx < 0) return null
+    state.todos = state.todos.map((t, i) => (i === idx ? { ...t, status: 'completed' } : { ...t }))
+    return state.todos.map((t) => ({ ...t }))
+  }
+  if (op === 'view') {
+    return state.todos.length > 0 ? state.todos.map((t) => ({ ...t })) : null
+  }
+  return null
+}
+
 function summarizeOmpTool(name: string, args: Record<string, unknown>): string {
-  const path =
-    typeof args.path === 'string'
-      ? args.path
-      : typeof args.file_path === 'string'
-        ? args.file_path
-        : typeof args.file === 'string'
-          ? args.file
-          : ''
-  const command = typeof args.command === 'string' ? args.command : ''
-  const pattern = typeof args.pattern === 'string' ? args.pattern : ''
+  const filePath = pickDisplay(args.path, args.file_path, args.file)
+  const command = pickDisplay(args.command)
+  const patternOrPath = pickDisplay(args.pattern, args.path)
   switch (name.toLowerCase()) {
     case 'bash':
       return truncate(`运行 ${command}`)
     case 'read':
-      return truncate(`读取 ${path}`)
+      return truncate(`读取 ${filePath}`)
     case 'write':
-      return truncate(`写入 ${path}`)
-    case 'edit':
+      return truncate(`写入 ${filePath}`)
+    case 'edit': {
+      const explicitPath = typeof args.path === 'string' && args.path ? args.path : ''
+      const path = explicitPath || editPathFromInput(args.input)
       return truncate(`正在编辑 ${path}`)
+    }
     case 'grep':
-      return truncate(`搜索 ${pattern}`)
+      return truncate(`搜索 ${patternOrPath}`)
     case 'glob':
-      return truncate(`查找 ${pattern}`)
+      return truncate(`查找 ${patternOrPath}`)
+    case 'todo':
+      return '更新任务清单'
     default:
       return truncate(`调用 ${name}`)
   }
@@ -71,7 +183,14 @@ function parseToolArguments(raw: unknown): Record<string, unknown> {
   return {}
 }
 
-export function parseOmpLine(line: string): ParsedEvent[] {
+function terminalStopOf(msg: Record<string, unknown>): string {
+  // 真实 omp v19 使用 message.stopReason；兼容旧字段 message.stop
+  if (typeof msg.stopReason === 'string' && msg.stopReason) return msg.stopReason
+  if (typeof msg.stop === 'string' && msg.stop) return msg.stop
+  return ''
+}
+
+export function parseOmpLine(line: string, todoState?: OmpTodoState): ParsedEvent[] {
   let raw: unknown
   try {
     raw = JSON.parse(line)
@@ -87,51 +206,61 @@ export function parseOmpLine(line: string): ParsedEvent[] {
     return model ? [{ kind: 'model', model, ts }] : []
   }
 
+  if (o.type === 'model_usage') {
+    const model = typeof o.model === 'string' && o.model ? o.model : null
+    const usageEvent = parseUsageEvent(o, o.usage, model, ts)
+    return usageEvent ? [usageEvent] : []
+  }
+
   if (o.type !== 'message' || !isPlainObject(o.message)) return []
   const msg = o.message
-  if (msg.role === 'user') return [{ kind: 'turn_start', ts }]
+  if (msg.role === 'user') {
+    if (msg.synthetic) return []
+    return [{ kind: 'turn_start', ts }]
+  }
   if (msg.role !== 'assistant') return []
 
   const events: ParsedEvent[] = []
   const model = typeof msg.model === 'string' && msg.model ? msg.model : null
   if (model) events.push({ kind: 'model', model, ts })
 
-  if (typeof o.id === 'string' && o.id.length > 0 && isPlainObject(msg.usage)) {
-    const usage = msg.usage
-    const input = finiteField(usage, USAGE_FIELDS.input)
-    const output = finiteField(usage, USAGE_FIELDS.output)
-    const cacheRead = finiteField(usage, USAGE_FIELDS.cacheRead)
-    const cacheWrite = finiteField(usage, USAGE_FIELDS.cacheWrite)
-    if (input !== undefined || output !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
-      events.push({
-        kind: 'usage',
-        messageId: o.id,
-        model,
-        input: finiteNonNeg(input),
-        output: finiteNonNeg(output),
-        cacheRead: finiteNonNeg(cacheRead),
-        cacheWrite: finiteNonNeg(cacheWrite),
-        ts
-      })
-    }
-  }
+  const usageEvent = parseUsageEvent(o, msg.usage, model, ts)
+  if (usageEvent) events.push(usageEvent)
 
   const content = Array.isArray(msg.content) ? msg.content : []
+  const state: OmpTodoState = todoState ?? { todos: [] }
+  let hasToolCall = false
   for (const block of content) {
     if (!isPlainObject(block) || block.type !== 'toolCall') continue
+    hasToolCall = true
     const name = typeof block.name === 'string' && block.name ? block.name : 'tool'
     const args = parseToolArguments(block.arguments)
+    if (name.toLowerCase() === 'todo') {
+      events.push({ kind: 'tool_use', tool: name, summary: '更新任务清单', ts })
+      const updated = applyTodoTool(args, state)
+      if (updated) events.push({ kind: 'todo_update', todos: updated, ts })
+      continue
+    }
     events.push({ kind: 'tool_use', tool: name, summary: summarizeOmpTool(name, args), ts })
   }
 
-  if (typeof msg.stop === 'string' && msg.stop) {
-    if (msg.stop === 'toolUse') {
-      // 工具调用尚未结束本轮，不产生收尾事件
-    } else if (msg.stop === 'aborted') {
-      events.push({ kind: 'turn_aborted', ts })
-    } else {
+  const stop = terminalStopOf(msg)
+  switch (stop) {
+    case 'stop':
       events.push({ kind: 'assistant_final', ts })
-    }
+      break
+    case 'aborted':
+      events.push({ kind: 'turn_aborted', ts })
+      break
+    case 'length':
+      // length 截断但仍有 toolCall 时回合会继续（后跟 toolResult），不视为收尾
+      if (!hasToolCall) events.push({ kind: 'assistant_final', ts })
+      break
+    case 'toolUse':
+    case 'error':
+    case '':
+    default:
+      break
   }
 
   return events

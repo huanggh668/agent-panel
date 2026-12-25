@@ -43,6 +43,7 @@ interface Runtime {
   progressUpdatedAt: number
   lastActivityAt: number
   lastTerminalNoteAt: number
+  ompTodoState: { todos: TodoItem[] }
 }
 
 function finiteNonNeg(v: unknown): number {
@@ -122,7 +123,8 @@ export class MonitorService {
       todos: [],
       progressUpdatedAt: now,
       lastActivityAt: now,
-      lastTerminalNoteAt: 0
+      lastTerminalNoteAt: 0,
+      ompTodoState: { todos: [] }
     })
   }
 
@@ -288,7 +290,7 @@ export class MonitorService {
           ? parseClaudeLine(line)
           : rt.agent === 'codex'
             ? parseCodexLine(line)
-            : parseOmpLine(line)
+            : parseOmpLine(line, rt.ompTodoState)
     } catch (err) {
       console.error('[monitor] parse line failed', rt.taskId, err)
       return

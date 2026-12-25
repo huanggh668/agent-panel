@@ -649,7 +649,7 @@ describe('MonitorService (pi / omp)', () => {
           message: {
             role: 'assistant',
             model: 'pi-demo/m1',
-            stop: 'toolUse',
+            stopReason: 'toolUse',
             usage: { input: 100, output: 20, cacheRead: 5, cacheWrite: 0, totalTokens: 125 },
             content: [{ type: 'toolCall', name: 'read', arguments: { path: 'src/a.ts' } }]
           }
@@ -672,7 +672,7 @@ describe('MonitorService (pi / omp)', () => {
         message: {
           role: 'assistant',
           model: 'pi-demo/m1',
-          stop: 'stop',
+          stopReason: 'stop',
           usage: { input: 50, output: 5 },
           content: []
         }
@@ -684,7 +684,7 @@ describe('MonitorService (pi / omp)', () => {
     expect(log.turnEnds).toBe(1)
   })
 
-  it('stop=aborted 回到 idle 但不触发 turnEnd', () => {
+  it('stopReason=aborted 回到 idle 但不触发 turnEnd', () => {
     const file = tmpFile()
     fs.writeFileSync(file, '')
     const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
@@ -693,12 +693,117 @@ describe('MonitorService (pi / omp)', () => {
       ompEntry({
         type: 'message',
         id: 'a-abort',
-        message: { role: 'assistant', model: 'm', stop: 'aborted', content: [] }
+        message: { role: 'assistant', model: 'm', stopReason: 'aborted', content: [] }
       })
     )
     svc.poll()
     expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
     expect(log.turnEnds).toBe(0)
+  })
+
+  it('stopReason=error / length+toolCall 不结束回合，length 无 toolCall 才结束', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-error',
+        message: { role: 'assistant', model: 'm', stopReason: 'error', content: [] }
+      }) +
+        ompEntry({
+          type: 'message',
+          id: 'a-len-tool',
+          message: {
+            role: 'assistant',
+            model: 'm',
+            stopReason: 'length',
+            content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'ls' } }]
+          }
+        })
+    )
+    svc.poll()
+    expect(log.statuses).toEqual([])
+    expect(log.turnEnds).toBe(0)
+    expect(log.tools).toEqual(['运行 ls'])
+
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-len-final',
+        message: { role: 'assistant', model: 'm', stopReason: 'length', content: [{ type: 'text', text: 'x' }] }
+      })
+    )
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(log.turnEnds).toBe(1)
+  })
+
+  it('pi 的 todo toolCall 更新进度并支持 done 跨行匹配', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-todo-init',
+        message: {
+          role: 'assistant',
+          model: 'm',
+          stopReason: 'toolUse',
+          content: [
+            { type: 'toolCall', name: 'todo', arguments: { op: 'init', items: ['read code', 'write test'] } }
+          ]
+        }
+      })
+    )
+    svc.poll()
+    expect(svc.getProgress('t1')!.todos).toEqual([
+      { content: 'read code', status: 'pending' },
+      { content: 'write test', status: 'pending' }
+    ])
+    expect(log.tools).toEqual(['更新任务清单'])
+
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-todo-done',
+        message: {
+          role: 'assistant',
+          model: 'm',
+          stopReason: 'toolUse',
+          content: [{ type: 'toolCall', name: 'todo', arguments: { op: 'done', task: 'read code' } }]
+        }
+      })
+    )
+    svc.poll()
+    expect(svc.getProgress('t1')!.todos).toEqual([
+      { content: 'read code', status: 'completed' },
+      { content: 'write test', status: 'pending' }
+    ])
+  })
+
+  it('pi 的 model_usage 条目计入用量', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'model_usage',
+        id: 'mu-1',
+        model: 'pi-demo/judge',
+        usage: { input: 30, output: 10, cacheRead: 2, cacheWrite: 0 }
+      })
+    )
+    svc.poll()
+    expect(log.usage).toEqual([
+      { input: 30, output: 10, cacheRead: 2, cacheWrite: 0, model: 'pi-demo/judge' }
+    ])
   })
 
   it('pi resume 任务跳过历史日志并从基线后追加内容继续解析', () => {
@@ -708,7 +813,7 @@ describe('MonitorService (pi / omp)', () => {
       ompEntry({
         type: 'message',
         id: 'old',
-        message: { role: 'assistant', stop: 'stop', usage: { input: 999, output: 999 }, content: [] }
+        message: { role: 'assistant', stopReason: 'stop', usage: { input: 999, output: 999 }, content: [] }
       })
     )
     const { svc, log } = setup(task({ agent: 'pi', resumeOf: 't0', cliSessionId: 'sid-pi' }), file)
@@ -719,12 +824,29 @@ describe('MonitorService (pi / omp)', () => {
       ompEntry({
         type: 'message',
         id: 'new',
-        message: { role: 'assistant', stop: 'stop', usage: { input: 12, output: 3 }, content: [] }
+        message: { role: 'assistant', stopReason: 'stop', usage: { input: 12, output: 3 }, content: [] }
       })
     )
     svc.poll()
     expect(log.usage).toHaveLength(1)
     expect(log.usage[0]).toMatchObject({ input: 12, output: 3 })
+    expect(log.turnEnds).toBe(1)
+  })
+
+  it('pi 使用旧 stop 字段的日志仍可回退识别回合结束', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'legacy',
+        message: { role: 'assistant', model: 'm', stop: 'stop', content: [] }
+      })
+    )
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
     expect(log.turnEnds).toBe(1)
   })
 })

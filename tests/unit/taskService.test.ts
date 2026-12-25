@@ -43,6 +43,7 @@ interface MakeSvcOptions {
   failOnExitRegister?: (attempt: number) => boolean
   ccSwitchDir?: string
   homeDir?: string
+  now?: () => number
 }
 
 interface CcProviderRow {
@@ -156,7 +157,7 @@ function makeSvc(options: MakeSvcOptions = {}) {
       events.push(e)
     },
     spawnPty: spawner,
-    now: () => 50_000
+    now: options.now ?? (() => 50_000)
   })
   return { svc, db, dir, spawned, toasts, events }
 }
@@ -783,7 +784,7 @@ describe('TaskService', () => {
             message: {
               role: 'assistant',
               model: 'pi-demo/m1',
-              stop: 'stop',
+              stopReason: 'stop',
               usage: { input: 42, output: 7 },
               content: []
             }
@@ -838,12 +839,12 @@ describe('TaskService', () => {
     expect(spawned[1].args).not.toContain('--model')
   })
 
-  it('opencode 新任务：命令 opencode、参数含 --prompt、不写 cliSessionId 且无 transcript', () => {
+  it('opencode 新任务：命令 opencode run、prompt 为位置参数、不写 cliSessionId 且无 transcript', () => {
     const { svc, db, spawned } = makeSvc()
     const [t] = svc.createTasks([input('oc task', { agent: 'opencode', providerId: '' })])
     expect(spawned).toHaveLength(1)
     expect(spawned[0].file).toBe('opencode')
-    expect(spawned[0].args).toEqual(['--prompt', 'oc task'])
+    expect(spawned[0].args).toEqual(['run', 'oc task'])
     expect(spawned[0].opts.env).not.toHaveProperty('OPENCODE_CONFIG_CONTENT')
     const persisted = getTask(db, t.id)!
     expect(persisted.providerId).toBeNull()
@@ -851,6 +852,15 @@ describe('TaskService', () => {
     expect(persisted.codexHome).toBeNull()
     const locate = (svc as unknown as { locateTranscript(task: Task): string | null }).locateTranscript.bind(svc)
     expect(locate(persisted)).toBeNull()
+  })
+
+  it('opencode 以 - 开头的 prompt 前加空格作为位置参数', () => {
+    const { svc, spawned } = makeSvc()
+    svc.createTasks([input('-m evil', { agent: 'opencode', providerId: '' })])
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].file).toBe('opencode')
+    expect(spawned[0].args).toEqual(['run', ' -m evil'])
+    expect(spawned[0].args).not.toContain('--prompt')
   })
 
   it('opencode 带 provider 时注入 OPENCODE_CONFIG_CONTENT 与模型参数', () => {
@@ -861,21 +871,79 @@ describe('TaskService', () => {
         name: 'demo-oc',
         config: {
           config: JSON.stringify({
-            provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' } } }
+            provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' }, models: { m1: {} } } }
           }),
           model: 'acme/m1'
         }
       }
     ])
     const { svc, spawned } = makeSvc({ ccSwitchDir })
-    svc.createTasks([input('oc with provider', { agent: 'opencode', providerId: 'o1', model: 'acme/m1' })])
+    const provider = svc.getSnapshot().providers.find((p) => p.id === 'o1')!
+    // provider.models 限定后与 -m 一致
+    expect(provider.models).toEqual(['acme/m1'])
+    svc.createTasks([input('oc with provider', { agent: 'opencode', providerId: 'o1', model: provider.models[0] })])
     expect(spawned).toHaveLength(1)
     expect(spawned[0].file).toBe('opencode')
-    expect(spawned[0].args).toEqual(['-m', 'acme/m1', '--prompt', 'oc with provider'])
+    expect(spawned[0].args).toEqual(['run', '-m', 'acme/m1', 'oc with provider'])
     expect(JSON.parse(spawned[0].opts.env.OPENCODE_CONFIG_CONTENT)).toEqual({
-      provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' } } },
+      provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' }, models: { m1: {} } } },
       model: 'acme/m1'
     })
+  })
+
+  it('opencode 进程退出码 0 时发出 completed 告警并释放并发槽', () => {
+    const { svc, db, spawned, toasts } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b] = svc.createTasks([
+      input('oc first', { agent: 'opencode', providerId: '' }),
+      input('oc second', { agent: 'opencode', providerId: '' })
+    ])
+    expect(spawned).toHaveLength(1)
+    expect(getTask(db, a.id)?.status).toBe('running')
+    expect(getTask(db, b.id)?.status).toBe('queued')
+
+    spawned[0].emitExit(0)
+    expect(getTask(db, a.id)?.status).toBe('closed')
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].file).toBe('opencode')
+    expect(spawned[1].args).toEqual(['run', 'oc second'])
+    expect(getTask(db, b.id)?.status).toBe('running')
+    const completed = toasts.filter((x) => x.type === 'completed')
+    expect(completed).toHaveLength(1)
+    expect(completed[0].taskId).toBe(a.id)
+    expect(completed[0].level).toBe('normal')
+    expect(completed[0].message).toContain('已完成本轮任务')
+    expect(listAlerts(db).filter((x) => x.taskId === a.id && x.type === 'completed')).toHaveLength(1)
+  })
+
+  it('opencode 被用户中断后取消退出不产生 completed 告警', () => {
+    const { svc, db, spawned, toasts } = makeSvc()
+    const [a] = svc.createTasks([input('oc cancel', { agent: 'opencode', providerId: '' })])
+    svc.interruptTask(a.id)
+    expect(spawned[0].writes).toEqual(['\x03'])
+    spawned[0].emitExit(1)
+    expect(getTask(db, a.id)?.status).toBe('cancelled')
+    expect(toasts.filter((x) => x.type === 'completed')).toHaveLength(0)
+    expect(listAlerts(db).filter((x) => x.type === 'completed')).toHaveLength(0)
+  })
+
+  it('opencode 终端输出会刷新活动并抑制 stuck 告警（handleTerminalData → noteTerminalActivity）', () => {
+    let now = 1_000_000
+    const { svc, db, spawned } = makeSvc({ now: () => now })
+    const [t] = svc.createTasks([input('oc active', { agent: 'opencode', providerId: '' })])
+
+    // 1 分钟后有终端输出：活动时间被刷新
+    now = 1_000_000 + 60_000
+    spawned[0].emitData('working...')
+    // 距首次启动已超过 stuck 阈值，但距最近终端输出不足 5 分钟 → 不告警
+    now = 1_000_000 + 5 * 60_000 + 30_000
+    svc.tickAlerts()
+    expect(listAlerts(db).filter((x) => x.taskId === t.id && x.type === 'stuck')).toHaveLength(0)
+
+    // 再推进到距最近终端输出满 5 分钟 → 触发 stuck 告警
+    now = 1_000_000 + 60_000 + 5 * 60_000
+    svc.tickAlerts()
+    expect(listAlerts(db).filter((x) => x.taskId === t.id && x.type === 'stuck')).toHaveLength(1)
   })
 
   it('pi 忽略越界 codexHome 并生成任务专属 omp-homes 目录', () => {

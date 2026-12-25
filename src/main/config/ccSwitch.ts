@@ -147,8 +147,15 @@ export function extractModels(appType: AgentKind, cfg: Record<string, unknown>):
     sources.push(cfg)
     for (const src of sources) {
       if (isPlainObject(src.provider)) {
-        for (const p of Object.values(src.provider)) {
-          if (isPlainObject(p)) collectModelIds(p.models, out)
+        for (const [key, p] of Object.entries(src.provider)) {
+          if (!isPlainObject(p)) continue
+          const ids = new Set<string>()
+          collectModelIds(p.models, ids)
+          const prefix = key.trim()
+          for (const id of ids) {
+            // provider 下的模型必须是 provider/model 引用形式；已带 / 的原样保留
+            out.add(id.includes('/') || !prefix ? id : `${prefix}/${id}`)
+          }
         }
       }
       collectModelIds(src.models, out)

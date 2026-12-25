@@ -156,21 +156,31 @@ describe('ccSwitch', () => {
       model: 'acme/gpt-a'
     })
     expect(extractModels('opencode', { config: cfgJson })).toEqual([
-      'gpt-a', 'gpt-b', 'beta-a', 'beta-b', 'beta-c', 'acme/gpt-a'
+      'acme/gpt-a',
+      'acme/gpt-b',
+      'beta/beta-a',
+      'beta/beta-b',
+      'beta/beta-c'
     ])
+    // config JSON 里的 model 与 provider.models 限定后的 id 匹配
+    expect(extractModels('opencode', { config: cfgJson })).toContain('acme/gpt-a')
     expect(
       extractModels('opencode', {
         config: { provider: { p: { models: ['m-array'] } }, models: { 'top-key': {} } },
         model: 'p/m-array'
       })
-    ).toEqual(['m-array', 'top-key', 'p/m-array'])
+    ).toEqual(['p/m-array', 'top-key'])
     expect(
       extractModels('opencode', {
         provider: { direct: { models: { 'direct-model': {} } } },
         models: [{ id: 'direct-array' }],
         model: 'direct/direct-model'
       })
-    ).toEqual(['direct-model', 'direct-array', 'direct/direct-model'])
+    ).toEqual(['direct/direct-model', 'direct-array'])
+    // 已带 / 的 provider 模型保持原样
+    expect(
+      extractModels('opencode', { provider: { p: { models: ['other/model', 'plain'] } } })
+    ).toEqual(['other/model', 'p/plain'])
     expect(extractModels('opencode', { config: '{not json', models: [], model: '  ' })).toEqual([])
   })
 
@@ -202,7 +212,7 @@ describe('ccSwitch', () => {
     expect(p1.isCurrent).toBe(true)
     const o1 = snap.providers.find((p) => p.id === 'o1')!
     expect(o1.appType).toBe('opencode')
-    expect(o1.models).toEqual(['oc-m1', 'acme/oc-m1'])
+    expect(o1.models).toEqual(['acme/oc-m1'])
     expect(o1.isCurrent).toBe(true)
     expect(snap.providers.find((p) => p.id === 'p2')!.isCurrent).toBe(false)
 
