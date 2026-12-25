@@ -7384,6 +7384,8 @@ describe('端到端任务流（假 Codex agent）', () => {
 
 - [ ] **步骤 3：运行全部测试并提交**
 
+> 实现修订（审查后）：fake-agent 在写入 `turn_context/token_count/item_completed` 后同步调用 reporter（先完成 hook 的 `thread-id` 与 `turn_end`），再追加 `task_complete`，消除日志先 idle 而 `cliSessionId` 未写入的竞态；reporter 路径经 spawner 子进程 env 注入（不修改 `process.env`），`CODEX_HOME` 为空时明确失败。集成测试用 `import.meta.url` 定位脚本、捕获 stdout/stderr 尾部与轮询异常用于诊断、`waitFor` 5s、`close` 事件 + UTF-8 编码、cleanup 逆序并等待子进程退出后再删临时目录、清理失败 `console.warn`；保留 usage 1200/30/100、model、tool_use、turn_end/completed 各 1 次、closed+exitCode 0 断言，并新增无 notify 时仅靠日志解析进入 idle 的 fallback 用例（16 文件 / 335 用例）。为让真机验收第 11 条可执行，`SettingsDialog` 集成状态页新增 `claudeHooksMode` 下拉（flag/global，保存时主进程 `settingsSave` 负责备份合并全局 hooks），并补充说明文字。`smoke-checklist.md` 修正第 5 条告警类型（failed/interrupted 视退出码）、第 11 条改用 UI 入口与可观察判据（6 个 hook 事件含 SessionEnd）、第 12 条 notify 观察判据、第 13 条 `--` 参数顺序、第 14 条无 node PATH 需用构建后的 electron.exe 验收、第 9 条并入 cc-switch 写回真实切换流程与风险提示。
+
 运行：`npm test && npm run typecheck`
 预期：全部 PASS。
 
