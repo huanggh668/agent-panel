@@ -31,10 +31,22 @@ function walkJsonl(dir: string, acc: string[] = []): string[] {
   return acc
 }
 
-export function findNewestJsonl(files: Iterable<string>, sinceMs: number): string | null {
+function normalizePathForCompare(p: string): string {
+  const resolved = path.resolve(p)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+export function findNewestJsonl(
+  files: Iterable<string>,
+  sinceMs: number,
+  exclude?: ReadonlySet<string>
+): string | null {
+  const excluded =
+    exclude && exclude.size > 0 ? new Set([...exclude].map((p) => normalizePathForCompare(p))) : null
   let best: string | null = null
   let bestMtime = -1
   for (const f of files) {
+    if (excluded && excluded.has(normalizePathForCompare(f))) continue
     try {
       const st = fs.statSync(f)
       if (st.mtimeMs >= sinceMs && st.mtimeMs > bestMtime) { best = f; bestMtime = st.mtimeMs }
@@ -49,7 +61,13 @@ function isSafeSessionId(id: string): boolean {
   return id !== '.' && id !== '..' && SAFE_SESSION_ID.test(id)
 }
 
-export function locateClaudeTranscript(opts: { workdir: string; sessionId: string | null; startedAt: number; home?: string }): string | null {
+export function locateClaudeTranscript(opts: {
+  workdir: string
+  sessionId: string | null
+  startedAt: number
+  home?: string
+  excludePaths?: ReadonlySet<string>
+}): string | null {
   const home = opts.home ?? os.homedir()
   if (opts.sessionId) {
     if (!isSafeSessionId(opts.sessionId)) return null
@@ -61,7 +79,8 @@ export function locateClaudeTranscript(opts: { workdir: string; sessionId: strin
     return null
   }
   const dir = path.join(home, '.claude', 'projects', encodeClaudeProjectDir(opts.workdir))
-  return findNewestJsonl(listTopLevelJsonl(dir), opts.startedAt - 5000)
+  // 无 sessionId 时严格按任务开始时间筛选，不设宽限窗口，避免误挂同 workdir 上一任务/外部会话的日志
+  return findNewestJsonl(listTopLevelJsonl(dir), opts.startedAt, opts.excludePaths)
 }
 
 export function locateCodexTranscript(opts: { codexHome: string; startedAt: number }): string | null {

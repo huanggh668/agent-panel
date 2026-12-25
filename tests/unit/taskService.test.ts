@@ -245,7 +245,9 @@ describe('TaskService', () => {
     )
     expect(getTask(db, b.id)?.status).toBe('queued')
 
+    const eventsBeforeDelete = events.length
     svc.deleteTask(a.id)
+    expect(events.slice(eventsBeforeDelete).some((e) => e.type === 'alerts-changed')).toBe(true)
     expect(spawned[0].killed).toBe(true)
     expect(getTask(db, a.id)).toBeNull()
     expect(fs.existsSync(logFile)).toBe(false)
@@ -261,11 +263,13 @@ describe('TaskService', () => {
   })
 
   it('deleting a running task raises no alert even when kill exits synchronously, and fills the slot', () => {
-    const { svc, db, spawned, toasts } = makeSvc({ syncExitOnKill: true })
+    const { svc, db, spawned, toasts, events } = makeSvc({ syncExitOnKill: true })
     svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
     const [a, b] = svc.createTasks([input('a'), input('b')])
     expect(spawned).toHaveLength(1)
+    const beforeDelete = events.length
     svc.deleteTask(a.id)
+    expect(events.slice(beforeDelete).filter((e) => e.type === 'alerts-changed')).toHaveLength(1)
     expect(spawned[0].killed).toBe(true)
     expect(getTask(db, a.id)).toBeNull()
     expect(spawned).toHaveLength(2)

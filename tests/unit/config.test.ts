@@ -30,17 +30,17 @@ function makeCcsDir(opts: DirOptions = {}): string {
     db.exec(`CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, website_url TEXT, category TEXT, notes TEXT, cost_multiplier TEXT, is_current INTEGER);
              CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)`)
     db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-      'c1', 'claude', 'oksec',
-      JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
-      'https://oksec.com', 'custom', '备注', '1.5', 1
+      'c1', 'claude', 'demo',
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
+      'https://example.com', 'custom', '备注', '1.5', 1
     )
     db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-      'x1', 'codex', 'oksec-codex',
+      'x1', 'codex', 'demo-codex',
       JSON.stringify({ auth: { OPENAI_API_KEY: 'sk-x' }, config: 'model = "deepseek-flash"\nmodel_provider = "custom"', modelCatalog: { models: [{ model: 'deepseek-flash' }, { model: 'gpt-5' }] } }),
       null, null, null, 1.0, 1
     )
     db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('g1', 'gemini', 'ignored', '{}', null, null, null, '1', 1)
-    db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.oksec.com')
+    db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.example.com')
     opts.setup?.(db)
   } finally {
     db.close()
@@ -83,7 +83,7 @@ describe('ccSwitch', () => {
     const c = snap.providers.find((p) => p.id === 'c1')!
     expect(c.isCurrent).toBe(true)
     expect(c.costMultiplier).toBe(1.5)
-    expect(c.endpoints).toEqual(['https://ai.oksec.com'])
+    expect(c.endpoints).toEqual(['https://ai.example.com'])
     expect(c.models).toEqual(['deepseek-v4-flash[1M]'])
     expect(snap.providers.find((p) => p.id === 'x1')!.models).toEqual(['deepseek-flash', 'gpt-5'])
     expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
@@ -134,7 +134,7 @@ describe('ccSwitch', () => {
       }
     })
     const snap = readProviderSnapshot(dir, 1)
-    expect(snap.providers.find((p) => p.id === 'c1')!.endpoints).toEqual(['https://ai.oksec.com', 'https://second.example'])
+    expect(snap.providers.find((p) => p.id === 'c1')!.endpoints).toEqual(['https://ai.example.com', 'https://second.example'])
     expect(snap.providers.find((p) => p.id === 'x1')!.endpoints).toEqual([])
   })
 
@@ -232,9 +232,9 @@ describe('ccSwitch', () => {
     expect(redacted.providers.every((p) => Object.keys(p.settingsConfig).length === 0)).toBe(true)
 
     const r = redacted.providers.find((p) => p.id === 'c1')!
-    expect(r.name).toBe('oksec')
+    expect(r.name).toBe('demo')
     expect(r.appType).toBe('claude')
-    expect(r.endpoints).toEqual(['https://ai.oksec.com'])
+    expect(r.endpoints).toEqual(['https://ai.example.com'])
     expect(r.models).toEqual(['deepseek-v4-flash[1M]'])
     expect(r.costMultiplier).toBe(1.5)
     expect(r.isCurrent).toBe(true)
@@ -252,7 +252,7 @@ describe('ccSwitch', () => {
 
     r.name = 'changed'
     expect(redacted.providers.find((p) => p.id === 'c1')!.settingsConfig).toEqual({})
-    expect(snap.providers.find((p) => p.id === 'c1')!.name).toBe('oksec')
+    expect(snap.providers.find((p) => p.id === 'c1')!.name).toBe('demo')
   })
 })
 

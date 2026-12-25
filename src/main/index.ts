@@ -26,6 +26,8 @@ let alertTimer: NodeJS.Timeout | null = null
 let versionTimer: NodeJS.Timeout | null = null
 let rendererReady = false
 let trayIcons: { normal: NativeImage | null; alert: NativeImage | null } | null = null
+// 保留通知对象引用，避免被 GC 回收导致 click 回调失效
+const liveNotifications = new Set<Notification>()
 
 const MAX_PENDING_EVENTS = 50
 const pendingEvents: PanelEvent[] = []
@@ -82,10 +84,17 @@ if (!gotLock) {
             title: `【${ALERT_TITLES[alert.type]}】${task.title}`,
             body: alert.message
           })
+          liveNotifications.add(n)
+          const release = (): void => {
+            liveNotifications.delete(n)
+          }
           n.on('click', () => {
+            liveNotifications.delete(n)
             showWindow()
             emit({ type: 'open-task', taskId: task.id })
           })
+          n.on('close', release)
+          n.on('failed', release)
           n.show()
         },
         trayUpdate: () => updateTray(),
@@ -171,6 +180,7 @@ if (!gotLock) {
     // 可能因任务 shutdown 再次触发 quit，确保只清理一次
     if (quitting) return
     quitting = true
+    liveNotifications.clear()
     try {
       ctx?.versions.dispose()
     } catch (err) {

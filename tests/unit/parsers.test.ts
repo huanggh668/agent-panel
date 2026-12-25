@@ -8,6 +8,7 @@ import { LogTailer } from '../../src/main/monitor/logTailer'
 import {
   claudeTranscriptPath,
   encodeClaudeProjectDir,
+  findNewestJsonl,
   locateClaudeTranscript,
   locateCodexTranscript
 } from '../../src/main/monitor/transcriptLocator'
@@ -710,6 +711,69 @@ describe('transcriptLocator', () => {
     expect(
       locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: 'missing', startedAt: now, home })
     ).toBeNull()
+  })
+
+  it('无 sessionId 时 mtime 早于 startedAt 的文件（即便在 5s 内）不再被选中', () => {
+    const home = makeTmpDir('home-')
+    const encodedDir = path.join(home, '.claude', 'projects', 'C--Projects-demo')
+    const near = path.join(encodedDir, 'near.jsonl')
+    writeFile(near, '{}\n')
+    const now = Date.now()
+    // 旧实现用 startedAt - 5000 作为窗口，会误选上一任务的日志
+    setMtime(near, now - 2000)
+    expect(
+      locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: null, startedAt: now - 1, home })
+    ).toBeNull()
+
+    // 同目录存在 startedAt 之后更新的文件时才命中
+    const fresh = path.join(encodedDir, 'fresh.jsonl')
+    writeFile(fresh, '{}\n')
+    setMtime(fresh, now)
+    expect(
+      locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: null, startedAt: now - 1, home })
+    ).toBe(fresh)
+  })
+
+  it('excludePaths 排除被占用文件后返回次新合格文件，全部排除时返回 null', () => {
+    const home = makeTmpDir('home-')
+    const encodedDir = path.join(home, '.claude', 'projects', 'C--Projects-demo')
+    const newest = path.join(encodedDir, 'newest.jsonl')
+    const second = path.join(encodedDir, 'second.jsonl')
+    const stale = path.join(encodedDir, 'stale.jsonl')
+    writeFile(newest, '{}\n')
+    writeFile(second, '{}\n')
+    writeFile(stale, '{}\n')
+    const now = Date.now()
+    setMtime(newest, now)
+    setMtime(second, now - 1000)
+    setMtime(stale, now - 10_000)
+
+    const base = { workdir: 'C:\\Projects\\demo', sessionId: null, startedAt: now - 5000, home }
+    // 未规范化路径（含 ./）也应能匹配排除项
+    const unnormalized = `${encodedDir}${path.sep}.${path.sep}newest.jsonl`
+    expect(locateClaudeTranscript({ ...base, excludePaths: new Set([unnormalized]) })).toBe(second)
+    expect(locateClaudeTranscript({ ...base, excludePaths: new Set([newest, second]) })).toBeNull()
+    expect(locateClaudeTranscript({ ...base, excludePaths: new Set([stale]) })).toBe(newest)
+    if (process.platform === 'win32') {
+      expect(locateClaudeTranscript({ ...base, excludePaths: new Set([newest.toUpperCase()]) })).toBe(second)
+    }
+  })
+
+  it('findNewestJsonl 按 sinceMs 过滤并跳过 excludePaths 中的文件', () => {
+    const dir = makeTmpDir('newest-')
+    const a = path.join(dir, 'a.jsonl')
+    const b = path.join(dir, 'b.jsonl')
+    writeFile(a, '{}\n')
+    writeFile(b, '{}\n')
+    const now = Date.now()
+    setMtime(a, now)
+    setMtime(b, now - 5000)
+
+    expect(findNewestJsonl([a, b], now - 6000)).toBe(a)
+    expect(findNewestJsonl([a, b], now - 6000, new Set([a]))).toBe(b)
+    expect(findNewestJsonl([a, b], now - 1000)).toBe(a)
+    expect(findNewestJsonl([a, b], now + 1)).toBeNull()
+    expect(findNewestJsonl([a, b], now - 6000, new Set([a, b]))).toBeNull()
   })
 
   it('已知 sessionId 但精确文件不存在时返回 null，不回退扫描同目录其它会话', () => {

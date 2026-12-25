@@ -6,9 +6,13 @@ import { MonitorService, type MonitorCallbacks } from '../../src/main/monitor/mo
 import type { Task, TaskStatus, UsageDelta } from '../../src/shared/types'
 
 const dirs: string[] = []
-const tmpFile = () => {
+const tmpDir = () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mon-'))
   dirs.push(d)
+  return d
+}
+const tmpFile = () => {
+  const d = tmpDir()
   return path.join(d, 'session.jsonl')
 }
 afterEach(() => {
@@ -449,5 +453,118 @@ describe('MonitorService (claude)', () => {
     svc.poll()
     expect(log.usage).toHaveLength(1)
     expect(log.usage[0]).toMatchObject({ input: 50 })
+  })
+
+  it('跨任务占用：locate 不支持 exclude 时 monitor 防御跳过已被其它 Claude 任务绑定的文件', () => {
+    const fileA = tmpFile()
+    fs.writeFileSync(fileA, '')
+    const { svc, log } = setup(task({ id: 't1' }), fileA)
+    let bLocateCalls = 0
+    svc.registerTask(task({ id: 't2' }), () => {
+      bLocateCalls++
+      return fileA
+    })
+    fs.appendFileSync(fileA, claudeLine('ma', 100))
+    svc.poll()
+    expect(bLocateCalls).toBe(1)
+    expect(log.usage).toHaveLength(1)
+    expect(log.usage[0]).toMatchObject({ input: 100 })
+    expect(svc.getProgress('t1')!.toolCallCount).toBe(1)
+    expect(svc.getProgress('t2')!.toolCallCount).toBe(0)
+
+    // 后续轮询仍不绑定被占用的 fileA
+    fs.appendFileSync(fileA, claudeLine('mb', 50))
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100, 50])
+    expect(svc.getProgress('t2')!.toolCallCount).toBe(0)
+  })
+
+  it('跨任务占用：exclude 传入已占用文件后，第二个 Claude 任务绑定次新文件', () => {
+    const dir = tmpDir()
+    const fileA = path.join(dir, 'a.jsonl')
+    const fileB = path.join(dir, 'b.jsonl')
+    fs.writeFileSync(fileA, '')
+    fs.writeFileSync(fileB, '')
+    const seenExcludes: (ReadonlySet<string> | undefined)[] = []
+    const { svc, log } = setup(task({ id: 't1' }), fileA)
+    svc.registerTask(task({ id: 't2' }), (exclude) => {
+      seenExcludes.push(exclude)
+      if (exclude && [...exclude].some((p) => path.resolve(p) === path.resolve(fileA))) return fileB
+      return fileA
+    })
+    fs.appendFileSync(fileA, claudeLine('mA', 100))
+    fs.appendFileSync(fileB, claudeLine('mB', 30))
+    svc.poll()
+    expect(seenExcludes).toHaveLength(1)
+    expect([...(seenExcludes[0] ?? [])].some((p) => path.resolve(p) === path.resolve(fileA))).toBe(true)
+    expect(log.usage.map((u) => u.input)).toEqual([100, 30])
+    expect(svc.getProgress('t1')!.toolCallCount).toBe(1)
+    expect(svc.getProgress('t2')!.toolCallCount).toBe(1)
+  })
+
+  it('会话 ID 到达后从模糊文件切换到精确文件并从 0 读取，不再读取旧文件', () => {
+    const dir = tmpDir()
+    const fuzzy = path.join(dir, 'fuzzy.jsonl')
+    const exact = path.join(dir, 'sess-b.jsonl')
+    fs.writeFileSync(fuzzy, claudeLine('fuzzy-initial', 100))
+    fs.writeFileSync(exact, '')
+    let phase: 'fuzzy' | 'exact' = 'fuzzy'
+    const { svc, log } = setup(task({ id: 'tb', cliSessionId: null }), () => (phase === 'fuzzy' ? fuzzy : exact))
+    fs.appendFileSync(fuzzy, claudeLine('fuzzy-second', 111))
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100, 111])
+    expect(svc.getProgress('tb')!.toolCallCount).toBe(2)
+
+    svc.handleHook({ taskId: 'tb', source: 'claude', payload: { hook_event_name: 'SessionStart', session_id: 'sess-b' } })
+    expect(log.sessionIds).toEqual(['sess-b'])
+
+    // 精确文件在切换前已有内容：切换后应从 0 读取
+    fs.writeFileSync(exact, claudeLine('exact-old', 50))
+    phase = 'exact'
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100, 111, 50])
+    expect(svc.getProgress('tb')!.toolCallCount).toBe(3)
+
+    // 原模糊文件之后新增的行不再被读取
+    fs.appendFileSync(fuzzy, claudeLine('fuzzy-late', 999))
+    fs.appendFileSync(exact, claudeLine('exact-new', 70))
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100, 111, 50, 70])
+    expect(svc.getProgress('tb')!.toolCallCount).toBe(4)
+  })
+
+  it('会话 ID 到达但精确文件暂不存在时停止读取模糊文件并等待', () => {
+    const dir = tmpDir()
+    const fuzzy = path.join(dir, 'fuzzy.jsonl')
+    const exact = path.join(dir, 'sess-b.jsonl')
+    fs.writeFileSync(fuzzy, claudeLine('fuzzy-initial', 100))
+    let phase: 'fuzzy' | 'missing' | 'exact' = 'fuzzy'
+    const { svc, log } = setup(task({ id: 'tb', cliSessionId: null }), () => {
+      if (phase === 'fuzzy') return fuzzy
+      if (phase === 'exact') return exact
+      return null
+    })
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100])
+
+    svc.handleHook({ taskId: 'tb', source: 'claude', payload: { hook_event_name: 'SessionStart', session_id: 'sess-b' } })
+    phase = 'missing'
+    fs.appendFileSync(fuzzy, claudeLine('fuzzy-late', 999))
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100])
+    expect(svc.getProgress('tb')!.toolCallCount).toBe(1)
+
+    // 精确文件出现后从 0 读取
+    phase = 'exact'
+    fs.writeFileSync(exact, claudeLine('exact-1', 50))
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100, 50])
+    expect(svc.getProgress('tb')!.toolCallCount).toBe(2)
+
+    // 旧模糊文件仍不被读取
+    fs.appendFileSync(fuzzy, claudeLine('fuzzy-late-2', 888))
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([100, 50])
+    expect(svc.getProgress('tb')!.toolCallCount).toBe(2)
   })
 })

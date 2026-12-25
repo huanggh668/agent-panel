@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import { parseClaudeLine } from './claudeParser'
 import { parseCodexLine } from './codexParser'
 import { LogTailer } from './logTailer'
@@ -21,8 +22,9 @@ export interface MonitorCallbacks {
 interface Runtime {
   taskId: string
   agent: 'claude' | 'codex'
-  locate: () => string | null
+  locate: (exclude?: ReadonlySet<string>) => string | null
   tailer: LogTailer | null
+  tailerPath: string | null
   resume: boolean
   resumeFile: string | null
   resumeBaselineOffset: number | null
@@ -46,6 +48,16 @@ function finiteNonNeg(v: unknown): number {
   return Number.isFinite(n) && n > 0 ? n : 0
 }
 
+function normalizePath(p: string): string {
+  const resolved = path.resolve(p)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function samePath(a: string | null, b: string | null): boolean {
+  if (a == null || b == null) return a === b
+  return normalizePath(a) === normalizePath(b)
+}
+
 export class MonitorService {
   private runtimes = new Map<string, Runtime>()
   private clock: () => number
@@ -54,12 +66,12 @@ export class MonitorService {
     this.clock = opts.now ?? (() => Date.now())
   }
 
-  registerTask(task: Task, locate: () => string | null): void {
+  registerTask(task: Task, locate: (exclude?: ReadonlySet<string>) => string | null): void {
     const now = this.clock()
     const resume = task.resumeOf != null
     const existing = this.runtimes.get(task.id)
     if (existing && existing.agent === task.agent) {
-      // 重复注册同一任务：保留日志读取与用量累计状态，避免从头重放日志
+      // 重复注册同一任务：保留日志读取与用量累计状态（含 tailerPath），避免从头重放日志
       existing.status = task.status
       existing.locate = locate
       existing.model = task.model
@@ -91,6 +103,7 @@ export class MonitorService {
       agent: task.agent,
       locate,
       tailer: null,
+      tailerPath: null,
       resume,
       resumeFile,
       resumeBaselineOffset,
@@ -170,13 +183,14 @@ export class MonitorService {
   poll(): void {
     for (const rt of this.runtimes.values()) {
       try {
+        const onError = (err: unknown) => console.error('[monitor] line handler error', err)
         if (!rt.tailer) {
-          const onError = (err: unknown) => console.error('[monitor] line handler error', err)
           if (rt.resume) {
             if (rt.resumeFile && rt.resumeBaselineOffset != null) {
               // 恢复任务基线固定于注册时刻：跳过注册前历史，但保留注册后新增内容
               rt.tailer = new LogTailer(rt.resumeFile, (line) => this.onLine(rt, line), { onError })
               rt.tailer.seek(rt.resumeBaselineOffset)
+              rt.tailerPath = rt.resumeFile
             } else {
               const file = rt.locate()
               if (!file) continue
@@ -189,11 +203,33 @@ export class MonitorService {
               if (!isFile) continue
               // 恢复任务沿用旧会话日志：从当前末尾起读，避免历史内容回放污染用量与回合状态
               rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line), { startAtEnd: true, onError })
+              rt.tailerPath = file
             }
           } else {
-            const file = rt.locate()
-            if (!file) continue
+            let file: string | null
+            if (rt.agent === 'claude' && !rt.sessionId) {
+              // 尚无 sessionId 的 Claude 任务：模糊扫描时避开其它 Claude 任务已占用的日志文件
+              const claimed = this.claimedClaudePaths(rt)
+              file = rt.locate(claimed)
+              if (!file) continue
+              if (claimed.size > 0 && this.isClaimedPath(file, claimed)) continue
+            } else {
+              // Codex 或已知 sessionId 的 Claude 任务：按原 locate 定位（已知 sessionId 时仅精确路径）
+              file = rt.locate()
+              if (!file) continue
+            }
             rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line), { onError })
+            rt.tailerPath = file
+          }
+        } else if (rt.agent === 'claude' && !rt.resume && rt.sessionId) {
+          // 会话 ID 已知后必须挂到精确文件：若当前 tailer 不是精确文件则切换并从 0 重新读取
+          const exact = rt.locate()
+          if (!samePath(exact, rt.tailerPath)) {
+            rt.tailer = null
+            rt.tailerPath = null
+            if (!exact) continue
+            rt.tailer = new LogTailer(exact, (line) => this.onLine(rt, line), { onError })
+            rt.tailerPath = exact
           }
         }
         rt.tailer.poll()
@@ -201,6 +237,24 @@ export class MonitorService {
         console.error('[monitor] poll task failed', rt.taskId, err)
       }
     }
+  }
+
+  private claimedClaudePaths(current: Runtime): Set<string> {
+    const claimed = new Set<string>()
+    for (const other of this.runtimes.values()) {
+      if (other === current) continue
+      if (other.agent !== 'claude') continue
+      if (other.tailerPath) claimed.add(other.tailerPath)
+    }
+    return claimed
+  }
+
+  private isClaimedPath(file: string, claimed: ReadonlySet<string>): boolean {
+    const target = normalizePath(file)
+    for (const c of claimed) {
+      if (normalizePath(c) === target) return true
+    }
+    return false
   }
 
   private onLine(rt: Runtime, line: string): void {

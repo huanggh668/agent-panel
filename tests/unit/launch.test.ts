@@ -25,15 +25,15 @@ afterEach(() => {
 })
 
 const claudeProvider: ProviderInfo = {
-  id: 'c1', appType: 'claude', name: 'oksec',
-  settingsConfig: { env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test' } },
+  id: 'c1', appType: 'claude', name: 'demo',
+  settingsConfig: { env: { ANTHROPIC_BASE_URL: 'https://ai.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-test' } },
   category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: true, endpoints: [], models: []
 }
 const codexProvider: ProviderInfo = {
-  id: 'x1', appType: 'codex', name: 'oksec-codex',
+  id: 'x1', appType: 'codex', name: 'demo-codex',
   settingsConfig: {
     auth: { OPENAI_API_KEY: 'sk-x' },
-    config: 'model_provider = "custom"\nmodel = "deepseek-flash"\n[model_providers.custom]\nbase_url = "https://ai.hangxia.cc/v1"',
+    config: 'model_provider = "custom"\nmodel = "deepseek-flash"\n[model_providers.custom]\nbase_url = "https://api.example.com/v1"',
     modelCatalog: { models: [{ model: 'deepseek-flash' }] }
   },
   category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: true, endpoints: [], models: []
@@ -159,7 +159,7 @@ describe('claudeLaunch', () => {
     })
     expect(spec.command).toBe('claude')
     expect(spec.args).toEqual(['--settings', 'C:\\app\\hooks.json', '--model', 'deepseek-v4-flash[1M]', '--', '修复 bug'])
-    expect(spec.env.ANTHROPIC_BASE_URL).toBe('https://ai.oksec.com')
+    expect(spec.env.ANTHROPIC_BASE_URL).toBe('https://ai.example.com')
     expect(spec.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-test')
     expect(spec.env.AGENT_PANEL_TASK_ID).toBe('t1')
     expect(spec.env.PATH).toBe('C:\\bin')
@@ -223,7 +223,7 @@ describe('codexLaunch', () => {
     const provider: ProviderInfo = {
       ...codexProvider,
       settingsConfig: {
-        config: 'model = "deepseek-flash"\nmodel_catalog_json = "/other/catalog.json"\nnotify = ["old"]\n[model_providers.custom]\nbase_url = "https://ai.hangxia.cc/v1"',
+        config: 'model = "deepseek-flash"\nmodel_catalog_json = "/other/catalog.json"\nnotify = ["old"]\n[model_providers.custom]\nbase_url = "https://api.example.com/v1"',
         modelCatalog: { models: [{ model: 'deepseek-flash' }] }
       }
     }

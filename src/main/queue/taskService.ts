@@ -347,6 +347,7 @@ export class TaskService {
       }
     }
     this.emitTasksChanged()
+    this.safeEmit({ type: 'alerts-changed' })
     this.schedule()
   }
 
@@ -563,7 +564,7 @@ export class TaskService {
       updateTask(this.deps.db, task.id, { status: 'running', startedAt, codexHome })
       const started: Task = { ...task, status: 'running', startedAt, codexHome }
       this.statusSince.set(task.id, startedAt)
-      this.monitor.registerTask(started, () => this.locateTranscript(started))
+      this.monitor.registerTask(started, (exclude) => this.locateTranscript(started, exclude))
       this.sessions.start(task.id, spec, task.workdir)
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err)
@@ -594,13 +595,14 @@ export class TaskService {
     }
   }
 
-  private locateTranscript(task: Task): string | null {
+  private locateTranscript(task: Task, exclude?: ReadonlySet<string>): string | null {
     const live = getTask(this.deps.db, task.id) ?? task
     if (task.agent === 'claude') {
       return locateClaudeTranscript({
         workdir: task.workdir,
         sessionId: live.cliSessionId,
-        startedAt: task.startedAt ?? this.clock()
+        startedAt: task.startedAt ?? this.clock(),
+        excludePaths: exclude
       })
     }
     return task.codexHome
