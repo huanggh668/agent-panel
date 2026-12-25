@@ -100,6 +100,43 @@ describe('parseSkillFrontmatter', () => {
       description: null
     })
   })
+
+  it('requires column-0 delimiters and does not close on indented --- inside block scalars', () => {
+    expect(
+      parseSkillFrontmatter('---\nname: x\ndescription: |\n  line one\n  ---\n  line two\n---\n')
+    ).toEqual({ name: 'x', description: 'line one --- line two' })
+    expect(parseSkillFrontmatter('  ---\nname: x\n---\n')).toEqual({ name: null, description: null })
+    expect(parseSkillFrontmatter('---  \nname: x\ndescription: hi\n---\t\n')).toEqual({
+      name: 'x',
+      description: 'hi'
+    })
+  })
+
+  it('strips inline comments from unquoted scalars but preserves hashes in quotes and URLs', () => {
+    expect(parseSkillFrontmatter('---\nname: my-skill # note\ndescription: Deploy helper # internal\n---\n')).toEqual({
+      name: 'my-skill',
+      description: 'Deploy helper'
+    })
+    expect(parseSkillFrontmatter('---\nname: a\ndescription: "a # b"\n---\n')).toEqual({
+      name: 'a',
+      description: 'a # b'
+    })
+    expect(parseSkillFrontmatter("---\nname: b\ndescription: 'c # d'\n---\n")).toEqual({
+      name: 'b',
+      description: 'c # d'
+    })
+    expect(parseSkillFrontmatter('---\nname: c\ndescription: https://x/#y\n---\n')).toEqual({
+      name: 'c',
+      description: 'https://x/#y'
+    })
+    expect(
+      parseSkillFrontmatter('---\nname: d # name comment\ndescription: first line\n  second line # cont comment\n---\n')
+    ).toEqual({ name: 'd', description: 'first line second line' })
+    expect(parseSkillFrontmatter('---\nname: e #note\ndescription: x#y\n---\n')).toEqual({
+      name: 'e',
+      description: 'x#y'
+    })
+  })
 })
 
 describe('scanSkillsForAgent', () => {
@@ -354,5 +391,34 @@ describe('scanSkillsForAgent', () => {
     writeSkill(path.join(home, '.claude', 'skills'), 'ok', skillMd('ok', 'fine'))
 
     expect(scan('opencode', home, workdir)).toEqual([{ name: 'ok', description: 'fine', scope: 'user' }])
+  })
+
+  it('treats directories equal to the user skills dir as user scope even when workdir is homeDir', () => {
+    const home = makeHome()
+    fs.mkdirSync(path.join(home, '.git'))
+    writeSkill(path.join(home, '.claude', 'skills'), 'home-skill', skillMd('home-skill', 'h'))
+
+    expect(scan('claude', home, home)).toEqual([
+      { name: 'home-skill', description: 'h', scope: 'user' }
+    ])
+  })
+
+  it('follows symlinked/junction skill directories and root-level markdown links', () => {
+    const home = makeHome()
+    const workdir = makeWorkdir()
+    const target = path.join(makeTemp('agent-panel-skills-link-'), 'linked-skill')
+    writeFile(path.join(target, 'SKILL.md'), skillMd('linked-skill', 'from link'))
+    const root = path.join(workdir, '.claude', 'skills')
+    fs.mkdirSync(root, { recursive: true })
+    const link = path.join(root, 'linked')
+    try {
+      fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch {
+      // 当前环境不支持创建链接时跳过该断言
+      return
+    }
+    expect(scan('claude', home, workdir)).toEqual([
+      { name: 'linked-skill', description: 'from link', scope: 'project' }
+    ])
   })
 })

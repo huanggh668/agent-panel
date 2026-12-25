@@ -43,8 +43,14 @@ function unquote(raw: string): string {
   return s
 }
 
+/** 去掉未加引号标量的行内注释：仅“空白 + # 到行尾”算注释，URL 片段如 https://x/#y 不受影响。 */
+function stripInlineComment(line: string): string {
+  return line.replace(/[ \t]+#.*$/, '').trim()
+}
+
 /** 解析标量值：支持块标量（> / >- / | / |-）、普通（含缩进续行）与成对引号。 */
-function parseScalar(rest: string, contLines: string[]): string {
+function parseScalar(restRaw: string, contLines: string[]): string {
+  const rest = restRaw.trim()
   const block = /^([>|])([+-]?)$/.exec(rest)
   if (block) {
     const style = block[1]
@@ -67,8 +73,17 @@ function parseScalar(rest: string, contLines: string[]): string {
     return content
   }
 
-  const parts = [rest, ...contLines.map((line) => line.trim()).filter(Boolean)].filter(Boolean)
-  return unquote(parts.join(' '))
+  // 引号开头（含纯缩进续行里的引号）按带引号标量处理：# 与注释均保持原样
+  const firstNonEmpty = rest || (contLines.find((line) => line.trim() !== '')?.trim() ?? '')
+  const isQuoted = firstNonEmpty.startsWith('"') || firstNonEmpty.startsWith("'")
+  if (isQuoted) {
+    const quotedParts = [rest, ...contLines.map((line) => line.trim())].filter(Boolean)
+    return unquote(quotedParts.join(' '))
+  }
+
+  const first = stripInlineComment(restRaw)
+  const cont = contLines.map((line) => stripInlineComment(line)).filter(Boolean)
+  return [first, ...cont].filter(Boolean).join(' ')
 }
 
 export function parseSkillFrontmatter(text: string): {
@@ -81,10 +96,11 @@ export function parseSkillFrontmatter(text: string): {
   if (src.charCodeAt(0) === 0xfeff) src = src.slice(1)
   src = src.replace(/\r\n?/g, '\n')
   const lines = src.split('\n')
-  if (lines.length < 2 || lines[0].trim() !== '---') return empty
+  const delimiterRe = /^---[ \t]*$/
+  if (lines.length < 2 || !delimiterRe.test(lines[0])) return empty
   let closeIndex = -1
   for (let i = 1; i < lines.length; i++) {
-    if (lines[i].trim() === '---') {
+    if (delimiterRe.test(lines[i])) {
       closeIndex = i
       break
     }
@@ -105,7 +121,7 @@ export function parseSkillFrontmatter(text: string): {
       continue
     }
     const key = match[1]
-    const rest = match[2].trim()
+    const restRaw = match[2]
 
     let j = i + 1
     const cont: string[] = []
@@ -126,7 +142,7 @@ export function parseSkillFrontmatter(text: string): {
     while (cont.length > 0 && cont[cont.length - 1].trim() === '') cont.pop()
 
     if (key === 'name' || key === 'description') {
-      const raw = parseScalar(rest, cont)
+      const raw = parseScalar(restRaw, cont)
       if (key === 'name') {
         if (result.name === null) {
           const value = raw.trim()
@@ -172,10 +188,27 @@ function readFileLimited(file: string, maxBytes: number): string | null {
 
 function isRegularFile(file: string): boolean {
   try {
-    return fs.lstatSync(file).isFile()
+    return fs.statSync(file).isFile()
   } catch {
     return false
   }
+}
+
+/** 解析目录项的实际类型：符号链接/junction 跟随到目标再判断（不递归下层）。 */
+function entryKind(rootDir: string, entry: fs.Dirent): 'dir' | 'file' | null {
+  if (entry.isSymbolicLink()) {
+    try {
+      const stat = fs.statSync(path.join(rootDir, entry.name))
+      if (stat.isDirectory()) return 'dir'
+      if (stat.isFile()) return 'file'
+      return null
+    } catch {
+      return null
+    }
+  }
+  if (entry.isDirectory()) return 'dir'
+  if (entry.isFile()) return 'file'
+  return null
 }
 
 function truncateDescription(value: string): string {
@@ -227,7 +260,7 @@ function scanSkillsDir(rootDir: string, scope: SkillInfo['scope'], agent: AgentK
 
   for (const entry of entries) {
     if (state.results.length >= MAX_SKILLS) return
-    if (!entry.isDirectory()) continue
+    if (entryKind(rootDir, entry) !== 'dir') continue
     if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
     const skillFile = path.join(rootDir, entry.name, 'SKILL.md')
     if (!isRegularFile(skillFile)) continue
@@ -239,7 +272,7 @@ function scanSkillsDir(rootDir: string, scope: SkillInfo['scope'], agent: AgentK
   if (!ROOT_MARKDOWN_AGENTS.has(agent)) return
   for (const entry of entries) {
     if (state.results.length >= MAX_SKILLS) return
-    if (!entry.isFile()) continue
+    if (entryKind(rootDir, entry) !== 'file') continue
     if (entry.name.startsWith('.')) continue
     const lower = entry.name.toLowerCase()
     if (!lower.endsWith('.md') || lower === 'readme.md') continue
@@ -322,6 +355,8 @@ export function scanSkillsForAgent(opts: {
 
   const state: ScanState = { results: [], seen: new Set() }
   const visited = new Set<string>()
+  // 该 Agent 的用户技能目录集合：项目层恰好命中这些目录时跳过，留给用户阶段以 scope:'user' 扫描
+  const userDirKeys = new Set(dirs.user.map((rel) => dirKey(resolveRelDir(homeDir, rel))))
 
   const scanDir = (dir: string, scope: SkillInfo['scope']): void => {
     if (state.results.length >= MAX_SKILLS) return
@@ -334,7 +369,9 @@ export function scanSkillsForAgent(opts: {
   const layers = projectLayers(workdir)
   for (const layer of layers) {
     for (const rel of dirs.project) {
-      scanDir(resolveRelDir(layer, rel), 'project')
+      const dir = resolveRelDir(layer, rel)
+      if (userDirKeys.has(dirKey(dir))) continue
+      scanDir(dir, 'project')
       if (state.results.length >= MAX_SKILLS) break
     }
     if (state.results.length >= MAX_SKILLS) break

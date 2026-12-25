@@ -24,18 +24,24 @@ export function detectSkillTrigger(text: string, caret: number, agent: AgentKind
   if (typeof text !== 'string') return null
   const pos = clampPosition(caret, text.length)
   const lineStart = text.lastIndexOf('\n', pos - 1) + 1
-  const line = text.slice(lineStart, pos)
+  const nextNewline = text.indexOf('\n', pos)
+  const lineEnd = nextNewline === -1 ? text.length : nextNewline
 
-  let tokenStart = line.length
-  while (tokenStart > 0 && !/\s/.test(line[tokenStart - 1])) tokenStart--
-  const token = line.slice(tokenStart)
-  if (token.length === 0) return null
+  // 光标所在位置向左右扩展到当前行的空白边界，得到完整 token（支持光标在 token 中间/开头）
+  let tokenStart = pos
+  while (tokenStart > lineStart && !/\s/.test(text[tokenStart - 1])) tokenStart--
+  let tokenEnd = pos
+  while (tokenEnd < lineEnd && !/\s/.test(text[tokenEnd])) tokenEnd++
+  if (tokenEnd <= tokenStart) return null
 
+  const token = text.slice(tokenStart, tokenEnd)
   const trigger = skillTriggerChar(agent)
   if (token[0] !== trigger) return null
-  const query = token.slice(1)
-  if (!QUERY_RE.test(query)) return null
-  return { start: lineStart + tokenStart, end: pos, trigger, query }
+  if (!QUERY_RE.test(token.slice(1))) return null
+  // query 仅取触发符之后到光标的片段（用于过滤），替换范围 end 为完整 token 末尾
+  const queryEnd = Math.max(tokenStart + 1, pos)
+  const query = text.slice(tokenStart + 1, queryEnd)
+  return { start: tokenStart, end: tokenEnd, trigger, query }
 }
 
 export function filterSkills(skills: SkillInfo[], query: string, agent: AgentKind): SkillInfo[] {

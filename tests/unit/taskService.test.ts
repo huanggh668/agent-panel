@@ -329,6 +329,35 @@ describe('TaskService', () => {
     expect(toasts).toHaveLength(0)
   })
 
+  it('codex 启动：复制注入 homeDir 的 .codex/skills 到隔离 CODEX_HOME，源缺失时清理旧副本', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
+    dirs.push(homeDir)
+    const userSkills = path.join(homeDir, '.codex', 'skills')
+    fs.mkdirSync(path.join(userSkills, 'codex-skill'), { recursive: true })
+    fs.writeFileSync(
+      path.join(userSkills, 'codex-skill', 'SKILL.md'),
+      '---\nname: codex-skill\n---\n'
+    )
+    const { svc, db, dir, spawned } = makeSvc({ homeDir })
+    const [t] = svc.createTasks([input('codex skills', { agent: 'codex' })])
+    expect(spawned).toHaveLength(1)
+    const persisted = getTask(db, t.id)!
+    expect(persisted.codexHome).toBe(path.resolve(dir, 'codex-homes', t.id))
+    expect(
+      fs.readFileSync(path.join(persisted.codexHome!, 'skills', 'codex-skill', 'SKILL.md'), 'utf8')
+    ).toContain('name: codex-skill')
+    expect(spawned[0].opts.env.CODEX_HOME).toBe(persisted.codexHome)
+
+    spawned[0].emitExit(0)
+    updateTask(db, t.id, { cliSessionId: 'sid-codex-skills' })
+    fs.rmSync(userSkills, { recursive: true, force: true })
+    const child = svc.resumeTask(t.id, '继续')
+    expect(child).not.toBeNull()
+    expect(spawned).toHaveLength(2)
+    expect(getTask(db, child!.id)?.codexHome).toBe(persisted.codexHome)
+    expect(fs.existsSync(path.join(persisted.codexHome!, 'skills'))).toBe(false)
+  })
+
   it('keeps shared codexHome until the last task is deleted and refuses outside paths', () => {
     const { svc, db, dir, spawned } = makeSvc()
     svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
@@ -743,6 +772,65 @@ describe('TaskService', () => {
       expect(fs.readFileSync(path.join(persisted.codexHome!, 'config.yml'), 'utf8')).toBe(
         'skills:\n  enableClaudeUser: true\n'
       )
+    } finally {
+      if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
+      else process.env.PI_CODING_AGENT_DIR = saved
+    }
+  })
+
+  it('pi 启动：复制 homeDir/.omp/agent/skills 到 omp-homes/<taskId>/skills，源缺失时清理旧副本', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
+    dirs.push(homeDir)
+    const userSkills = path.join(homeDir, '.omp', 'agent', 'skills')
+    fs.mkdirSync(path.join(userSkills, 'pi-skill'), { recursive: true })
+    fs.writeFileSync(
+      path.join(userSkills, 'pi-skill', 'SKILL.md'),
+      '---\nname: pi-skill\n---\n'
+    )
+    const saved = process.env.PI_CODING_AGENT_DIR
+    delete process.env.PI_CODING_AGENT_DIR
+    try {
+      const { svc, db, dir, spawned } = makeSvc({ ccSwitchDir, homeDir })
+      const [t] = svc.createTasks([input('pi skills', { agent: 'pi', providerId: 'p1' })])
+      expect(spawned).toHaveLength(1)
+      const persisted = getTask(db, t.id)!
+      expect(persisted.codexHome).toBe(path.resolve(dir, 'omp-homes', t.id))
+      expect(
+        fs.readFileSync(path.join(persisted.codexHome!, 'skills', 'pi-skill', 'SKILL.md'), 'utf8')
+      ).toContain('name: pi-skill')
+      expect(spawned[0].opts.env.PI_CODING_AGENT_DIR).toBe(persisted.codexHome)
+
+      spawned[0].emitExit(0)
+      updateTask(db, t.id, { cliSessionId: 'sid-pi-skills' })
+      fs.rmSync(userSkills, { recursive: true, force: true })
+      const child = svc.resumeTask(t.id, '继续')
+      expect(child).not.toBeNull()
+      expect(spawned).toHaveLength(2)
+      expect(getTask(db, child!.id)?.codexHome).toBe(persisted.codexHome)
+      expect(fs.existsSync(path.join(persisted.codexHome!, 'skills'))).toBe(false)
+    } finally {
+      if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
+      else process.env.PI_CODING_AGENT_DIR = saved
+    }
+  })
+
+  it('pi 启动：优先使用 PI_CODING_AGENT_DIR 下的 skills 作为源', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const envAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-env-omp-'))
+    dirs.push(envAgentDir)
+    const envSkills = path.join(envAgentDir, 'skills')
+    fs.mkdirSync(path.join(envSkills, 'env-skill'), { recursive: true })
+    fs.writeFileSync(path.join(envSkills, 'env-skill', 'SKILL.md'), '---\nname: env-skill\n---\n')
+    const saved = process.env.PI_CODING_AGENT_DIR
+    process.env.PI_CODING_AGENT_DIR = envAgentDir
+    try {
+      const { svc, db } = makeSvc({ ccSwitchDir })
+      const [t] = svc.createTasks([input('pi env skills', { agent: 'pi', providerId: 'p1' })])
+      const persisted = getTask(db, t.id)!
+      expect(
+        fs.readFileSync(path.join(persisted.codexHome!, 'skills', 'env-skill', 'SKILL.md'), 'utf8')
+      ).toContain('name: env-skill')
     } finally {
       if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
       else process.env.PI_CODING_AGENT_DIR = saved

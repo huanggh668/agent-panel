@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ProviderInfo } from '../../shared/types'
-import { baseEnvObject, type LaunchSpec } from './launchTypes'
+import { baseEnvObject, syncUserSkillsDir, type LaunchSpec } from './launchTypes'
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
@@ -98,8 +98,13 @@ export function ompModelRef(provider: ProviderInfo, model: string | null): strin
   return m.startsWith(`${key}/`) ? m : `${key}/${m}`
 }
 
-export function writeOmpHome(homeDir: string, provider: ProviderInfo): void {
+export function writeOmpHome(
+  homeDir: string,
+  provider: ProviderInfo,
+  opts?: { userSkillsDir?: string | null }
+): void {
   fs.mkdirSync(homeDir, { recursive: true })
+  syncUserSkillsDir(path.join(homeDir, 'skills'), opts?.userSkillsDir)
   const cfg = provider.settingsConfig ?? {}
   const map = providersMapOf(cfg)
   let modelsJson: Record<string, unknown>

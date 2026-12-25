@@ -61,7 +61,14 @@ describe('detectSkillTrigger', () => {
       trigger: '/',
       query: 'foo'
     })
-    expect(detectSkillTrigger('/foo', -3, 'claude')).toBeNull()
+    // 负值夹到 0，即 token 开头
+    expect(detectSkillTrigger('/foo', -3, 'claude')).toEqual({
+      start: 0,
+      end: 4,
+      trigger: '/',
+      query: ''
+    })
+    expect(detectSkillTrigger('x /foo', -3, 'claude')).toBeNull()
   })
 
   it('clamps infinity to bounds and treats NaN or non-number as 0', () => {
@@ -71,9 +78,91 @@ describe('detectSkillTrigger', () => {
       trigger: '/',
       query: 'foo'
     })
-    expect(detectSkillTrigger('/foo', Number.NEGATIVE_INFINITY, 'claude')).toBeNull()
-    expect(detectSkillTrigger('/foo', Number.NaN, 'claude')).toBeNull()
-    expect(detectSkillTrigger('/foo', undefined as unknown as number, 'claude')).toBeNull()
+    const atTokenStart = { start: 0, end: 4, trigger: '/', query: '' }
+    expect(detectSkillTrigger('/foo', Number.NEGATIVE_INFINITY, 'claude')).toEqual(atTokenStart)
+    expect(detectSkillTrigger('/foo', Number.NaN, 'claude')).toEqual(atTokenStart)
+    expect(detectSkillTrigger('/foo', undefined as unknown as number, 'claude')).toEqual(atTokenStart)
+    expect(detectSkillTrigger('x /foo', Number.NaN, 'claude')).toBeNull()
+    expect(detectSkillTrigger('', Number.NaN, 'claude')).toBeNull()
+  })
+
+  it('expands to the full token when the caret is inside it', () => {
+    expect(detectSkillTrigger('/my-skill', 3, 'claude')).toEqual({
+      start: 0,
+      end: 9,
+      trigger: '/',
+      query: 'my'
+    })
+    expect(detectSkillTrigger('/my-skill', 4, 'claude')).toEqual({
+      start: 0,
+      end: 9,
+      trigger: '/',
+      query: 'my-'
+    })
+    expect(detectSkillTrigger('/my-skill', 9, 'claude')).toEqual({
+      start: 0,
+      end: 9,
+      trigger: '/',
+      query: 'my-skill'
+    })
+    expect(detectSkillTrigger('run /my-skill now', 7, 'claude')).toEqual({
+      start: 4,
+      end: 13,
+      trigger: '/',
+      query: 'my'
+    })
+    // 光标之后的 token 片段非法时整体不触发
+    expect(detectSkillTrigger('/abc/def', 4, 'claude')).toBeNull()
+  })
+
+  it('handles the caret at token start or between two tokens', () => {
+    expect(detectSkillTrigger('/my-skill', 0, 'claude')).toEqual({
+      start: 0,
+      end: 9,
+      trigger: '/',
+      query: ''
+    })
+    expect(detectSkillTrigger('run /my-skill', 4, 'claude')).toEqual({
+      start: 4,
+      end: 13,
+      trigger: '/',
+      query: ''
+    })
+    const text = 'foo /alpha /beta'
+    expect(detectSkillTrigger(text, 10, 'claude')).toEqual({
+      start: 4,
+      end: 10,
+      trigger: '/',
+      query: 'alpha'
+    })
+    expect(detectSkillTrigger(text, 11, 'claude')).toEqual({
+      start: 11,
+      end: 16,
+      trigger: '/',
+      query: ''
+    })
+  })
+
+  it('handles multi-line text and line ends', () => {
+    const text = 'a\n/my-skill\nb'
+    expect(detectSkillTrigger(text, 6, 'claude')).toEqual({
+      start: 2,
+      end: 11,
+      trigger: '/',
+      query: 'my-'
+    })
+    expect(detectSkillTrigger(text, 11, 'claude')).toEqual({
+      start: 2,
+      end: 11,
+      trigger: '/',
+      query: 'my-skill'
+    })
+    expect(detectSkillTrigger('a\n/my-skill', 11, 'claude')).toEqual({
+      start: 2,
+      end: 11,
+      trigger: '/',
+      query: 'my-skill'
+    })
   })
 
   it('does not trigger inside words, URLs, or after whitespace', () => {

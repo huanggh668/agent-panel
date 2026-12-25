@@ -565,7 +565,11 @@ export class TaskService {
           task.codexHome && this.isManagedAgentHome('codex', task.codexHome)
             ? path.resolve(task.codexHome)
             : path.resolve(this.deps.appData, 'codex-homes', task.id)
-        buildCodexHome(codexHome, provider, this.deps.hookReporterPath)
+        // 仅在显式注入 homeDir 时读取用户 skills，避免未注入的测试/调用访问真实 ~/.codex
+        const codexUserSkillsDir = this.deps.homeDir
+          ? path.join(this.deps.homeDir, '.codex', 'skills')
+          : null
+        buildCodexHome(codexHome, provider, this.deps.hookReporterPath, codexUserSkillsDir)
         spec = buildCodexLaunch({
           provider,
           model: task.model,
@@ -595,7 +599,11 @@ export class TaskService {
             : piProvider
               ? path.resolve(this.deps.appData, 'omp-homes', task.id)
               : null
-        if (ompHome && piProvider) writeOmpHome(ompHome, piProvider)
+        const ompSourceBase =
+          process.env.PI_CODING_AGENT_DIR?.trim() ||
+          (this.deps.homeDir ? path.join(this.deps.homeDir, '.omp', 'agent') : '')
+        const ompUserSkillsDir = ompSourceBase ? path.join(ompSourceBase, 'skills') : null
+        if (ompHome && piProvider) writeOmpHome(ompHome, piProvider, { userSkillsDir: ompUserSkillsDir })
         const isResume = !!task.resumeOf
         cliSessionId = isResume ? task.cliSessionId : randomUUID()
         if (isResume && !cliSessionId) throw new Error('恢复任务缺少会话 ID')

@@ -28,6 +28,11 @@ const tmp = () => {
   return d
 }
 
+function writeFakeSkill(skillsRoot: string, dirName: string, name: string): void {
+  fs.mkdirSync(path.join(skillsRoot, dirName), { recursive: true })
+  fs.writeFileSync(path.join(skillsRoot, dirName, 'SKILL.md'), `---\nname: ${name}\n---\n`)
+}
+
 afterEach(() => {
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true })
 })
@@ -271,6 +276,25 @@ describe('codexLaunch', () => {
     expect(fs.readFileSync(path.join(sessionsDir, 'keep.jsonl'), 'utf8')).toBe('{}')
   })
 
+  it('copies user skills into CODEX_HOME/skills and removes stale destinations when source is missing', () => {
+    const base = tmp()
+    const src = path.join(base, 'user-skills')
+    writeFakeSkill(src, 'a', 'skill-a')
+    const home = path.join(base, 'codex-home')
+    fs.mkdirSync(path.join(home, 'skills', 'stale'), { recursive: true })
+    fs.writeFileSync(path.join(home, 'skills', 'stale', 'SKILL.md'), 'old')
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', src)
+    expect(fs.readFileSync(path.join(home, 'skills', 'a', 'SKILL.md'), 'utf8')).toContain('name: skill-a')
+    expect(fs.existsSync(path.join(home, 'skills', 'stale'))).toBe(false)
+
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', path.join(base, 'missing'))
+    expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
+
+    writeFakeSkill(path.join(home, 'skills'), 'b', 'skill-b')
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs')
+    expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
+  })
+
   it('sets CODEX_HOME and model flag without mutating baseEnv', () => {
     const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', EMPTY: undefined }
     const spec = buildCodexLaunch({
@@ -405,6 +429,25 @@ describe('ompLaunch', () => {
     writeOmpHome(home, { ...piProvider, settingsConfig: { providers } })
     expect(JSON.parse(fs.readFileSync(path.join(home, 'models.json'), 'utf8'))).toEqual({ providers })
     expect(fs.readFileSync(path.join(home, 'config.yml'), 'utf8')).toBe('skills:\n  enableClaudeUser: true\n')
+  })
+
+  it('copies user skills into omp home skills and removes stale destinations when source is absent', () => {
+    const base = tmp()
+    const src = path.join(base, 'omp-user', 'skills')
+    writeFakeSkill(src, 'a', 'skill-a')
+    const home = path.join(base, 'omp-home')
+    fs.mkdirSync(path.join(home, 'skills', 'stale'), { recursive: true })
+    fs.writeFileSync(path.join(home, 'skills', 'stale', 'SKILL.md'), 'old')
+    writeOmpHome(home, piProvider, { userSkillsDir: src })
+    expect(fs.readFileSync(path.join(home, 'skills', 'a', 'SKILL.md'), 'utf8')).toContain('name: skill-a')
+    expect(fs.existsSync(path.join(home, 'skills', 'stale'))).toBe(false)
+
+    writeOmpHome(home, piProvider, { userSkillsDir: path.join(base, 'missing-skills') })
+    expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
+
+    writeFakeSkill(path.join(home, 'skills'), 'b', 'skill-b')
+    writeOmpHome(home, piProvider)
+    expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
   })
 
   it('selects the providers-map key by name, then id, then first key and uses its first model', () => {

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ProviderInfo } from '../../shared/types'
-import { baseEnvObject, type LaunchSpec } from './launchTypes'
+import { baseEnvObject, syncUserSkillsDir, type LaunchSpec } from './launchTypes'
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
@@ -15,8 +15,14 @@ function removeFileIfExists(filePath: string): void {
   }
 }
 
-export function buildCodexHome(homeDir: string, provider: ProviderInfo | null, reporterPath: string): void {
+export function buildCodexHome(
+  homeDir: string,
+  provider: ProviderInfo | null,
+  reporterPath: string,
+  userSkillsDir?: string | null
+): void {
   fs.mkdirSync(homeDir, { recursive: true })
+  syncUserSkillsDir(path.join(homeDir, 'skills'), userSkillsDir)
   const authPath = path.join(homeDir, 'auth.json')
   const catalogPath = path.join(homeDir, 'cc-switch-model-catalog.json')
   // Resume / rerun reuses the same CODEX_HOME: drop files managed here so stale

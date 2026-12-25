@@ -198,11 +198,24 @@ export function NewTaskDialog({
     }
   }
 
+  // ⚡ 按钮模式下按当前光标实时更新替换范围，但不关闭弹层、不改变 query（显示全部）、不重置高亮
+  const updateButtonRange = (value: string, caret: number): void => {
+    const trig = detectSkillTrigger(value, caret, agent)
+    setMenu((cur) => {
+      if (!cur) return cur
+      if (trig) return { trigger: trig, start: trig.start, end: trig.end, query: '' }
+      return { trigger: null, start: caret, end: caret, query: '' }
+    })
+  }
+
   const syncMenuFromCaret = (el: HTMLTextAreaElement): void => {
     const caret = el.selectionStart ?? el.value.length
     lastCaretRef.current = caret
-    // 由 ⚡ 按钮打开的弹层不随光标移动自动开关
-    if (menu !== null && menuSourceRef.current === 'button') return
+    // 由 ⚡ 按钮打开的弹层不随光标移动自动开关，只更新替换范围
+    if (menu !== null && menuSourceRef.current === 'button') {
+      updateButtonRange(el.value, caret)
+      return
+    }
     applyTriggerState(el.value, caret)
   }
 
@@ -456,8 +469,11 @@ export function NewTaskDialog({
                 setPrompt(nextValue)
                 setError(null)
                 lastCaretRef.current = caret
-                // ⚡ 按钮打开的弹层不随输入自动开关，保持显示全部列表
-                if (menu !== null && menuSourceRef.current === 'button') return
+                // ⚡ 按钮打开的弹层不随输入自动开关，保持显示全部列表并实时更新替换范围
+                if (menu !== null && menuSourceRef.current === 'button') {
+                  updateButtonRange(nextValue, caret)
+                  return
+                }
                 applyTriggerState(nextValue, caret)
               }}
               onSelect={(e) => syncMenuFromCaret(e.currentTarget)}
@@ -481,6 +497,7 @@ export function NewTaskDialog({
                   return
                 }
                 if (e.key === 'Enter' || e.key === 'Tab') {
+                  if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return
                   if (filteredSkills.length === 0) return
                   e.preventDefault()
                   const target = filteredSkills[activeIndex] ?? filteredSkills[0]
@@ -510,6 +527,7 @@ export function NewTaskDialog({
                 role="listbox"
                 aria-label="可用 skills"
                 ref={skillPopRef}
+                onMouseDown={(e) => e.preventDefault()}
               >
                 {filteredSkills.length === 0 ? (
                   <div className="skill-empty">{emptySkillText}</div>
