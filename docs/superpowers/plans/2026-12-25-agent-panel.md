@@ -1793,6 +1793,12 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 ## 任务 7：会话启动配置生成
 
+> **根据 `docs/superpowers/verification-notes.md` §1–§2 的备注：**
+> - `--settings <file>` 已在 claude 2.1.358 帮助中确认，非法 JSON 实测会报 hooks 未生效；但 hooks 真实触发需在任务 20 真机确认（可用 `--debug=hooks`）。默认保持 `claudeHooksMode='flag'`。
+> - Codex `-m` 放在 `resume` 子命令前后都能过参数解析，但真正作用于 resume 会话尚未实测；若任务 20 发现 `-m` 在子命令前无效，把 `buildCodexLaunch` 中的 resume 形式调整为 `['resume', id, '-m', model, prompt]` 并更新测试。
+> - `claude --session-id <uuid>` 可固定会话 ID（便于日志定位，任务 9 的定位器在拿不到 SessionStart 钩子时有帮助）；本任务不强制启用，任务 9 优先按 sessionId 精确路径定位。
+> - `codex "<prompt>"`、`claude "<prompt>"` 位置参数已在帮助中确认，真实启动行为待任务 20 确认。
+
 **文件：**
 - 创建：`src/main/sessions/launchTypes.ts`、`src/main/sessions/hooksSettings.ts`、`src/main/sessions/claudeLaunch.ts`、`src/main/sessions/codexLaunch.ts`
 - 测试：`tests/unit/launch.test.ts`
@@ -2183,7 +2189,15 @@ async function main() {
   let payload = {}
   try {
     if (source === 'codex') {
-      payload = JSON.parse(process.argv[3] || '{}')
+      // notify 协议未实测：JSON 可能位于 argv 末位并伴随其它参数，倒序找第一个可解析的 JSON
+      for (const arg of process.argv.slice(3).reverse()) {
+        try {
+          payload = JSON.parse(arg)
+          break
+        } catch {
+          // 不是 JSON，继续尝试更早的参数
+        }
+      }
     } else {
       const raw = await readStdin()
       payload = raw.trim() ? JSON.parse(raw) : {}
@@ -2321,6 +2335,13 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 ## 任务 9：日志定位、增量追踪与解析器
 
+> **根据 `docs/superpowers/verification-notes.md` §4 的修正（本任务代码与测试已同步更新）：**
+> - Claude：同一 `message.id` 的 content 拆成多条 assistant 行 → 任务 11 的 `seenUsageIds` 去重必须保留；`assistant_final` 仅在 `stop_reason` 为 `end_turn` / `stop_sequence` 时发出；`summarizeToolUse` 增加 `PowerShell`。
+> - Claude 真实日志里 `TodoWrite` 出现 0 次（当前 CLI 工具集中没有）：TodoWrite 解析保留作前向兼容，但任务 18/20 不能假定一定有 Todo 数据。
+> - Claude 会话目录下存在 `<sessionId>/subagents/agent-*.jsonl`，回退「最新 jsonl」可能误命中 subagent 文件 → 定位器始终优先 `<sessionId>.jsonl` 精确路径（已有 SessionStart 钩子提供 id 时即可命中），回退扫描仅作兜底。
+> - Codex：`response_item/function_call` 与 `item_completed(CommandExecution)` 成对出现 → 只解析 `item_completed`，忽略 `function_call`；`AgentMessage` 仅 `phase==='final_answer'` 或缺失时发 `assistant_final`；新增 `turn_aborted` 事件；`FileChange` 分支保留但真实日志目前无此类型。
+> - 单个 Codex 日志可能超过 1GB → LogTailer 必须增量读取，不得整文件读入。
+
 **文件：**
 - 创建：`src/main/monitor/parsedEvent.ts`、`src/main/monitor/claudeParser.ts`、`src/main/monitor/codexParser.ts`、`src/main/monitor/logTailer.ts`、`src/main/monitor/transcriptLocator.ts`
 - 测试：`tests/unit/parsers.test.ts`
@@ -2411,10 +2432,21 @@ describe('claudeParser', () => {
 
   it('summarizes common tools', () => {
     expect(summarizeToolUse('Bash', { command: 'npm test' })).toBe('运行 npm test')
+    expect(summarizeToolUse('PowerShell', { command: 'Get-ChildItem' })).toBe('运行 Get-ChildItem')
     expect(summarizeToolUse('Read', { file_path: '/a/b.ts' })).toBe('读取 /a/b.ts')
     expect(summarizeToolUse('Write', { file_path: '/a/b.ts' })).toBe('写入 /a/b.ts')
     expect(summarizeToolUse('Grep', { pattern: 'TODO' })).toBe('搜索 TODO')
     expect(summarizeToolUse('UnknownTool', {})).toBe('调用 UnknownTool')
+  })
+
+  it('does not treat text-only rows with stop_reason=tool_use as final', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-25T10:00:02.000Z',
+      message: { id: 'msg-3', model: 'm', stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'text', text: '先看一下代码' }] }
+    })
+    const evts = parseClaudeLine(line)
+    expect(evts.some((e) => e.kind === 'assistant_final')).toBe(false)
   })
 })
 
@@ -2428,12 +2460,20 @@ describe('codexParser', () => {
     expect(parseCodexLine(tokenLine)).toEqual([{ kind: 'usage_total', input: 1000, output: 50, cacheRead: 200, cacheWrite: 0, ts: Date.parse('2026-12-25T10:00:00.000Z') }])
     const done = JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } })
     expect(parseCodexLine(done)[0].kind).toBe('turn_end')
+    const aborted = JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted' } })
+    expect(parseCodexLine(aborted)[0].kind).toBe('turn_aborted')
     const ctx = JSON.stringify({ type: 'turn_context', payload: { model: 'deepseek-flash' } })
     expect(parseCodexLine(ctx)).toEqual([{ kind: 'model', model: 'deepseek-flash', ts: expect.any(Number) }])
     const item = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', command: ['bash', '-lc', 'npm test'] } } })
     expect((parseCodexLine(item)[0] as any).summary).toBe('运行 bash -lc npm test')
-    const call = JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: ['npm', 'test'] }) } })
-    expect((parseCodexLine(call)[0] as any).summary).toBe('运行 npm test')
+    // 实测 exec_command 的 function_call 与 item_completed(CommandExecution) 成对出现，只取 item_completed 避免重复
+    const call = JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: 'npm test' }) } })
+    expect(parseCodexLine(call)).toEqual([])
+    // AgentMessage 仅在 final_answer 或缺少 phase 时视为最终回复，commentary 忽略
+    const finalMsg = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', phase: 'final_answer', content: 'done' } } })
+    expect(parseCodexLine(finalMsg)[0].kind).toBe('assistant_final')
+    const commentary = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', phase: 'commentary', content: 'thinking' } } })
+    expect(parseCodexLine(commentary)).toEqual([])
   })
 })
 
@@ -2495,6 +2535,7 @@ export type ParsedEvent =
   | { kind: 'model'; model: string; ts: number }
   | { kind: 'assistant_final'; ts: number }
   | { kind: 'turn_end'; ts: number }
+  | { kind: 'turn_aborted'; ts: number }
 
 export function eventTs(o: Record<string, unknown>): number {
   const t = typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN
@@ -2524,6 +2565,7 @@ export function summarizeToolUse(tool: string, input: Record<string, unknown>): 
     case 'Write':
       return `写入 ${fp}`
     case 'Bash':
+    case 'PowerShell':
       return truncate(`运行 ${typeof input.command === 'string' ? input.command : ''}`)
     case 'Grep':
       return truncate(`搜索 ${typeof input.pattern === 'string' ? input.pattern : ''}`)
@@ -2567,12 +2609,10 @@ export function parseClaudeLine(line: string): ParsedEvent[] {
   if (typeof msg.model === 'string' && msg.model) events.push({ kind: 'model', model: msg.model, ts })
   const content = Array.isArray(msg.content) ? msg.content : []
   let hasText = false
-  let hasTool = false
   for (const b of content) {
     if (!b || typeof b !== 'object') continue
     if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) hasText = true
     if (b.type === 'tool_use') {
-      hasTool = true
       const name = String(b.name ?? 'tool')
       const input = (b.input && typeof b.input === 'object' ? b.input : {}) as Record<string, unknown>
       events.push({ kind: 'tool_use', tool: name, summary: summarizeToolUse(name, input), ts })
@@ -2587,7 +2627,9 @@ export function parseClaudeLine(line: string): ParsedEvent[] {
       }
     }
   }
-  if (hasText && (!hasTool || msg.stop_reason === 'end_turn')) events.push({ kind: 'assistant_final', ts })
+  // 实测：同一 message.id 的内容拆成多条 assistant 行，text-only 行也可能带 stop_reason='tool_use'，
+  // 因此只在 end_turn / stop_sequence 时判定回合收尾（兜底用）
+  if (hasText && (msg.stop_reason === 'end_turn' || msg.stop_reason === 'stop_sequence')) events.push({ kind: 'assistant_final', ts })
   return events
 }
 ```
@@ -2636,26 +2678,26 @@ export function parseCodexLine(line: string): ParsedEvent[] {
       ]
     }
     if (p.type === 'task_complete') return [{ kind: 'turn_end', ts }]
+    if (p.type === 'turn_aborted') return [{ kind: 'turn_aborted', ts }]
     if (p.type === 'item_completed' && p.item) {
       const item = p.item
       if (item.type === 'CommandExecution') {
         return [{ kind: 'tool_use', tool: 'shell', summary: truncate(`运行 ${commandText(item.command)}`), ts }]
       }
+      if (item.type === 'McpToolCall') {
+        const name = String(item.tool ?? item.name ?? 'mcp')
+        return [{ kind: 'tool_use', tool: 'mcp', summary: truncate(`调用 MCP ${name}`), ts }]
+      }
       if (item.type === 'FileChange') return [{ kind: 'tool_use', tool: 'file_change', summary: '修改文件', ts }]
-      if (item.type === 'AgentMessage') return [{ kind: 'assistant_final', ts }]
+      if (item.type === 'AgentMessage') {
+        // 实测 phase 可能为 commentary / final_answer / 缺失：只有 final_answer 或缺失才算最终回复
+        if (item.phase === undefined || item.phase === null || item.phase === 'final_answer') return [{ kind: 'assistant_final', ts }]
+        return []
+      }
     }
   }
-  if (o.type === 'response_item' && p.type === 'function_call') {
-    const name = String(p.name ?? 'tool')
-    let args: Record<string, unknown> = {}
-    try {
-      args = JSON.parse(p.arguments ?? '{}')
-    } catch {
-      args = {}
-    }
-    const cmd = commandText(args.command)
-    return [{ kind: 'tool_use', tool: name, summary: truncate(cmd ? `运行 ${cmd}` : `调用 ${name}`), ts }]
-  }
+  // 实测 response_item/function_call(exec_command) 与 item_completed(CommandExecution) 成对出现，
+  // 为避免同一条命令产出两个 tool_use 事件，这里不再解析 function_call。
   return []
 }
 ```
@@ -2881,6 +2923,7 @@ describe('SessionManager', () => {
 
 ```ts
 import { execFile } from 'node:child_process'
+import path from 'node:path'
 import type { LaunchSpec } from './launchTypes'
 
 export interface PtyLike {
@@ -2908,7 +2951,9 @@ export function defaultPtySpawner(): PtySpawner {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const pty = require('node-pty') as typeof import('node-pty')
     if (process.platform === 'win32') {
-      const shell = process.env.ComSpec || 'cmd.exe'
+      // 实测：Windows 下 node-pty 不能直接 spawn 'claude'/'codex'（.cmd shim 报 error code 2），
+      // 必须通过完整路径的 cmd.exe 解析；ComSpec 通常已是完整路径，这里再给 System32 兜底。
+      const shell = process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe')
       return pty.spawn(shell, ['/d', '/c', file, ...args], {
         name: 'xterm-256color',
         cols: opts.cols,
@@ -3335,15 +3380,19 @@ export class MonitorService {
       case 'turn_end':
         this.applyEngine(rt, { kind: 'turn_end' })
         return
+      case 'turn_aborted':
+        // 用户中止回合：回到 idle 但不发“任务完成”告警
+        this.applyEngine(rt, { kind: 'turn_end' }, { silent: true })
+        return
     }
   }
 
-  private applyEngine(rt: Runtime, e: EngineEvent): void {
+  private applyEngine(rt: Runtime, e: EngineEvent, opts: { silent?: boolean } = {}): void {
     const next = nextStatus(rt.status, e)
     if (next === rt.status) return
     rt.status = next
     this.cb.onStatus(rt.taskId, next)
-    if (e.kind === 'turn_end') this.cb.onTurnEnd(rt.taskId)
+    if (e.kind === 'turn_end' && !opts.silent) this.cb.onTurnEnd(rt.taskId)
   }
 
   private recordSessionId(rt: Runtime, sessionId: string): void {
@@ -4710,6 +4759,13 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 ---
 
 ## 任务 15：cc-switch「设为默认」写回
+
+> **根据 `docs/superpowers/verification-notes.md` §3 的修正（实现前必读）：**
+> 1. 真实 live 写回是「合并」而非整文件替换：`~/.claude/settings.json` 含 CLI/用户写入的 `autoMode`、`modelSettings` 等未知顶层键，写回时只能替换 `env`（以及 provider 提供的键），必须保留未知顶层键；写前备份。
+> 2. `~/.codex/config.toml` 里有 provider config 不包含的内容：用户段（`[projects.*]`、`[tui]`、`[windows]`、`[mcp_servers.*]`）、`approval_policy` / `sandbox_mode` 等顶层键，以及 `[model_providers.custom]` 里的 `experimental_bearer_token`；且当前没有 `~/.codex/auth.json`。写回时**不能**用 provider config 整文件覆盖，而应合并：以 provider config 为基础更新它声明的顶层键与表，同时保留现有文件中 provider 未声明的顶层键、表与表内未知键（如 `experimental_bearer_token`、`projects.*`、`[mcp_servers.*]`）；若 provider `auth.OPENAI_API_KEY` 存在且现有文件使用 `experimental_bearer_token`，同步更新该值；`modelCatalog` 仍写 `cc-switch-model-catalog.json`；只有在无法判断时再写 `auth.json`。
+> 3. `cc-switch.db` 的 `settings` 表存在 `common_config_claude`（JSON）、`common_config_codex`（TOML）；本任务默认**不**注入它们（保持现有文件里已有的内容），除非任务实施时实测一次真实 cc-switch 切换证明 cc-switch 会合并它们——改前先 `git`/文件备份，实测结论追加到 `verification-notes.md`。
+> 4. 实现 `mergeCodexConfig(existingToml, providerConfig)` 纯函数并单测：输入现有 config.toml（含 `[projects.'c:\demo']`、`[model_providers.custom]` 内 `experimental_bearer_token`、`[mcp_servers.rea]`）与 provider config，断言结果包含 provider 的 `model`/`[model_providers.custom]` 字段，同时保留用户段、未知顶层键与 `experimental_bearer_token`。测试 fixture 相应更新。
+> 5. 备注：provider 主键是 `id + app_type`，更新 `is_current` 时已按 `app_type` 限定，保持不变。
 
 **文件：**
 - 创建：`src/main/config/ccSwitchWriter.ts`
