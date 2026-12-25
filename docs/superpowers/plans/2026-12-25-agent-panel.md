@@ -6590,6 +6590,8 @@ export default function App(): JSX.Element {
 运行：`npm run typecheck && npm run build`
 预期：通过。
 
+> 实现修订（审查后）：App 按 TopBar 必填 `maxConcurrent` 传 `settings?.maxConcurrent ?? 3`；顶栏 running/waiting 统计全部任务（归档运行中任务仍占并发槽）、queued 排除已归档，与调度器 active 口径一致。QueueDrawer 排除 `archived && queued`；采用乐观顺序 + 串行 flush（共享 `reconcileQueueOrder`）修复快速重排竞态；保存并发夹紧 1..20 并反馈失败/回滚；取消排队二次确认。NewTaskDialog 与 QueueDrawer 的 overlay 改用 `onMouseDown` 判定 `e.target === e.currentTarget`，避免在弹窗内拖选到外部松开时误关闭。SessionView：重命名 IME 防护/`maxLength=60`/防重复提交、复制摘要检测剪贴板并反馈失败、操作失败行内错误（`formatIpcError`）、恢复附加消息 `maxLength=20000` 且主进程 `tasksResume` 校验 `MAX_PROMPT_LENGTH`、App 传 `key={task.id}` 重置状态；会话视图任务暂不可见时显示占位与返回宫格。NewTaskDialog：settings 晚到回填工作目录、切 agent/provider 清 model、prompt 逐条长度 20000 与条数 100 校验、刷新 busy。App：弹窗互斥、`new-task`/`open-task` 事件关闭弹窗、错误提示统一。共享 `canResumeTask`/`isImeComposing`/`elapsedLabel`/`formatIpcError`/`reconcileQueueOrder` 并补单测（15 文件 / 324 用例）；`styles.css` 增加 `.session-title` 省略。已知限制（后续迭代）：宫格 xterm 未做懒挂载、每秒 tick 未下沉、Sidebar 操作失败仍静默、长度/条数上限常量在渲染层与主进程各有一份。
+
 - [ ] **步骤 5：Commit**
 
 ```bash
