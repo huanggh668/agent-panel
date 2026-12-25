@@ -1354,7 +1354,8 @@ describe('scheduler', () => {
       t('e', 'waiting_permission', 4),
       t('f', 'queued', 6)
     ]
-    expect(pickNextTasks(tasks, 3)).toEqual(['c', 'b'])
+    expect(pickNextTasks(tasks, 3)).toEqual(['c'])
+    expect(pickNextTasks(tasks, 4)).toEqual(['c', 'b'])
     expect(pickNextTasks(tasks, 2)).toEqual([])
     expect(pickNextTasks(tasks, 5)).toEqual(['c', 'b', 'f'])
   })
