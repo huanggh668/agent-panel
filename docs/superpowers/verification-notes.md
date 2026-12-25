@@ -130,6 +130,7 @@ model-pricing top keys: version,modelsDevSync,models,deletedModelIds; models[0] 
 - `notify` 是 `config.toml` 顶层键（不在 `--help`）；任务 7 把它写在所有 `[table]` 之前是必要的 ✓。
 - 本机 `codex.exe` 0.179.0 二进制字符串中发现事件类型 `agent-turn-complete`（另有 approval-requested、plan-mode-prompt、async-question）与字段名 `type, thread-id, turn-id, cwd, client, input-messages, last-assistant-message`；与公开负载形状 `{"type":"agent-turn-complete","thread-id":...,"turn-id":...,"cwd":...,"input-messages":[...],"last-assistant-message":...}` 一致。
 - **未实测**：真实回调是否把单个 JSON 作为最后一个 argv、以及触发时机（仅回合完成？中断/失败是否触发），待任务 20 真机验收确认。任务 8 的 reporter 应容忍 JSON 位于 argv 末位及附加参数。
+- **风险**：hooks/notify 命令依赖目标机 CLI 的 PATH 中可执行 `node`；打包/启动检测与降级（退回日志解析）在任务 16/20 跟进。
 
 ## 6. Electron 下原生模块加载
 

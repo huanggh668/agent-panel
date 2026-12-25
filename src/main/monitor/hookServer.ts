@@ -22,12 +22,19 @@ export class HookServer {
         res.writeHead(404).end()
         return
       }
+      const contentLength = Number(req.headers['content-length'])
+      if (Number.isFinite(contentLength) && contentLength > MAX_BODY) {
+        res.writeHead(413, { connection: 'close' }).end()
+        req.resume()
+        return
+      }
       const chunks: Buffer[] = []
       let size = 0
       req.on('error', () => {})
       req.on('data', (c: Buffer) => {
         size += c.length
         if (size > MAX_BODY) {
+          if (!res.headersSent) res.writeHead(413, { connection: 'close' }).end()
           req.destroy()
           return
         }
@@ -41,7 +48,11 @@ export class HookServer {
             res.writeHead(401).end()
             return
           }
-          if (typeof body.taskId !== 'string' || (body.source !== 'claude' && body.source !== 'codex')) {
+          if (
+            typeof body.taskId !== 'string' ||
+            body.taskId.trim() === '' ||
+            (body.source !== 'claude' && body.source !== 'codex')
+          ) {
             res.writeHead(400).end()
             return
           }
@@ -89,6 +100,11 @@ export class HookServer {
   }
 
   stop(): Promise<void> {
-    return new Promise((resolve) => this.server.close(() => resolve()))
+    this._url = ''
+    if (!this.server.listening) return Promise.resolve()
+    return new Promise((resolve) => {
+      this.server.close(() => resolve())
+      this.server.closeAllConnections()
+    })
   }
 }

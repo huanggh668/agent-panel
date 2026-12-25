@@ -34,6 +34,19 @@ function runReporter(
   })
 }
 
+function runReporterWithOpenStdin(
+  args: string[],
+  env: NodeJS.ProcessEnv
+): Promise<{ code: number; elapsed: number }> {
+  return new Promise((resolve) => {
+    const start = Date.now()
+    execFile(process.execPath, [reporter, ...args], { env }, (err) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0
+      resolve({ code, elapsed: Date.now() - start })
+    })
+  })
+}
+
 function cleanEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env }
   delete env.AGENT_PANEL_TASK_ID
@@ -142,6 +155,88 @@ describe('HookServer', () => {
     expect(messages[0]).toEqual({ taskId: 'task-codex-2', source: 'codex', payload })
   })
 
+  it('finds the codex object payload skipping trailing scalar and array args', async () => {
+    const server = createServer()
+    await server.start()
+
+    const payload = { type: 'agent-turn-complete', 'thread-id': 'th3' }
+    const env = {
+      ...cleanEnv(),
+      AGENT_PANEL_TASK_ID: 'task-codex-3',
+      AGENT_PANEL_HOOK_URL: server.url,
+      AGENT_PANEL_HOOK_TOKEN: server.token
+    }
+    const result = await runReporter(['codex', '--extra', JSON.stringify(payload), '2', '[1,2]'], env)
+    expect(result.code).toBe(0)
+
+    await waitFor(() => messages.length === 1)
+    expect(messages[0]).toEqual({ taskId: 'task-codex-3', source: 'codex', payload })
+  })
+
+  it('exits 0 within the watchdog window when stdin never closes', async () => {
+    const server = createServer()
+    await server.start()
+
+    const env = {
+      ...cleanEnv(),
+      AGENT_PANEL_TASK_ID: 'task-hang',
+      AGENT_PANEL_HOOK_URL: server.url,
+      AGENT_PANEL_HOOK_TOKEN: server.token
+    }
+    const { code, elapsed } = await runReporterWithOpenStdin(['claude'], env)
+    expect(code).toBe(0)
+    expect(elapsed).toBeLessThan(2500)
+    await sleep(100)
+    expect(messages).toEqual([])
+  })
+
+  it('slims a large claude payload before reporting it', async () => {
+    const server = createServer()
+    await server.start()
+
+    const payload = {
+      hook_event_name: 'PostToolUse',
+      session_id: 's-large',
+      tool_name: 'Bash',
+      big: 'x'.repeat(1500 * 1024)
+    }
+    const env = {
+      ...cleanEnv(),
+      AGENT_PANEL_TASK_ID: 'task-large',
+      AGENT_PANEL_HOOK_URL: server.url,
+      AGENT_PANEL_HOOK_TOKEN: server.token
+    }
+    const result = await runReporter(['claude'], env, JSON.stringify(payload))
+    expect(result.code).toBe(0)
+
+    await waitFor(() => messages.length === 1)
+    expect(messages[0].taskId).toBe('task-large')
+    expect(messages[0].source).toBe('claude')
+    expect(messages[0].payload).toEqual({
+      hook_event_name: 'PostToolUse',
+      session_id: 's-large',
+      tool_name: 'Bash'
+    })
+  })
+
+  it('stops buffering claude stdin after 2 MiB and still reports', async () => {
+    const server = createServer()
+    await server.start()
+
+    const payload = { hook_event_name: 'Stop', big: 'x'.repeat(2.5 * 1024 * 1024) }
+    const env = {
+      ...cleanEnv(),
+      AGENT_PANEL_TASK_ID: 'task-stdin-cap',
+      AGENT_PANEL_HOOK_URL: server.url,
+      AGENT_PANEL_HOOK_TOKEN: server.token
+    }
+    const result = await runReporter(['claude'], env, JSON.stringify(payload))
+    expect(result.code).toBe(0)
+
+    await waitFor(() => messages.length === 1)
+    expect(messages[0]).toEqual({ taskId: 'task-stdin-cap', source: 'claude', payload: {} })
+  })
+
   it('reporter silently exits 0 when env vars are missing', async () => {
     const server = createServer()
     await server.start()
@@ -189,14 +284,70 @@ describe('HookServer', () => {
       source: 'claude',
       payload: { data: 'x'.repeat(1024 * 1024 + 64) }
     })
-    await fetch(server.url, {
+    const res = await fetch(server.url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: big
-    }).catch(() => undefined)
+    })
+    expect(res.status).toBe(413)
 
     await sleep(200)
     expect(messages).toEqual([])
+  })
+
+  it('accepts a body of exactly 1 MiB', async () => {
+    const server = createServer()
+    await server.start()
+
+    const body: { token: string; taskId: string; source: 'claude'; payload: { hook_event_name: string; data: string } } = {
+      token: server.token,
+      taskId: 't-1mb',
+      source: 'claude',
+      payload: { hook_event_name: 'Stop', data: '' }
+    }
+    const overhead = Buffer.byteLength(JSON.stringify(body))
+    body.payload.data = 'x'.repeat(1024 * 1024 - overhead)
+    const raw = JSON.stringify(body)
+    expect(Buffer.byteLength(raw)).toBe(1024 * 1024)
+
+    const res = await fetch(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: raw
+    })
+    expect(res.status).toBe(204)
+    await waitFor(() => messages.length === 1)
+    expect(messages[0].payload.hook_event_name).toBe('Stop')
+    expect(messages[0].payload.data).toHaveLength(body.payload.data.length)
+  })
+
+  it('rejects empty taskId with 400', async () => {
+    const server = createServer()
+    await server.start()
+
+    const res = await fetch(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: server.token, taskId: '', source: 'claude', payload: {} })
+    })
+    expect(res.status).toBe(400)
+    await sleep(100)
+    expect(messages).toEqual([])
+  })
+
+  it('clears url and stops accepting requests after stop()', async () => {
+    const server = createServer()
+    const url = await server.start()
+    await server.stop()
+    expect(server.url).toBe('')
+
+    await expect(
+      fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: server.token, taskId: 't', source: 'claude', payload: {} })
+      })
+    ).rejects.toThrow()
   })
 
   it('does not accept paths that only share the /hook prefix', async () => {
