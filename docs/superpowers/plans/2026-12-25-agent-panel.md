@@ -3047,6 +3047,8 @@ export class SessionManager {
 }
 ```
 
+> 实现修订（真机验证后）：Windows 下不要用 `cmd.exe /d /c <command> <args...>` 承载用户参数——cmd.exe 会二次解析 `& | " %VAR%`、截断换行，并有约 8191 字符上限。实现应新增导出的 `buildSpawnSpec(file, args, opts, env, platform)`：在 Windows 上按 PATH/PATHEXT 优先直连 `.exe`；对 npm 生成的 `.cmd` 垫片解析 `"%dp0%\node_modules\...\*.exe"`（直接 spawn 该 exe）或 `"%dp0%\node_modules\...\*.js"`（用垫片旁或 PATH 中的 `node.exe` spawn `[jsEntry, ...args]`）；参数数组原样传递。解析失败才回退完整路径 `cmd.exe ['/d','/c', ...]`（ComSpec 需去引号并校验绝对路径且 basename 为 `cmd.exe`）。`defaultPtySpawner` 改用 `buildSpawnSpec`；`ptyOpts.env` 过滤掉非字符串值。会话管理加固：`killPty` 幂等（`killing` 标志），Windows 下先 `execFile` 绝对路径 `taskkill.exe`（`{ windowsHide: true }`）再 `pty.kill()`，且仅对真实 pty 生效；同 taskId 重启先杀旧会话并删表，`onData/onExit` 以 pty 同一性门控；`interrupt` 定时器校验目标 pty 同一性；`write`/`resize` 吞异常。单元测试需覆盖 `buildSpawnSpec`（临时 PATH + 伪垫片）与重入/定时器场景。
+
 - [ ] **步骤 4：运行测试验证通过**
 
 运行：`npx vitest run tests/unit/sessionManager.test.ts`
