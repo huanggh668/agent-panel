@@ -6,18 +6,22 @@ import { TileGrid } from './components/TileGrid'
 import { SessionView } from './components/SessionView'
 import { NewTaskDialog } from './components/NewTaskDialog'
 import { QueueDrawer } from './components/QueueDrawer'
+import { SettingsDialog } from './components/SettingsDialog'
+import { AlertCenter } from './components/AlertCenter'
 import { playBeep } from './utils'
 
 type View = { type: 'grid' } | { type: 'session'; taskId: string }
 
 export default function App(): JSX.Element {
   const data = usePanelData()
-  const { tasks, settings, providers, daily, alerts, versions } = data
+  const { tasks, settings, providers, daily, alerts, versions, appInfo } = data
   const [view, setView] = useState<View>({ type: 'grid' })
   const [search, setSearch] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [newTaskOpen, setNewTaskOpen] = useState(false)
   const [queueOpen, setQueueOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [alertsOpen, setAlertsOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -25,21 +29,57 @@ export default function App(): JSX.Element {
     return () => clearInterval(t)
   }, [])
 
+  const closeNewTask = useCallback(() => setNewTaskOpen(false), [])
+  const closeQueue = useCallback(() => setQueueOpen(false), [])
+  const closeSettings = useCallback(() => setSettingsOpen(false), [])
+  const closeAlerts = useCallback(() => setAlertsOpen(false), [])
+  const openNewTask = useCallback(() => {
+    setQueueOpen(false)
+    setSettingsOpen(false)
+    setAlertsOpen(false)
+    setNewTaskOpen(true)
+  }, [])
+  const openQueue = useCallback(() => {
+    setNewTaskOpen(false)
+    setSettingsOpen(false)
+    setAlertsOpen(false)
+    setQueueOpen(true)
+  }, [])
+  const openSettings = useCallback(() => {
+    setNewTaskOpen(false)
+    setQueueOpen(false)
+    setAlertsOpen(false)
+    setSettingsOpen(true)
+  }, [])
+  const openAlerts = useCallback(() => {
+    setNewTaskOpen(false)
+    setQueueOpen(false)
+    setSettingsOpen(false)
+    setAlertsOpen(true)
+  }, [])
+  const openTask = useCallback((taskId: string) => {
+    setNewTaskOpen(false)
+    setQueueOpen(false)
+    setSettingsOpen(false)
+    setAlertsOpen(false)
+    setView({ type: 'session', taskId })
+  }, [])
+  const backToGrid = useCallback(() => setView({ type: 'grid' }), [])
+  const handleCreated = useCallback(() => {
+    setNewTaskOpen(false)
+    setView({ type: 'grid' })
+  }, [])
+  const handleSettingsSaved = useCallback(() => setSettingsOpen(false), [])
+  const toggleSidebar = useCallback(() => setSidebarOpen((s) => !s), [])
+
   useEffect(
     () =>
       window.panel.onEvent((e) => {
         if (e.type === 'play-sound') playBeep(e.sound)
-        if (e.type === 'new-task') {
-          setQueueOpen(false)
-          setNewTaskOpen(true)
-        }
-        if (e.type === 'open-task' && e.taskId) {
-          setNewTaskOpen(false)
-          setQueueOpen(false)
-          setView({ type: 'session', taskId: e.taskId })
-        }
+        if (e.type === 'new-task') openNewTask()
+        if (e.type === 'open-task' && e.taskId) openTask(e.taskId)
       }),
-    []
+    [openNewTask, openTask]
   )
 
   const counts = useMemo(() => {
@@ -52,20 +92,6 @@ export default function App(): JSX.Element {
     }
   }, [tasks])
   const active = view.type === 'session' ? tasks.find((v) => v.task.id === view.taskId) : undefined
-  const closeNewTask = useCallback(() => setNewTaskOpen(false), [])
-  const closeQueue = useCallback(() => setQueueOpen(false), [])
-  const openNewTask = useCallback(() => {
-    setQueueOpen(false)
-    setNewTaskOpen(true)
-  }, [])
-  const openQueue = useCallback(() => {
-    setNewTaskOpen(false)
-    setQueueOpen(true)
-  }, [])
-  const handleCreated = useCallback(() => {
-    setNewTaskOpen(false)
-    setView({ type: 'grid' })
-  }, [])
 
   return (
     <div className="app">
@@ -79,11 +105,11 @@ export default function App(): JSX.Element {
         onSearch={setSearch}
         onNewTask={openNewTask}
         onOpenQueue={openQueue}
-        onOpenSettings={() => {}}
-        onOpenAlerts={() => {}}
+        onOpenSettings={openSettings}
+        onOpenAlerts={openAlerts}
         unreadAlerts={alerts.filter((a) => !a.read).length}
         updateAvailable={versions.some((v) => v.updateAvailable)}
-        onToggleSidebar={() => setSidebarOpen((s) => !s)}
+        onToggleSidebar={toggleSidebar}
       />
       <div className="body">
         {sidebarOpen && (
@@ -91,7 +117,7 @@ export default function App(): JSX.Element {
             tasks={tasks}
             activeTaskId={view.type === 'session' ? view.taskId : null}
             search={search}
-            onSelect={(id) => setView({ type: 'session', taskId: id })}
+            onSelect={openTask}
           />
         )}
         <main className="main">
@@ -101,13 +127,13 @@ export default function App(): JSX.Element {
                 key={active.task.id}
                 view={active}
                 now={now}
-                onBack={() => setView({ type: 'grid' })}
-                onOpen={(id) => setView({ type: 'session', taskId: id })}
+                onBack={backToGrid}
+                onOpen={openTask}
               />
             ) : (
               <div className="empty">
                 <div>任务加载中或已不存在</div>
-                <button className="btn" onClick={() => setView({ type: 'grid' })}>
+                <button className="btn" onClick={backToGrid}>
                   ← 返回宫格
                 </button>
               </div>
@@ -117,7 +143,7 @@ export default function App(): JSX.Element {
               tasks={tasks}
               search={search}
               now={now}
-              onOpen={(id) => setView({ type: 'session', taskId: id })}
+              onOpen={openTask}
               onNewTask={openNewTask}
             />
           )}
@@ -127,6 +153,17 @@ export default function App(): JSX.Element {
         <NewTaskDialog providers={providers} settings={settings} onClose={closeNewTask} onCreated={handleCreated} />
       )}
       {queueOpen && <QueueDrawer tasks={tasks} settings={settings} onClose={closeQueue} />}
+      {settingsOpen && settings && (
+        <SettingsDialog
+          settings={settings}
+          providers={providers}
+          versions={versions}
+          appInfo={appInfo}
+          onClose={closeSettings}
+          onSaved={handleSettingsSaved}
+        />
+      )}
+      {alertsOpen && <AlertCenter alerts={alerts} onClose={closeAlerts} onOpenTask={openTask} />}
     </div>
   )
 }

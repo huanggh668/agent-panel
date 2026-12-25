@@ -71,6 +71,7 @@ textarea.input { width: 100%; min-height: 90px; resize: vertical; font-family: i
 table.matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
 table.matrix td, table.matrix th { border: 1px solid #30363d; padding: 4px 8px; text-align: center; }
 table.matrix td:first-child, table.matrix th:first-child { text-align: left; }
+table.matrix th { background: #21262d; }
 .provider-row { display: flex; align-items: center; gap: 8px; padding: 6px; border: 1px solid #30363d; border-radius: 6px; margin-bottom: 6px; }
 .pre { background: #0d1117; border: 1px solid #30363d; border-radius: 4px; padding: 6px; font-family: Consolas, monospace; font-size: 11px; white-space: pre-wrap; max-height: 160px; overflow: auto; }
 .alert-row { display: flex; gap: 8px; align-items: flex-start; padding: 8px; border-bottom: 1px solid #21262d; }
