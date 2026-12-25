@@ -7,6 +7,7 @@ import type { PtyLike, PtySpawner } from '../../src/main/sessions/sessionManager
 import { openDb } from '../../src/main/db/db'
 import { createTask, getTask, listEvents, updateTask } from '../../src/main/db/taskRepo'
 import { listAlerts } from '../../src/main/db/alertRepo'
+import { saveAppSettings } from '../../src/main/db/settingsRepo'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
 import type { Alert } from '../../src/shared/types'
 import type { PanelEvent } from '../../src/shared/ipc'
@@ -302,7 +303,7 @@ describe('TaskService', () => {
     const outsideMarker = path.join(outside, 'keep.txt')
     fs.writeFileSync(outsideMarker, 'outside')
     const s2 = makeSvc()
-    s2.svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 0 })
+    saveAppSettings(s2.db, { ...DEFAULT_SETTINGS, maxConcurrent: 0 })
     const [evil] = s2.svc.createTasks([input('codex-evil', { agent: 'codex' })])
     updateTask(s2.db, evil.id, { codexHome: outside })
     s2.svc.deleteTask(evil.id)
@@ -320,7 +321,7 @@ describe('TaskService', () => {
 
   it('does not treat a sibling codex-homes-evil directory as a managed codexHome', () => {
     const { svc, db, dir, spawned } = makeSvc()
-    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 0 })
+    saveAppSettings(db, { ...DEFAULT_SETTINGS, maxConcurrent: 0 })
     const evilHome = path.join(dir, 'codex-homes-evil', 'task')
     fs.mkdirSync(evilHome, { recursive: true })
     const marker = path.join(evilHome, 'keep.txt')

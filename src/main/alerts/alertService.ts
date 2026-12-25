@@ -49,9 +49,23 @@ export class AlertService {
   private clock: () => number
 
   constructor(
-    private deps: { db: DB; getSettings: () => AppSettings; notifier: NotifierHooks; now?: () => number }
+    private deps: {
+      db: DB
+      getSettings: () => AppSettings
+      notifier: NotifierHooks
+      now?: () => number
+      onChange?: () => void
+    }
   ) {
     this.clock = deps.now ?? (() => Date.now())
+  }
+
+  private notifyChange(): void {
+    try {
+      this.deps.onChange?.()
+    } catch {
+      /* 上游回调异常不影响告警主流程 */
+    }
   }
 
   resetKey(taskId: string, type: AlertType): void {
@@ -74,6 +88,7 @@ export class AlertService {
     const channels = rules.channels[type]
     const alert = insertAlert(this.deps.db, { taskId: task.id, type, level, message, ts: now })
     this.lastSent.set(key, now)
+    this.notifyChange()
     const deliveries: DeliveryMap = {}
     if (channels.toast) {
       this.deps.notifier.toast(alert, task)
@@ -113,6 +128,7 @@ export class AlertService {
           } catch {
             /* ignore */
           }
+          this.notifyChange()
         })
         .catch(() => {
           /* 链尾兜底，避免未处理拒绝 */

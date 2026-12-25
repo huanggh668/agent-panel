@@ -26,6 +26,7 @@ import type { LaunchSpec } from '../sessions/launchTypes'
 import { loadProviderSnapshot, redactSnapshot } from '../config/ccSwitch'
 import { computeCost, loadPricing, type ModelPrice } from '../config/pricing'
 import { locateClaudeTranscript, locateCodexTranscript } from '../monitor/transcriptLocator'
+import { sanitizeSettings } from '../validation'
 import type { PanelEvent } from '../../shared/ipc'
 import type {
   AgentKind,
@@ -97,7 +98,8 @@ export class TaskService {
       db: deps.db,
       getSettings: () => loadAppSettings(deps.db),
       notifier: deps.notifier,
-      now: this.clock
+      now: this.clock,
+      onChange: () => this.safeEmit({ type: 'alerts-changed' })
     })
     this.monitor = new MonitorService(
       {
@@ -141,10 +143,11 @@ export class TaskService {
 
   saveSettings(next: AppSettings): AppSettings {
     const prev = loadAppSettings(this.deps.db)
-    saveAppSettings(this.deps.db, next)
-    this.safeEmit({ type: 'settings-changed', settings: next })
-    if (prev.maxConcurrent !== next.maxConcurrent) this.schedule()
-    return next
+    const merged = sanitizeSettings(next, prev)
+    saveAppSettings(this.deps.db, merged)
+    this.safeEmit({ type: 'settings-changed', settings: merged })
+    if (prev.maxConcurrent !== merged.maxConcurrent) this.schedule()
+    return merged
   }
 
   getSnapshot(): ProviderSnapshot {
@@ -170,6 +173,7 @@ export class TaskService {
 
   createTasks(inputs: NewTaskInput[]): Task[] {
     const valid = inputs
+      .filter((inp) => !!inp && typeof inp.prompt === 'string')
       .map((inp) => ({ inp, prompt: inp.prompt.trim() }))
       .filter((item) => item.prompt.length > 0)
     // 先统计本批实际创建的 runNow 数量并整体预留序号，避免批量 runNow 超过 2 条时撞号

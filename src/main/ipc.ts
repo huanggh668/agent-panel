@@ -3,13 +3,22 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import { IPC } from '../shared/ipc'
-import type { AppInfo, AppSettings, NewTaskInput, WebhookConfig } from '../shared/types'
+import type { AppInfo, AppSettings } from '../shared/types'
 import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
 import { getDailyTotals, dayKey } from './db/usageRepo'
 import { sendWebhook } from './alerts/webhook'
 import { setDefaultProvider } from './config/ccSwitchWriter'
 import { redactSnapshot } from './config/ccSwitch'
 import { defaultVersionDeps } from './version/versionManager'
+import { ensureGlobalClaudeHooks } from './sessions/hooksSettings'
+import {
+  clampInt,
+  isSafeId,
+  isSafeProviderId,
+  isValidTerminalData,
+  sanitizeWebhookConfig,
+  validateTaskInputs
+} from './validation'
 import type { AppContext } from './appContext'
 
 function errMessage(err: unknown): string {
@@ -23,11 +32,16 @@ function errMessage(err: unknown): string {
 export function isCcSwitchRunning(): boolean {
   if (process.platform !== 'win32') return false
   try {
-    const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq cc-switch.exe', '/NH'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000
-    })
+    const tasklist = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tasklist.exe')
+    const out = execFileSync(
+      tasklist,
+      ['/FI', 'IMAGENAME eq cc-switch.exe', '/NH'],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 3000
+      }
+    )
     const lower = out.toLowerCase()
     return lower.includes('cc-switch') && !lower.includes('no tasks')
   } catch {
@@ -36,21 +50,28 @@ export function isCcSwitchRunning(): boolean {
 }
 
 let npmRegistryCache: string | null = null
+let npmRegistryPromise: Promise<string> | null = null
 
-/** 读取 npm registry 配置；成功结果在模块级缓存，避免每次 IPC 都 spawn 子进程。 */
+/** 读取 npm registry 配置；成功结果与进行中的请求都在模块级缓存，避免每次 IPC 都重复 spawn 子进程。 */
 export async function getNpmRegistry(): Promise<string> {
   if (npmRegistryCache !== null) return npmRegistryCache
-  try {
-    const r = await defaultVersionDeps().exec('npm', ['config', 'get', 'registry'], 5000)
-    const out = r.stdout.trim()
-    if (out) {
-      npmRegistryCache = out
-      return out
+  if (npmRegistryPromise !== null) return npmRegistryPromise
+  npmRegistryPromise = (async (): Promise<string> => {
+    try {
+      const r = await defaultVersionDeps().exec('npm', ['config', 'get', 'registry'], 5000)
+      const out = r.stdout.trim()
+      if (out) {
+        npmRegistryCache = out
+        return out
+      }
+    } catch {
+      // 读取失败返回 unknown，不缓存失败结果以便后续重试
     }
-  } catch {
-    // 读取失败返回 unknown，不缓存失败结果以便后续重试
-  }
-  return 'unknown'
+    return 'unknown'
+  })().finally(() => {
+    npmRegistryPromise = null
+  })
+  return npmRegistryPromise
 }
 
 /** 扫描 PATH 判断 node 是否可用（供 Claude hooks / Codex notify 使用）。 */
@@ -69,25 +90,54 @@ export function isNodeAvailable(): boolean {
   return false
 }
 
-function clampInt(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.round(value)))
-}
-
 export function registerIpc(ctx: AppContext): void {
   const { db, taskService, versions } = ctx
 
   // ---- tasks ----
   ipcMain.handle(IPC.tasksList, () => taskService.listTaskViews())
-  ipcMain.handle(IPC.tasksCreate, (_e, inputs: NewTaskInput[]) => taskService.createTasks(inputs))
-  ipcMain.handle(IPC.tasksInterrupt, (_e, id: string) => taskService.interruptTask(id))
-  ipcMain.handle(IPC.tasksCancelQueued, (_e, id: string) => taskService.cancelQueued(id))
-  ipcMain.handle(IPC.tasksResume, (_e, id: string, prompt?: string) => taskService.resumeTask(id, prompt))
-  ipcMain.handle(IPC.tasksRename, (_e, id: string, title: string) => taskService.renameTask(id, title))
-  ipcMain.handle(IPC.tasksArchive, (_e, id: string, archived: boolean) => taskService.archiveTask(id, archived))
-  ipcMain.handle(IPC.tasksDelete, (_e, id: string) => taskService.deleteTask(id))
-  ipcMain.handle(IPC.tasksReorderQueue, (_e, ids: string[]) => taskService.reorderQueue(ids))
-  ipcMain.handle(IPC.tasksHistory, (_e, id: string) => taskService.getTerminalHistory(id))
-  ipcMain.handle(IPC.tasksOpenLog, (_e, id: string) => {
+  ipcMain.handle(IPC.tasksCreate, (_e, raw: unknown) => {
+    const v = validateTaskInputs(raw)
+    if (!v.ok) throw new Error(v.error)
+    return taskService.createTasks(v.inputs)
+  })
+  ipcMain.handle(IPC.tasksInterrupt, (_e, id: unknown) => {
+    if (!isSafeId(id)) return
+    taskService.interruptTask(id)
+  })
+  ipcMain.handle(IPC.tasksCancelQueued, (_e, id: unknown) => {
+    if (!isSafeId(id)) return
+    taskService.cancelQueued(id)
+  })
+  ipcMain.handle(IPC.tasksResume, (_e, id: unknown, prompt?: unknown) => {
+    if (!isSafeId(id)) return null
+    if (prompt !== undefined && typeof prompt !== 'string') return null
+    return taskService.resumeTask(id, prompt)
+  })
+  ipcMain.handle(IPC.tasksRename, (_e, id: unknown, title: unknown) => {
+    if (!isSafeId(id) || typeof title !== 'string') return
+    const trimmed = title.trim().slice(0, 60)
+    if (!trimmed) return
+    taskService.renameTask(id, trimmed)
+  })
+  ipcMain.handle(IPC.tasksArchive, (_e, id: unknown, archived: unknown) => {
+    if (!isSafeId(id) || typeof archived !== 'boolean') return
+    taskService.archiveTask(id, archived)
+  })
+  ipcMain.handle(IPC.tasksDelete, (_e, id: unknown) => {
+    if (!isSafeId(id)) return
+    taskService.deleteTask(id)
+  })
+  ipcMain.handle(IPC.tasksReorderQueue, (_e, ids: unknown) => {
+    if (!Array.isArray(ids)) return
+    const safeIds = ids.filter((id): id is string => isSafeId(id))
+    taskService.reorderQueue(safeIds)
+  })
+  ipcMain.handle(IPC.tasksHistory, (_e, id: unknown) => {
+    if (!isSafeId(id)) return ''
+    return taskService.getTerminalHistory(id)
+  })
+  ipcMain.handle(IPC.tasksOpenLog, (_e, id: unknown) => {
+    if (!isSafeId(id)) return
     try {
       shell.showItemInFolder(taskService.logFilePath(id))
     } catch {
@@ -96,13 +146,14 @@ export function registerIpc(ctx: AppContext): void {
   })
 
   // ---- terminal（渲染层单向 send） ----
-  ipcMain.on(IPC.terminalWrite, (_e, id: string, data: string) => {
-    if (typeof id !== 'string' || typeof data !== 'string') return
+  ipcMain.on(IPC.terminalWrite, (_e, id: unknown, data: unknown) => {
+    if (!isSafeId(id) || !isValidTerminalData(data)) return
     taskService.writeTerminal(id, data)
   })
-  ipcMain.on(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => {
-    if (typeof id !== 'string' || !Number.isFinite(cols) || !Number.isFinite(rows)) return
-    taskService.resizeTerminal(id, clampInt(cols, 1, 500), clampInt(rows, 1, 300))
+  ipcMain.on(IPC.terminalResize, (_e, id: unknown, cols: unknown, rows: unknown) => {
+    if (!isSafeId(id)) return
+    if (typeof cols !== 'number' || !Number.isFinite(cols) || typeof rows !== 'number' || !Number.isFinite(rows)) return
+    taskService.resizeTerminal(id, clampInt(cols, 1, 500, 80), clampInt(rows, 1, 300, 24))
   })
 
   // ---- usage ----
@@ -112,18 +163,14 @@ export function registerIpc(ctx: AppContext): void {
   ipcMain.handle(IPC.providersGet, () => redactSnapshot(taskService.getSnapshot()))
   ipcMain.handle(IPC.providersRefresh, () => taskService.refreshProviders())
   ipcMain.handle(IPC.providersSetDefault, (_e, agent: unknown, providerId: unknown) => {
-    if (
-      (agent !== 'claude' && agent !== 'codex') ||
-      typeof providerId !== 'string' ||
-      providerId.trim().length === 0
-    ) {
+    if ((agent !== 'claude' && agent !== 'codex') || !isSafeProviderId(providerId)) {
       return { ok: false, error: '参数无效' }
     }
     try {
       const r = setDefaultProvider({
         ccSwitchDir: ctx.paths.ccSwitchDir,
         agent,
-        providerId,
+        providerId: providerId.trim(),
         backupRoot: path.join(ctx.paths.appData, 'backups'),
         homeDir: ctx.paths.homeDir,
         assertNotRunning: () => (isCcSwitchRunning() ? '请先关闭 cc-switch 再操作' : null)
@@ -137,8 +184,19 @@ export function registerIpc(ctx: AppContext): void {
 
   // ---- settings ----
   ipcMain.handle(IPC.settingsGet, () => taskService.getSettings())
-  ipcMain.handle(IPC.settingsSave, (_e, s: AppSettings) => {
-    const saved = taskService.saveSettings(s)
+  ipcMain.handle(IPC.settingsSave, (_e, s: unknown) => {
+    const saved = taskService.saveSettings(s as AppSettings)
+    if (saved.claudeHooksMode === 'global') {
+      try {
+        ensureGlobalClaudeHooks(
+          path.join(ctx.paths.homeDir, '.claude', 'settings.json'),
+          ctx.paths.hookReporterPath,
+          path.join(ctx.paths.appData, 'backups')
+        )
+      } catch (err) {
+        console.error('[hooks] 安装全局 Claude 钩子失败:', err)
+      }
+    }
     try {
       app.setLoginItemSettings({ openAtLogin: saved.launchOnStartup })
     } catch (err) {
@@ -149,17 +207,18 @@ export function registerIpc(ctx: AppContext): void {
 
   // ---- alerts ----
   ipcMain.handle(IPC.alertsList, () => listAlerts(db, 200))
-  ipcMain.handle(IPC.alertsMarkRead, (_e, id: number) => {
+  ipcMain.handle(IPC.alertsMarkRead, (_e, id: unknown) => {
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) return
     markAlertRead(db, id)
-    ctx.updateTray()
     ctx.emit({ type: 'alerts-changed' })
   })
   ipcMain.handle(IPC.alertsMarkAllRead, () => {
     markAllAlertsRead(db)
-    ctx.updateTray()
     ctx.emit({ type: 'alerts-changed' })
   })
-  ipcMain.handle(IPC.webhookTest, async (_e, cfg: WebhookConfig) => {
+  ipcMain.handle(IPC.webhookTest, async (_e, raw: unknown) => {
+    const cfg = sanitizeWebhookConfig(raw)
+    if (!cfg) return { ok: false, error: 'Webhook 配置无效' }
     try {
       return await sendWebhook(cfg, {
         title: '[测试] Agent Panel Webhook 测试',
@@ -183,7 +242,10 @@ export function registerIpc(ctx: AppContext): void {
       return { ok: false, error: '参数无效' }
     }
     const r = await versions.upgrade(agent, (chunk) => ctx.emit({ type: 'upgrade-output', agent, chunk }))
+    const err = r.error ?? ''
+    if (!r.ok && err.includes('正在升级中')) return r
     ctx.emit({ type: 'upgrade-done', agent, ok: r.ok, error: r.error })
+    if (!r.ok && err.includes('已取消')) return r
     try {
       const list = await versions.checkAll()
       ctx.emit({ type: 'versions-changed', versions: list })

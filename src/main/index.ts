@@ -1,11 +1,10 @@
-import { app, BrowserWindow, dialog, nativeImage, Notification, Tray } from 'electron'
+import { app, BrowserWindow, dialog, nativeImage, Notification, Tray, type NativeImage } from 'electron'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { AppContext } from './appContext'
 import { openDb } from './db/db'
-import { listTasks } from './db/taskRepo'
 import { unreadAlertCount } from './db/alertRepo'
 import { HookServer } from './monitor/hookServer'
 import { TaskService } from './queue/taskService'
@@ -25,15 +24,38 @@ let ctx: AppContext | null = null
 let pollTimer: NodeJS.Timeout | null = null
 let alertTimer: NodeJS.Timeout | null = null
 let versionTimer: NodeJS.Timeout | null = null
+let rendererReady = false
+let trayIcons: { normal: NativeImage | null; alert: NativeImage | null } | null = null
+
+const MAX_PENDING_EVENTS = 50
+const pendingEvents: PanelEvent[] = []
+
+type BufferedEventType = 'new-task' | 'open-task' | 'play-sound'
+
+function shouldBufferEvent(e: PanelEvent): e is Extract<PanelEvent, { type: BufferedEventType }> {
+  return e.type === 'new-task' || e.type === 'open-task' || e.type === 'play-sound'
+}
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
 } else {
+  process.on('uncaughtException', (err) => {
+    console.error('[uncaughtException]', err)
+  })
+  process.on('unhandledRejection', (reason) => {
+    console.error('[unhandledRejection]', reason)
+  })
+
   app.on('second-instance', () => showWindow())
 
   app.whenReady()
     .then(async () => {
+      try {
+        app.setAppUserModelId('com.agentpanel.app')
+      } catch (err) {
+        console.error('[app] 设置 AppUserModelId 失败:', err)
+      }
       const appData = app.getPath('userData')
       fs.mkdirSync(appData, { recursive: true })
       const dbFile = path.join(appData, 'panel.db')
@@ -98,7 +120,6 @@ if (!gotLock) {
         }
       }
 
-      taskService.recoverOnStartup()
       registerIpc(ctx)
       createWindow()
       try {
@@ -108,19 +129,33 @@ if (!gotLock) {
         console.error('[tray] 创建托盘失败:', err)
       }
       updateTray()
+      taskService.recoverOnStartup()
 
       if (!isNodeAvailable()) {
         console.warn('[agent-panel] PATH 中未检测到 node，Claude hooks / Codex notify 将不可用，已回退日志解析')
       }
 
-      pollTimer = setInterval(() => taskService.poll(), 500)
-      alertTimer = setInterval(() => taskService.tickAlerts(), 30_000)
+      pollTimer = setInterval(() => {
+        try {
+          taskService.poll()
+        } catch (err) {
+          console.error('[poll] 轮询任务失败:', err)
+        }
+      }, 500)
+      alertTimer = setInterval(() => {
+        try {
+          taskService.tickAlerts()
+        } catch (err) {
+          console.error('[alerts] 检查告警失败:', err)
+        }
+      }, 30_000)
       const checkVersions = async (): Promise<void> => {
         try {
           const list = await versions.checkAll()
           emit({ type: 'versions-changed', versions: list })
-        } catch {
+        } catch (err) {
           // 启动时版本检查失败不影响运行
+          console.error('[versions] 检查版本失败:', err)
         }
       }
       void checkVersions()
@@ -133,16 +168,37 @@ if (!gotLock) {
     })
 
   app.on('before-quit', () => {
+    // 可能因任务 shutdown 再次触发 quit，确保只清理一次
+    if (quitting) return
     quitting = true
     try {
       ctx?.versions.dispose()
-    } catch {
-      // ignore
+    } catch (err) {
+      console.error('[quit] 释放版本管理器失败:', err)
     }
     try {
       ctx?.taskService.shutdown()
-    } catch {
-      // ignore
+    } catch (err) {
+      console.error('[quit] 关闭任务服务失败:', err)
+    }
+    try {
+      const hookServer = ctx?.hookServer
+      if (hookServer) {
+        hookServer.stop().catch((err) => console.error('[quit] 停止 Hook 服务失败:', err))
+      }
+    } catch (err) {
+      console.error('[quit] 停止 Hook 服务失败:', err)
+    }
+    try {
+      tray?.destroy()
+    } catch (err) {
+      console.error('[quit] 销毁托盘失败:', err)
+    }
+    tray = null
+    try {
+      ctx?.db.close()
+    } catch (err) {
+      console.error('[quit] 关闭数据库失败:', err)
     }
     if (pollTimer) {
       clearInterval(pollTimer)
@@ -159,13 +215,21 @@ if (!gotLock) {
   })
 
   app.on('window-all-closed', () => {
-    if (quitting || !(ctx?.taskService.getSettings().closeToTray ?? true)) app.quit()
+    if (quitting) return
+    try {
+      if (!ctx || !ctx.taskService.getSettings().closeToTray || tray === null) app.quit()
+    } catch {
+      app.quit()
+    }
   })
 }
 
 function showWindow(): void {
-  if (!mainWindow) createWindow()
-  if (mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = null
+    createWindow()
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show()
     mainWindow.focus()
@@ -187,10 +251,11 @@ function createWindow(): void {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
     }
   })
   mainWindow = win
+  rendererReady = false
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (e, url) => {
     if (devUrl) {
@@ -204,29 +269,61 @@ function createWindow(): void {
     }
     e.preventDefault()
   })
+  win.webContents.on('did-finish-load', () => {
+    if (mainWindow !== win || win.isDestroyed()) return
+    rendererReady = true
+    flushPendingEvents()
+  })
   win.on('close', (e) => {
+    if (quitting || tray === null) return
     let closeToTray = true
     try {
       closeToTray = ctx?.taskService.getSettings().closeToTray ?? true
     } catch {
       closeToTray = true
     }
-    if (!quitting && closeToTray) {
+    if (closeToTray) {
       e.preventDefault()
       win.hide()
     }
   })
   win.on('closed', () => {
-    if (mainWindow === win) mainWindow = null
+    if (mainWindow === win) {
+      mainWindow = null
+      rendererReady = false
+    }
   })
-  if (devUrl) void win.loadURL(devUrl)
-  else void win.loadFile(indexHtml)
+  const onLoadError = (err: unknown): void => {
+    console.error('[window] 加载渲染页面失败:', err)
+    dialog.showErrorBox('Agent Panel 页面加载失败', err instanceof Error ? err.message : String(err))
+  }
+  if (devUrl) void win.loadURL(devUrl).catch(onLoadError)
+  else void win.loadFile(indexHtml).catch(onLoadError)
+}
+
+function flushPendingEvents(): void {
+  const win = mainWindow
+  if (!win || win.isDestroyed()) return
+  const queued = pendingEvents.splice(0, pendingEvents.length)
+  for (const e of queued) {
+    try {
+      win.webContents.send('panel:event', e)
+    } catch {
+      // 渲染层不可用时忽略剩余事件
+    }
+  }
 }
 
 function emit(e: PanelEvent): void {
   try {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('panel:event', e)
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+    if (win && rendererReady) {
+      win.webContents.send('panel:event', e)
+    } else if (shouldBufferEvent(e)) {
+      pendingEvents.push(e)
+      if (pendingEvents.length > MAX_PENDING_EVENTS) {
+        pendingEvents.splice(0, pendingEvents.length - MAX_PENDING_EVENTS)
+      }
     }
   } catch {
     // 窗口/渲染层不可用时不影响主流程
@@ -234,17 +331,50 @@ function emit(e: PanelEvent): void {
   if (e.type === 'tasks-changed' || e.type === 'alerts-changed') updateTray()
 }
 
+function loadTrayIcons(): { normal: NativeImage | null; alert: NativeImage | null } {
+  if (trayIcons) return trayIcons
+  const base = app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'resources')
+  const load = (name: string): NativeImage | null => {
+    const p = path.join(base, name)
+    if (!fs.existsSync(p)) return null
+    const img = nativeImage.createFromPath(p)
+    return img.isEmpty() ? null : img
+  }
+  trayIcons = { normal: load('tray.png'), alert: load('tray-alert.png') }
+  return trayIcons
+}
+
 function updateTray(): void {
   if (!tray || !ctx) return
   try {
-    const tasks = listTasks(ctx.db)
-    const running = tasks.filter((t) => t.status === 'running').length
-    const waiting = tasks.filter((t) => t.status === 'waiting_permission').length
-    const unread = unreadAlertCount(ctx.db)
+    let running = 0
+    let waiting = 0
+    try {
+      const rows = ctx.db
+        .prepare<[], { status: string; c: number }>(
+          "SELECT status, COUNT(*) AS c FROM tasks WHERE status IN ('running','waiting_permission') GROUP BY status"
+        )
+        .all()
+      for (const row of rows) {
+        if (row.status === 'running') running = row.c
+        else if (row.status === 'waiting_permission') waiting = row.c
+      }
+    } catch (err) {
+      console.error('[tray] 统计任务状态失败:', err)
+      running = 0
+      waiting = 0
+    }
+    let unread = 0
+    try {
+      unread = unreadAlertCount(ctx.db)
+    } catch (err) {
+      console.error('[tray] 统计未读告警失败:', err)
+      unread = 0
+    }
     tray.setToolTip(`Agent Panel — 运行中 ${running} · 待确认 ${waiting} · 未读告警 ${unread}`)
-    const base = app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'resources')
-    const iconPath = path.join(base, unread > 0 ? 'tray-alert.png' : 'tray.png')
-    if (fs.existsSync(iconPath)) tray.setImage(nativeImage.createFromPath(iconPath))
+    const icons = loadTrayIcons()
+    const image = unread > 0 ? (icons.alert ?? icons.normal) : icons.normal
+    if (image) tray.setImage(image)
   } catch (err) {
     console.error('[tray] 更新托盘失败:', err)
   }

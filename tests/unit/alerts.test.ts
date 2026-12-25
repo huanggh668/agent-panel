@@ -326,8 +326,26 @@ describe('AlertService', () => {
       ...hooks
     }
     let now = 100_000
-    const svc = new AlertService({ db, getSettings: () => settings, notifier, now: () => now })
-    return { db, svc, toasts, sounds, webhooks, trayl: () => trayl, setNow: (n: number) => (now = n) }
+    let onChangeCalls = 0
+    const svc = new AlertService({
+      db,
+      getSettings: () => settings,
+      notifier,
+      now: () => now,
+      onChange: () => {
+        onChangeCalls++
+      }
+    })
+    return {
+      db,
+      svc,
+      toasts,
+      sounds,
+      webhooks,
+      trayl: () => trayl,
+      changes: () => onChangeCalls,
+      setNow: (n: number) => (now = n)
+    }
   }
 
   it('raises strong alerts on all channels and dedupes within window', async () => {
@@ -504,6 +522,53 @@ describe('AlertService', () => {
     setNow(300_001)
     svc.evaluatePeriodic([task], new Map([[task.id, 0]]), () => 1)
     expect(toasts.filter((a) => a.type === 'stuck')).toHaveLength(1)
+  })
+
+  it('notifies onChange immediately on insert and again after webhook result persists', async () => {
+    const { svc, changes } = make()
+    expect(svc.raise(task, 'failed', '任务失败')).not.toBeNull()
+    expect(changes()).toBe(1)
+    await flush()
+    expect(changes()).toBe(2)
+    // 去重窗口内不再插入也不触发 onChange
+    expect(svc.raise(task, 'failed', 'again')).toBeNull()
+    expect(changes()).toBe(2)
+
+    const failed = make(
+      { ...DEFAULT_SETTINGS, webhook: { type: 'wecom', url: 'https://qyapi.weixin.qq.com/x', secret: '' } },
+      { webhook: () => Promise.reject(new Error('down')) }
+    )
+    expect(failed.svc.raise(task, 'failed', '任务失败')).not.toBeNull()
+    expect(failed.changes()).toBe(1)
+    await flush()
+    expect(failed.changes()).toBe(2)
+
+    const noWebhook = make(noWebhookSettings)
+    expect(noWebhook.svc.raise(task, 'completed', '完成')).not.toBeNull()
+    await flush()
+    expect(noWebhook.changes()).toBe(1)
+  })
+
+  it('ignores exceptions thrown by onChange', async () => {
+    const db = openDb(':memory:')
+    const notifier: NotifierHooks = {
+      toast: () => {},
+      trayUpdate: () => {},
+      sound: () => {},
+      webhook: async () => ({ ok: true })
+    }
+    const svc = new AlertService({
+      db,
+      getSettings: () => noWebhookSettings,
+      notifier,
+      now: () => 100_000,
+      onChange: () => {
+        throw new Error('listener boom')
+      }
+    })
+    expect(svc.raise(task, 'failed', '任务失败')).not.toBeNull()
+    await flush()
+    expect(listAlerts(db)).toHaveLength(1)
   })
 
   it('does not consume the dedupe key when alert insertion fails', () => {
