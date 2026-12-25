@@ -29,23 +29,39 @@ export default function App(): JSX.Element {
     () =>
       window.panel.onEvent((e) => {
         if (e.type === 'play-sound') playBeep(e.sound)
-        if (e.type === 'new-task') setNewTaskOpen(true)
-        if (e.type === 'open-task' && e.taskId) setView({ type: 'session', taskId: e.taskId })
+        if (e.type === 'new-task') {
+          setQueueOpen(false)
+          setNewTaskOpen(true)
+        }
+        if (e.type === 'open-task' && e.taskId) {
+          setNewTaskOpen(false)
+          setQueueOpen(false)
+          setView({ type: 'session', taskId: e.taskId })
+        }
       }),
     []
   )
 
   const counts = useMemo(() => {
-    const live = tasks.filter((v) => !v.task.archived)
+    // 与调度器口径一致：running/waiting 统计全部任务（已归档但仍在运行/待确认的仍占并发槽），
+    // queued 仅统计未归档任务（调度器跳过已归档的排队项）。
     return {
-      running: live.filter((v) => v.task.status === 'running').length,
-      waiting: live.filter((v) => v.task.status === 'waiting_permission').length,
-      queued: live.filter((v) => v.task.status === 'queued').length
+      running: tasks.filter((v) => v.task.status === 'running').length,
+      waiting: tasks.filter((v) => v.task.status === 'waiting_permission').length,
+      queued: tasks.filter((v) => v.task.status === 'queued' && !v.task.archived).length
     }
   }, [tasks])
   const active = view.type === 'session' ? tasks.find((v) => v.task.id === view.taskId) : undefined
   const closeNewTask = useCallback(() => setNewTaskOpen(false), [])
   const closeQueue = useCallback(() => setQueueOpen(false), [])
+  const openNewTask = useCallback(() => {
+    setQueueOpen(false)
+    setNewTaskOpen(true)
+  }, [])
+  const openQueue = useCallback(() => {
+    setNewTaskOpen(false)
+    setQueueOpen(true)
+  }, [])
   const handleCreated = useCallback(() => {
     setNewTaskOpen(false)
     setView({ type: 'grid' })
@@ -61,8 +77,8 @@ export default function App(): JSX.Element {
         daily={daily}
         search={search}
         onSearch={setSearch}
-        onNewTask={() => setNewTaskOpen(true)}
-        onOpenQueue={() => setQueueOpen(true)}
+        onNewTask={openNewTask}
+        onOpenQueue={openQueue}
         onOpenSettings={() => {}}
         onOpenAlerts={() => {}}
         unreadAlerts={alerts.filter((a) => !a.read).length}
@@ -102,7 +118,7 @@ export default function App(): JSX.Element {
               search={search}
               now={now}
               onOpen={(id) => setView({ type: 'session', taskId: id })}
-              onNewTask={() => setNewTaskOpen(true)}
+              onNewTask={openNewTask}
             />
           )}
         </main>

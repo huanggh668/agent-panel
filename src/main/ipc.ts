@@ -16,6 +16,7 @@ import {
   isSafeId,
   isSafeProviderId,
   isValidTerminalData,
+  MAX_PROMPT_LENGTH,
   sanitizeWebhookConfig,
   validateTaskInputs
 } from './validation'
@@ -111,6 +112,7 @@ export function registerIpc(ctx: AppContext): void {
   ipcMain.handle(IPC.tasksResume, (_e, id: unknown, prompt?: unknown) => {
     if (!isSafeId(id)) return null
     if (prompt !== undefined && typeof prompt !== 'string') return null
+    if (typeof prompt === 'string' && prompt.length > MAX_PROMPT_LENGTH) return null
     return taskService.resumeTask(id, prompt)
   })
   ipcMain.handle(IPC.tasksRename, (_e, id: unknown, title: unknown) => {

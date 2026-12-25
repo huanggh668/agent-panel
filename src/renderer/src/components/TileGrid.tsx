@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import type { TaskView } from '../../../shared/types'
 import { TaskTile } from './TaskTile'
 
@@ -14,12 +15,15 @@ export function TileGrid({
   onOpen: (id: string) => void
   onNewTask: () => void
 }): JSX.Element {
-  const q = search.trim().toLowerCase()
-  const visible = tasks.filter(
-    (v) =>
-      !v.task.archived &&
-      (!q || v.task.title.toLowerCase().includes(q) || v.task.prompt.toLowerCase().includes(q))
-  )
+  const { q, visible } = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const visible = tasks.filter(
+      (v) =>
+        !v.task.archived &&
+        (!q || v.task.title.toLowerCase().includes(q) || v.task.prompt.toLowerCase().includes(q))
+    )
+    return { q, visible }
+  }, [tasks, search])
   if (visible.length === 0) {
     return (
       <div className="empty">

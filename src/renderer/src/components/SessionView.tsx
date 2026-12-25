@@ -1,9 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
-import type { TaskStatus, TaskView } from '../../../shared/types'
-import { STATUS_META, fmtCost, fmtDuration, fmtTokens, taskElapsed } from '../utils'
+import type { TaskView } from '../../../shared/types'
+import {
+  STATUS_META,
+  canResumeTask,
+  elapsedLabel,
+  fmtCost,
+  fmtTokens,
+  formatIpcError,
+  isImeComposing
+} from '../utils'
 import { TerminalPane } from './TerminalPane'
 
-const NON_RESUMABLE_STATUSES: TaskStatus[] = ['running', 'waiting_permission', 'queued']
+// 与主进程 validation.ts 的 MAX_PROMPT_LENGTH 保持一致
+const MAX_PROMPT_LENGTH = 20_000
 
 export function SessionView({
   view,
@@ -21,8 +30,9 @@ export function SessionView({
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState(task.title)
   const [resumePrompt, setResumePrompt] = useState('')
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState<'idle' | 'copied' | 'failed'>('idle')
   const [resuming, setResuming] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
   // 标记当前编辑已提交/取消，防止 Enter 与 blur 重复提交
   const renameDoneRef = useRef(false)
   const copyTimerRef = useRef<number | null>(null)
@@ -35,8 +45,8 @@ export function SessionView({
   )
 
   const active = task.status === 'running' || task.status === 'waiting_permission'
-  const canResume = !!task.cliSessionId && !NON_RESUMABLE_STATUSES.includes(task.status)
-  const elapsed = task.startedAt !== null ? fmtDuration(taskElapsed(view, now)) : '—'
+  const canResume = canResumeTask(task)
+  const elapsed = elapsedLabel(view, now)
 
   const startEditing = (): void => {
     renameDoneRef.current = false
@@ -55,9 +65,11 @@ export function SessionView({
     }
     try {
       await window.panel.renameTask(task.id, next)
-    } catch {
-      // 重命名失败由任务刷新还原
+      setActionError(null)
+    } catch (e) {
+      // 重命名失败时还原标题并提示
       setTitle(task.title)
+      setActionError(formatIpcError(e))
     }
   }
 
@@ -70,14 +82,17 @@ export function SessionView({
   const resume = async (): Promise<void> => {
     if (resuming || !canResume) return
     setResuming(true)
+    setActionError(null)
     try {
       const r = await window.panel.resumeTask(task.id, resumePrompt.trim() || undefined)
       if (r) {
         setResumePrompt('')
         onOpen(r.id)
+      } else {
+        setActionError('任务状态已变化，无法恢复')
       }
-    } catch {
-      // 恢复失败时忽略，界面由任务事件刷新
+    } catch (e) {
+      setActionError(formatIpcError(e))
     } finally {
       setResuming(false)
     }
@@ -95,18 +110,32 @@ export function SessionView({
     .join('\n')
 
   const copySummary = (): void => {
+    const showResult = (state: 'copied' | 'failed'): void => {
+      setCopied(state)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopied('idle')
+      }, 1500)
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      showResult('failed')
+      return
+    }
     void navigator.clipboard
       .writeText(summary)
+      .then(() => showResult('copied'))
+      .catch(() => showResult('failed'))
+  }
+
+  const runAction = (action: () => Promise<void>, onSuccess?: () => void): void => {
+    setActionError(null)
+    void action()
       .then(() => {
-        setCopied(true)
-        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
-        copyTimerRef.current = window.setTimeout(() => {
-          copyTimerRef.current = null
-          setCopied(false)
-        }, 1500)
+        onSuccess?.()
       })
-      .catch(() => {
-        // 剪贴板不可用时忽略
+      .catch((e) => {
+        setActionError(formatIpcError(e))
       })
   }
 
@@ -120,13 +149,14 @@ export function SessionView({
         {editing ? (
           <input
             className="input"
+            style={{ flex: 1, minWidth: 0 }}
             autoFocus
             maxLength={60}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             onBlur={() => void commitRename()}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (isImeComposing({ isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode })) return
               if (e.key === 'Enter') {
                 e.preventDefault()
                 void commitRename()
@@ -137,7 +167,7 @@ export function SessionView({
             }}
           />
         ) : (
-          <b onDoubleClick={startEditing} title="双击重命名">
+          <b className="session-title" onDoubleClick={startEditing} title="双击重命名">
             {task.title}
           </b>
         )}
@@ -148,9 +178,7 @@ export function SessionView({
             className="btn danger"
             onClick={() => {
               if (window.confirm('确定中断该会话？')) {
-                void window.panel.interruptTask(task.id).catch(() => {
-                  // 中断失败时忽略
-                })
+                runAction(() => window.panel.interruptTask(task.id))
               }
             }}
           >
@@ -251,12 +279,14 @@ export function SessionView({
             <span>{fmtCost(usage?.costUsd ?? null, usage?.costUnknown ?? true)}</span>
           </div>
 
+          {actionError && <div style={{ color: '#f85149', fontSize: 12, marginTop: 8 }}>{actionError}</div>}
           <div className="section-title">操作</div>
           {canResume && (
             <div className="field">
               <input
                 className="input"
                 placeholder="恢复时附加的新消息（可选）"
+                maxLength={MAX_PROMPT_LENGTH}
                 value={resumePrompt}
                 onChange={(e) => setResumePrompt(e.target.value)}
               />
@@ -268,37 +298,21 @@ export function SessionView({
           <div className="row" style={{ flexWrap: 'wrap' }}>
             <button
               className="btn"
-              onClick={() => {
-                void window.panel.archiveTask(task.id, !task.archived).catch(() => {
-                  // 归档失败时忽略
-                })
-              }}
+              onClick={() => runAction(() => window.panel.archiveTask(task.id, !task.archived))}
             >
               {task.archived ? '取消归档' : '归档'}
             </button>
-            <button
-              className="btn"
-              onClick={() => {
-                void window.panel.openLog(task.id).catch(() => {
-                  // 打开日志失败时忽略
-                })
-              }}
-            >
+            <button className="btn" onClick={() => runAction(() => window.panel.openLog(task.id))}>
               打开日志
             </button>
             <button className="btn" onClick={copySummary}>
-              {copied ? '已复制' : '复制摘要'}
+              {copied === 'copied' ? '已复制' : copied === 'failed' ? '复制失败' : '复制摘要'}
             </button>
             <button
               className="btn danger"
               onClick={() => {
                 if (window.confirm('确定删除该任务及其日志？此操作不可撤销。')) {
-                  void window.panel
-                    .deleteTask(task.id)
-                    .then(() => onBack())
-                    .catch(() => {
-                      // 删除失败时留在当前视图
-                    })
+                  runAction(() => window.panel.deleteTask(task.id), onBack)
                 }
               }}
             >

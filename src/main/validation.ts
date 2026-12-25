@@ -15,7 +15,7 @@ const ALERT_CHANNELS: AlertChannel[] = ['toast', 'tray', 'sound', 'webhook']
 const WEBHOOK_TYPES: Array<WebhookConfig['type']> = ['dingtalk', 'feishu', 'wecom', null]
 
 const MAX_TASKS_PER_CREATE = 100
-const MAX_PROMPT_LENGTH = 20_000
+export const MAX_PROMPT_LENGTH = 20_000
 const MAX_WORKDIR_LENGTH = 1024
 const MAX_PROVIDER_ID_LENGTH = 128
 const MAX_TITLE_LENGTH = 200

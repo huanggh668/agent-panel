@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AgentKind, AppSettings, ProviderSnapshot } from '../../../shared/types'
+import { formatIpcError, isImeComposing } from '../utils'
+
+// 与主进程 validation.ts 的 MAX_PROMPT_LENGTH 保持一致
+const MAX_PROMPT_LENGTH = 20_000
 
 export function NewTaskDialog({
   providers,
@@ -21,10 +25,12 @@ export function NewTaskDialog({
   const [runNow, setRunNow] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   // 用户手动修改过工作目录后，settings 晚到或变化时不再覆盖
   const workdirTouchedRef = useRef(false)
 
   const list = (providers?.providers ?? []).filter((p) => p.appType === agent)
+  const recentWorkdirs = settings?.recentWorkdirs ?? []
 
   useEffect(() => {
     const nextList = (providers?.providers ?? []).filter((p) => p.appType === agent)
@@ -41,7 +47,7 @@ export function NewTaskDialog({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape' || busy) return
-      if (e.isComposing || e.keyCode === 229) return
+      if (isImeComposing({ isComposing: e.isComposing, keyCode: e.keyCode })) return
       onClose()
     }
     window.addEventListener('keydown', onKeyDown)
@@ -57,6 +63,15 @@ export function NewTaskDialog({
     if (!providerId || !list.some((p) => p.id === providerId)) return setError('请选择 Provider')
     if (prompts.length === 0) return setError('请填写 prompt')
     if (prompts.length > 100) return setError('一次最多创建 100 条任务')
+    for (let i = 0; i < prompts.length; i++) {
+      if (prompts[i].length > MAX_PROMPT_LENGTH) {
+        return setError(
+          batch
+            ? `第 ${i + 1} 条 prompt 超过 ${MAX_PROMPT_LENGTH} 字`
+            : `prompt 超过 ${MAX_PROMPT_LENGTH} 字`
+        )
+      }
+    }
     setError(null)
     setBusy(true)
     try {
@@ -72,15 +87,20 @@ export function NewTaskDialog({
       )
       onCreated()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(formatIpcError(e))
     } finally {
       setBusy(false)
     }
   }
 
   return (
-    <div className="overlay" onClick={() => !busy && onClose()}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="overlay"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose()
+      }}
+    >
+      <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
         <h2>新建任务</h2>
         <div className="field">
           <label>Agent</label>
@@ -93,6 +113,7 @@ export function NewTaskDialog({
                   if (a === agent) return
                   setAgent(a)
                   setModel('')
+                  setError(null)
                 }}
               >
                 {a === 'claude' ? 'Claude Code' : 'Codex'}
@@ -101,19 +122,34 @@ export function NewTaskDialog({
             <button
               className="btn"
               style={{ marginLeft: 'auto' }}
-              onClick={() => {
-                void window.panel.refreshProviders().catch((e) => {
-                  setError(e instanceof Error ? e.message : String(e))
-                })
+              disabled={refreshing}
+              onClick={async () => {
+                setRefreshing(true)
+                setError(null)
+                try {
+                  await window.panel.refreshProviders()
+                } catch (e) {
+                  setError(formatIpcError(e))
+                } finally {
+                  setRefreshing(false)
+                }
               }}
             >
-              刷新配置
+              {refreshing ? '刷新中…' : '刷新配置'}
             </button>
           </div>
         </div>
         <div className="field">
           <label>Provider（来自 cc-switch）</label>
-          <select className="input" value={providerId} onChange={(e) => setProviderId(e.target.value)}>
+          <select
+            className="input"
+            value={providerId}
+            onChange={(e) => {
+              setProviderId(e.target.value)
+              setModel('')
+              setError(null)
+            }}
+          >
             {list.length === 0 && <option value="">（无可用 provider）</option>}
             {list.map((p) => (
               <option key={p.id} value={p.id}>
@@ -129,7 +165,10 @@ export function NewTaskDialog({
             className="input"
             list="model-options"
             value={model}
-            onChange={(e) => setModel(e.target.value)}
+            onChange={(e) => {
+              setModel(e.target.value)
+              setError(null)
+            }}
             placeholder={selected?.models[0] ?? ''}
           />
           <datalist id="model-options">
@@ -148,6 +187,7 @@ export function NewTaskDialog({
               onChange={(e) => {
                 workdirTouchedRef.current = true
                 setWorkdir(e.target.value)
+                setError(null)
               }}
               placeholder={'C:\\Projects\\my-app'}
             />
@@ -159,30 +199,35 @@ export function NewTaskDialog({
                   if (d) {
                     workdirTouchedRef.current = true
                     setWorkdir(d)
+                    setError(null)
                   }
-                } catch {
-                  // 选择目录失败时忽略
+                } catch (e) {
+                  setError(formatIpcError(e))
                 }
               }}
             >
               浏览…
             </button>
           </div>
-          {(settings?.recentWorkdirs.length ?? 0) > 0 && (
+          {recentWorkdirs.length > 0 && (
             <div className="row" style={{ flexWrap: 'wrap' }}>
-              {settings!.recentWorkdirs.slice(0, 5).map((d) => (
-                <button
-                  key={d}
-                  className="btn"
-                  title={d}
-                  onClick={() => {
-                    workdirTouchedRef.current = true
-                    setWorkdir(d)
-                  }}
-                >
-                  {d.split(/[\\/]/).pop()}
-                </button>
-              ))}
+              {recentWorkdirs.slice(0, 5).map((d) => {
+                const label = d.split(/[\\/]/).filter(Boolean).pop() ?? d
+                return (
+                  <button
+                    key={d}
+                    className="btn"
+                    title={d}
+                    onClick={() => {
+                      workdirTouchedRef.current = true
+                      setWorkdir(d)
+                      setError(null)
+                    }}
+                  >
+                    {label}
+                  </button>
+                )
+              })}
             </div>
           )}
         </div>
@@ -194,7 +239,10 @@ export function NewTaskDialog({
           <textarea
             className="input"
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              setPrompt(e.target.value)
+              setError(null)
+            }}
             placeholder={batch ? '每条 prompt 一行…' : '描述要交给 agent 完成的任务…'}
             autoFocus
           />

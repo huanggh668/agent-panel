@@ -1,4 +1,4 @@
-import type { TaskStatus, TaskView } from './types'
+import type { Task, TaskStatus, TaskView } from './types'
 
 export function fmtDuration(ms: number): string {
   if (!Number.isFinite(ms)) return '—'
@@ -38,6 +38,54 @@ export function taskElapsed(view: TaskView, now: number): number {
   const t = view.task
   if (!t.startedAt) return 0
   return Math.max(0, (t.endedAt ?? now) - t.startedAt)
+}
+
+/** 占位或运行中的任务不可恢复（继续会话）。 */
+export const NON_RESUMABLE_STATUSES: TaskStatus[] = ['running', 'waiting_permission', 'queued']
+
+export function canResumeTask(task: Pick<Task, 'cliSessionId' | 'status'>): boolean {
+  return !!task.cliSessionId && !NON_RESUMABLE_STATUSES.includes(task.status)
+}
+
+export function isImeComposing(e: { isComposing?: boolean; keyCode?: number }): boolean {
+  return !!e.isComposing || e.keyCode === 229
+}
+
+export function elapsedLabel(view: TaskView, now: number): string {
+  return view.task.startedAt == null ? '—' : fmtDuration(taskElapsed(view, now))
+}
+
+/** 去掉 Electron IPC 包装前缀，提取可直接展示给用户的错误消息。 */
+export function formatIpcError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  const msg = raw
+    .replace(/^Error invoking remote method '[^']*':\s*(?:Error:\s*)?/, '')
+    .replace(/^Error:\s*/, '')
+    .trim()
+  return msg || '操作失败'
+}
+
+/**
+ * 将用户乐观排序与当前可见的队列 id 集合合并：
+ * 保留 order 中仍存在的项（维持现有顺序），再把新增项按 currentIds 顺序追加到末尾；重复 id 去重。
+ */
+export function reconcileQueueOrder(order: string[], currentIds: string[]): string[] {
+  const currentSet = new Set(currentIds)
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const id of order) {
+    if (currentSet.has(id) && !seen.has(id)) {
+      seen.add(id)
+      result.push(id)
+    }
+  }
+  for (const id of currentIds) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      result.push(id)
+    }
+  }
+  return result
 }
 
 export function totalTokens(

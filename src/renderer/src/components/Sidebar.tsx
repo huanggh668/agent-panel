@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Task, TaskView } from '../../../shared/types'
-import { STATUS_META, fmtDuration, fmtTokens, taskElapsed, totalTokens } from '../utils'
+import {
+  STATUS_META,
+  canResumeTask,
+  elapsedLabel,
+  fmtTokens,
+  isImeComposing,
+  totalTokens
+} from '../utils'
 
 interface Props {
   tasks: TaskView[]
@@ -22,12 +29,6 @@ const GROUPS: { title: string; filter: (v: TaskView) => boolean; sort?: (a: Task
   { title: '已取消', filter: (v) => v.task.status === 'cancelled' && !v.task.archived },
   { title: '已归档', filter: (v) => v.task.archived }
 ]
-
-const NON_RESUMABLE_STATUSES: Task['status'][] = ['running', 'waiting_permission', 'queued']
-
-function canResumeTask(t: Task): boolean {
-  return !!t.cliSessionId && !NON_RESUMABLE_STATUSES.includes(t.status)
-}
 
 export function Sidebar({ tasks, activeTaskId, search, onSelect }: Props): JSX.Element {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null)
@@ -141,7 +142,7 @@ export function Sidebar({ tasks, activeTaskId, search, onSelect }: Props): JSX.E
                       }}
                       onBlur={() => void commitRename()}
                       onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                        if (isImeComposing({ isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode })) return
                         if (e.key === 'Enter') {
                           e.preventDefault()
                           void commitRename()
@@ -161,7 +162,7 @@ export function Sidebar({ tasks, activeTaskId, search, onSelect }: Props): JSX.E
                     </>
                   )}
                   <span className="dim side-meta">
-                    {t.startedAt !== null ? fmtDuration(taskElapsed(v, now)) : '—'}
+                    {elapsedLabel(v, now)}
                     {v.usage ? ` · ${fmtTokens(totalTokens(v.usage))}` : ''}
                   </span>
                 </div>

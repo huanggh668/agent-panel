@@ -2,9 +2,14 @@ import { describe, expect, it } from 'vitest'
 import type { Task, TaskView } from '../../src/shared/types'
 import {
   STATUS_META,
+  canResumeTask,
+  elapsedLabel,
   fmtCost,
   fmtDuration,
   fmtTokens,
+  formatIpcError,
+  isImeComposing,
+  reconcileQueueOrder,
   taskElapsed,
   totalTokens
 } from '../../src/shared/rendererUtils'
@@ -151,5 +156,102 @@ describe('STATUS_META', () => {
       expect(STATUS_META[s].label.length).toBeGreaterThan(0)
       expect(STATUS_META[s].color).toMatch(/^#[0-9a-f]{6}$/i)
     }
+  })
+})
+
+describe('reconcileQueueOrder', () => {
+  it('keeps optimistic order when the id set is unchanged', () => {
+    expect(reconcileQueueOrder(['b', 'a'], ['a', 'b'])).toEqual(['b', 'a'])
+  })
+
+  it('appends newly added ids in currentIds order', () => {
+    expect(reconcileQueueOrder(['b', 'a'], ['a', 'b', 'c', 'd'])).toEqual(['b', 'a', 'c', 'd'])
+  })
+
+  it('drops ids that are no longer present', () => {
+    expect(reconcileQueueOrder(['b', 'x', 'a', 'y'], ['a', 'b'])).toEqual(['b', 'a'])
+  })
+
+  it('deduplicates repeated ids in order and currentIds', () => {
+    expect(reconcileQueueOrder(['b', 'b', 'a'], ['b', 'a', 'c'])).toEqual(['b', 'a', 'c'])
+    expect(reconcileQueueOrder(['a'], ['a', 'a', 'b', 'b'])).toEqual(['a', 'b'])
+  })
+
+  it('handles empty inputs', () => {
+    expect(reconcileQueueOrder([], [])).toEqual([])
+    expect(reconcileQueueOrder([], ['a', 'b'])).toEqual(['a', 'b'])
+    expect(reconcileQueueOrder(['a'], [])).toEqual([])
+  })
+})
+
+describe('formatIpcError', () => {
+  it('returns a plain Error message', () => {
+    expect(formatIpcError(new Error('普通错误'))).toBe('普通错误')
+  })
+
+  it('strips the Electron IPC remote method prefix', () => {
+    expect(
+      formatIpcError(new Error("Error invoking remote method 'tasks:create': Error: 磁盘已满"))
+    ).toBe('磁盘已满')
+    expect(formatIpcError("Error invoking remote method 'tasks:create': 磁盘已满")).toBe('磁盘已满')
+  })
+
+  it('strips redundant Error prefixes', () => {
+    expect(
+      formatIpcError(new Error("Error invoking remote method 'x': Error: Error: deep failure"))
+    ).toBe('deep failure')
+    expect(formatIpcError(new Error('Error: wrapped'))).toBe('wrapped')
+  })
+
+  it('handles non-Error values and empty messages', () => {
+    expect(formatIpcError('raw failure')).toBe('raw failure')
+    expect(formatIpcError(null)).toBe('null')
+    expect(formatIpcError('')).toBe('操作失败')
+    expect(formatIpcError(new Error(''))).toBe('操作失败')
+  })
+})
+
+describe('canResumeTask', () => {
+  it('rejects running, waiting_permission and queued tasks', () => {
+    for (const status of ['running', 'waiting_permission', 'queued'] as const) {
+      expect(canResumeTask({ cliSessionId: 's1', status })).toBe(false)
+    }
+  })
+
+  it('allows finished statuses with a cliSessionId', () => {
+    for (const status of ['idle', 'closed', 'interrupted', 'failed', 'cancelled'] as const) {
+      expect(canResumeTask({ cliSessionId: 's1', status })).toBe(true)
+    }
+  })
+
+  it('rejects tasks without a cliSessionId', () => {
+    expect(canResumeTask({ cliSessionId: null, status: 'idle' })).toBe(false)
+  })
+
+  it('allows archived idle tasks', () => {
+    const task = makeView({ cliSessionId: 's1', status: 'idle', archived: true }).task
+    expect(canResumeTask(task)).toBe(true)
+  })
+})
+
+describe('isImeComposing', () => {
+  it('detects composition flag and legacy keyCode 229', () => {
+    expect(isImeComposing({})).toBe(false)
+    expect(isImeComposing({ isComposing: true })).toBe(true)
+    expect(isImeComposing({ keyCode: 229 })).toBe(true)
+    expect(isImeComposing({ isComposing: false, keyCode: 13 })).toBe(false)
+    expect(isImeComposing({ isComposing: false, keyCode: 229 })).toBe(true)
+  })
+})
+
+describe('elapsedLabel', () => {
+  it('returns placeholder when startedAt is missing', () => {
+    expect(elapsedLabel(makeView({ startedAt: null }), 10_000)).toBe('—')
+  })
+
+  it('formats elapsed duration when startedAt exists', () => {
+    expect(elapsedLabel(makeView({ startedAt: 2_000, endedAt: null }), 10_000)).toBe('8s')
+    expect(elapsedLabel(makeView({ startedAt: 2_000, endedAt: 5_000 }), 10_000)).toBe('3s')
+    expect(elapsedLabel(makeView({ startedAt: 1_000, endedAt: 126_000 }), 200_000)).toBe('2m')
   })
 })

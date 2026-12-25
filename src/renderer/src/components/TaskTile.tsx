@@ -1,5 +1,5 @@
 import type { TaskView } from '../../../shared/types'
-import { STATUS_META, fmtCost, fmtDuration, fmtTokens, taskElapsed, totalTokens } from '../utils'
+import { STATUS_META, elapsedLabel, fmtCost, fmtTokens, totalTokens } from '../utils'
 import { TerminalPane } from './TerminalPane'
 
 export function TaskTile({
@@ -15,7 +15,7 @@ export function TaskTile({
   const meta = STATUS_META[task.status]
   const done = progress?.todos.filter((t) => t.status === 'completed').length ?? 0
   const total = progress?.todos.length ?? 0
-  const elapsed = task.startedAt !== null ? fmtDuration(taskElapsed(view, now)) : '—'
+  const elapsed = elapsedLabel(view, now)
   return (
     <div
       className={`tile ${task.status === 'waiting_permission' ? 'tile-wait' : ''} ${task.status === 'failed' || task.status === 'interrupted' ? 'tile-err' : ''}`}
