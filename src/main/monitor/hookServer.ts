@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 
 export interface HookMessage {
@@ -17,7 +17,8 @@ export class HookServer {
 
   constructor(private onMessage: (msg: HookMessage) => void) {
     this.server = http.createServer((req, res) => {
-      if (req.method !== 'POST' || !req.url?.startsWith('/hook')) {
+      const pathname = req.url?.split('?')[0]
+      if (req.method !== 'POST' || pathname !== '/hook') {
         res.writeHead(404).end()
         return
       }
@@ -36,7 +37,7 @@ export class HookServer {
         if (size > MAX_BODY) return
         try {
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
-          if (body.token !== this.token) {
+          if (!this.isValidToken(body.token)) {
             res.writeHead(401).end()
             return
           }
@@ -44,17 +45,29 @@ export class HookServer {
             res.writeHead(400).end()
             return
           }
+          const rawPayload = body.payload
+          const payload =
+            rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+              ? (rawPayload as Record<string, unknown>)
+              : {}
           res.writeHead(204).end()
-          this.onMessage({
-            taskId: body.taskId,
-            source: body.source,
-            payload: (body.payload && typeof body.payload === 'object' ? body.payload : {}) as Record<string, unknown>
-          })
+          try {
+            this.onMessage({ taskId: body.taskId, source: body.source, payload })
+          } catch (err) {
+            console.error('[HookServer] onMessage handler failed:', err)
+          }
         } catch {
-          res.writeHead(400).end()
+          if (!res.headersSent) res.writeHead(400).end()
         }
       })
     })
+  }
+
+  private isValidToken(token: unknown): boolean {
+    if (typeof token !== 'string') return false
+    const a = createHash('sha256').update(token).digest()
+    const b = createHash('sha256').update(this.token).digest()
+    return timingSafeEqual(a, b)
   }
 
   get url(): string {
@@ -63,8 +76,11 @@ export class HookServer {
 
   start(): Promise<string> {
     return new Promise((resolve, reject) => {
-      this.server.once('error', reject)
+      const onError = (err: Error) => reject(err)
+      this.server.once('error', onError)
       this.server.listen(0, '127.0.0.1', () => {
+        this.server.off('error', onError)
+        this.server.on('error', (err) => console.error('[HookServer] server error:', err))
         const { port } = this.server.address() as AddressInfo
         this._url = `http://127.0.0.1:${port}/hook`
         resolve(this._url)

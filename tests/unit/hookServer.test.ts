@@ -198,4 +198,50 @@ describe('HookServer', () => {
     await sleep(200)
     expect(messages).toEqual([])
   })
+
+  it('does not accept paths that only share the /hook prefix', async () => {
+    const server = createServer()
+    await server.start()
+
+    const res = await fetch(server.url.replace('/hook', '/hook-other'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: server.token, taskId: 't', source: 'claude', payload: {} })
+    })
+    expect(res.status).toBe(404)
+    await sleep(100)
+    expect(messages).toEqual([])
+  })
+
+  it('normalizes non-object payloads (arrays) to an empty object', async () => {
+    const server = createServer()
+    await server.start()
+
+    const res = await fetch(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: server.token, taskId: 't-arr', source: 'codex', payload: [1, 2] })
+    })
+    expect(res.status).toBe(204)
+    await waitFor(() => messages.length === 1)
+    expect(messages[0]).toEqual({ taskId: 't-arr', source: 'codex', payload: {} })
+  })
+
+  it('contains exceptions thrown by the message callback', async () => {
+    const throwing = new HookServer(() => {
+      throw new Error('boom')
+    })
+    servers.push(throwing)
+    await throwing.start()
+
+    const res = await fetch(throwing.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: throwing.token, taskId: 't', source: 'claude', payload: {} })
+    })
+    expect(res.status).toBe(204)
+
+    const after = await fetch(throwing.url, { method: 'GET' })
+    expect(after.status).toBe(404)
+  })
 })
