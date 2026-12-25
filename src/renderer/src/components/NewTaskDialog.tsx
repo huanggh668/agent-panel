@@ -90,6 +90,7 @@ export function NewTaskDialog({
   // 监听 agent / workdir 加载 skills：250ms 防抖，序号丢弃过期响应
   useEffect(() => {
     const seq = ++skillsSeqRef.current
+    setSkills([])
     setSkillsLoading(true)
     const timer = window.setTimeout(() => {
       window.panel
@@ -205,14 +206,32 @@ export function NewTaskDialog({
     applyTriggerState(el.value, caret)
   }
 
+  const restoreTextareaFocus = (caret: number): void => {
+    requestAnimationFrame(() => {
+      const el = promptRef.current
+      if (!el) return
+      el.focus()
+      const clamped =
+        typeof caret !== 'number' || Number.isNaN(caret)
+          ? 0
+          : Math.max(0, Math.min(el.value.length, Math.trunc(caret)))
+      try {
+        el.setSelectionRange(clamped, clamped)
+      } catch {
+        // 某些环境不支持 setSelectionRange，忽略
+      }
+    })
+  }
+
   const selectSkill = (skill: SkillInfo): void => {
-    const textarea = promptRef.current
     let start: number
     let end: number
-    if (menu && menuSourceRef.current === 'trigger') {
+    if (menu !== null) {
+      // trigger 模式与 ⚡ 按钮模式都在打开弹层时记录了替换范围
       start = menu.start
       end = menu.end
     } else {
+      const textarea = promptRef.current
       const caret = textarea?.selectionStart ?? lastCaretRef.current ?? prompt.length
       start = caret
       end = caret
@@ -235,12 +254,13 @@ export function NewTaskDialog({
   }
 
   const openSkillsFromButton = (): void => {
-    if (menu !== null && menuSourceRef.current === 'button') {
-      setMenu(null)
-      return
-    }
     const caret = promptRef.current?.selectionStart ?? lastCaretRef.current ?? prompt.length
     const clamped = Math.max(0, Math.min(prompt.length, caret))
+    if (menu !== null && menuSourceRef.current === 'button') {
+      setMenu(null)
+      restoreTextareaFocus(clamped)
+      return
+    }
     const trig = detectSkillTrigger(prompt, clamped, agent)
     menuSourceRef.current = 'button'
     setActiveIndex(0)
@@ -249,6 +269,8 @@ export function NewTaskDialog({
     } else {
       setMenu({ trigger: null, start: clamped, end: clamped, query: '' })
     }
+    // 键盘激活按钮时焦点在按钮上：移回 textarea，后续 Escape/方向键/Enter 走 textarea 处理
+    restoreTextareaFocus(clamped)
   }
 
   const emptySkillText = skillsLoading
@@ -434,6 +456,8 @@ export function NewTaskDialog({
                 setPrompt(nextValue)
                 setError(null)
                 lastCaretRef.current = caret
+                // ⚡ 按钮打开的弹层不随输入自动开关，保持显示全部列表
+                if (menu !== null && menuSourceRef.current === 'button') return
                 applyTriggerState(nextValue, caret)
               }}
               onSelect={(e) => syncMenuFromCaret(e.currentTarget)}

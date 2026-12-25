@@ -10,14 +10,19 @@ export interface SkillTrigger {
 
 const QUERY_RE = /^[A-Za-z0-9._:-]*$/
 
+/** 仅将 NaN/非 number 归 0；±Infinity 按上下界夹紧到 [0, length]。 */
+function clampPosition(value: number, length: number): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) return 0
+  return Math.max(0, Math.min(length, Math.trunc(value)))
+}
+
 export function skillTriggerChar(agent: AgentKind): '/' | '$' {
   return agent === 'codex' ? '$' : '/'
 }
 
 export function detectSkillTrigger(text: string, caret: number, agent: AgentKind): SkillTrigger | null {
   if (typeof text !== 'string') return null
-  const rawCaret = Number.isFinite(caret) ? Math.trunc(caret) : 0
-  const pos = Math.max(0, Math.min(text.length, rawCaret))
+  const pos = clampPosition(caret, text.length)
   const lineStart = text.lastIndexOf('\n', pos - 1) + 1
   const line = text.slice(lineStart, pos)
 
@@ -59,12 +64,8 @@ export function applySkillInsertion(
   name: string
 ): { text: string; caret: number } {
   const source = typeof text === 'string' ? text : ''
-  const clamp = (value: number): number => {
-    if (!Number.isFinite(value)) return 0
-    return Math.max(0, Math.min(source.length, Math.trunc(value)))
-  }
-  let s = clamp(start)
-  let e = clamp(end)
+  let s = clampPosition(start, source.length)
+  let e = clampPosition(end, source.length)
   if (s > e) {
     const tmp = s
     s = e

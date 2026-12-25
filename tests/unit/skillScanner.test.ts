@@ -141,6 +141,8 @@ describe('scanSkillsForAgent', () => {
     writeSkill(path.join(home, '.agents', 'skills'), 'u-agents', skillMd('u-agents', 'ua'))
     const projRoot = path.join(workdir, '.opencode', 'skills')
     writeSkill(projRoot, 'p-dir', skillMd('p-dir', 'pd'))
+    writeSkill(path.join(workdir, '.claude', 'skills'), 'p-claude', skillMd('p-claude', 'pcl'))
+    writeSkill(path.join(workdir, '.agents', 'skills'), 'p-agents', skillMd('p-agents', 'pag'))
     writeFile(path.join(projRoot, 'root-skill.md'), skillMd('root-skill', 'from root md'))
     writeFile(path.join(projRoot, 'plain.md'), 'no frontmatter here\n')
     writeFile(path.join(projRoot, 'README.md'), skillMd('readme-skill', 'should skip'))
@@ -148,6 +150,8 @@ describe('scanSkillsForAgent', () => {
     writeFile(path.join(projRoot, '.hidden.md'), skillMd('hidden-md', 'should skip hidden'))
 
     expect(scan('opencode', home, workdir)).toEqual([
+      { name: 'p-agents', description: 'pag', scope: 'project' },
+      { name: 'p-claude', description: 'pcl', scope: 'project' },
       { name: 'p-dir', description: 'pd', scope: 'project' },
       { name: 'plain', description: '', scope: 'project' },
       { name: 'root-skill', description: 'from root md', scope: 'project' },
@@ -168,9 +172,13 @@ describe('scanSkillsForAgent', () => {
     writeFile(path.join(projOmp, 'note.md'), skillMd('note-md', 'nm'))
     writeSkill(path.join(workdir, '.codex', 'skills'), 'p-codex', skillMd('p-codex', 'pc'))
     writeSkill(path.join(workdir, '.opencode', 'skills'), 'p-opencode', skillMd('p-opencode', 'po2'))
+    writeSkill(path.join(workdir, '.claude', 'skills'), 'p-claude', skillMd('p-claude', 'pcl'))
+    writeSkill(path.join(workdir, '.agents', 'skills'), 'p-agents', skillMd('p-agents', 'pag'))
 
     expect(scan('pi', home, workdir)).toEqual([
       { name: 'note-md', description: 'nm', scope: 'project' },
+      { name: 'p-agents', description: 'pag', scope: 'project' },
+      { name: 'p-claude', description: 'pcl', scope: 'project' },
       { name: 'p-codex', description: 'pc', scope: 'project' },
       { name: 'p-omp', description: 'po', scope: 'project' },
       { name: 'p-opencode', description: 'po2', scope: 'project' },

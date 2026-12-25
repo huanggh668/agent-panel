@@ -64,6 +64,18 @@ describe('detectSkillTrigger', () => {
     expect(detectSkillTrigger('/foo', -3, 'claude')).toBeNull()
   })
 
+  it('clamps infinity to bounds and treats NaN or non-number as 0', () => {
+    expect(detectSkillTrigger('/foo', Number.POSITIVE_INFINITY, 'claude')).toEqual({
+      start: 0,
+      end: 4,
+      trigger: '/',
+      query: 'foo'
+    })
+    expect(detectSkillTrigger('/foo', Number.NEGATIVE_INFINITY, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/foo', Number.NaN, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/foo', undefined as unknown as number, 'claude')).toBeNull()
+  })
+
   it('does not trigger inside words, URLs, or after whitespace', () => {
     expect(detectSkillTrigger('a/b', 3, 'claude')).toBeNull()
     expect(detectSkillTrigger('http://x', 8, 'claude')).toBeNull()
@@ -213,6 +225,29 @@ describe('applySkillInsertion', () => {
     })
     expect(applySkillInsertion('abc', 1, Number.NaN, 'claude', 'x')).toEqual({
       text: '/x bc',
+      caret: 3
+    })
+  })
+
+  it('clamps infinity to bounds and treats NaN or non-number as 0', () => {
+    expect(applySkillInsertion('abc', 0, Number.POSITIVE_INFINITY, 'claude', 'x')).toEqual({
+      text: '/x ',
+      caret: 3
+    })
+    expect(applySkillInsertion('abc', Number.NEGATIVE_INFINITY, 1, 'claude', 'x')).toEqual({
+      text: '/x bc',
+      caret: 3
+    })
+    expect(applySkillInsertion('abc', Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, 'claude', 'x')).toEqual({
+      text: 'abc/x ',
+      caret: 6
+    })
+    expect(applySkillInsertion('abc', undefined as unknown as number, 2, 'claude', 'x')).toEqual({
+      text: '/x c',
+      caret: 3
+    })
+    expect(applySkillInsertion('abc', Number.NaN, Number.NaN, 'claude', 'x')).toEqual({
+      text: '/x abc',
       caret: 3
     })
   })
