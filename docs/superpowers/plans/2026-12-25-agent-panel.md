@@ -3460,6 +3460,8 @@ export class MonitorService {
 ```
 
 > 说明：测试中在 `registerTask` 之后才写入文件并 `poll()`，覆盖了首帧就在文件里的情况；`touch()` 仅在钩子/新日志事件时触发，因此 `getLastActivityAt` 在测试时钟固定为 10000 时等于 10000。
+>
+> 实现修订（质量审查后）：Claude 权限等待的解除只在 `tool_use`/`usage` 事件时间 `e.ts > permissionRequestedAt` 时发生（排除触发弹窗的同一条 pending 日志），并支持 `PostToolUse` 钩子解除；`assistant_final` 不参与解除（由 `turn_end` 直接转 `idle`）。`UserPromptSubmit` 记录 `lastPromptAt`，早于它的陈旧 `assistant_final`/`turn_end`/`turn_aborted` 被忽略。每行事件只 `touch` 一次，每个事件回调与每个 runtime 的 poll 均 try/catch 隔离；`recordSessionId`/`applyEngine` 先回调成功再改内存状态。Codex `usage_total` 任一字段回退视为计数器重置（新值作为基线并全额计入 delta），token 字段统一做有限非负清洗。恢复任务在 `registerTask` 时记录 `locate()` 文件大小作为基线偏移，`LogTailer.seek(offset)` 从该偏移起读；`startAtEnd` 为 pending 语义（首次成功 poll 到文件时定位到末尾），文件不存在则等待重试。重复注册同 id 同 agent 保留 tailer/去重集合/累计值。`ParsedEvent` 新增 `turn_start`（Codex `task_started` → `user_prompt`，支持多回合）；`snapshotProgress` 返回 todos 浅拷贝且 `updatedAt` 取最近一次进度变更时刻。
 
 - [ ] **步骤 4：运行测试验证通过**
 
