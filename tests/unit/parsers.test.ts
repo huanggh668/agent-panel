@@ -1,0 +1,499 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { parseClaudeLine, summarizeToolUse } from '../../src/main/monitor/claudeParser'
+import { parseCodexLine } from '../../src/main/monitor/codexParser'
+import { LogTailer } from '../../src/main/monitor/logTailer'
+import {
+  claudeTranscriptPath,
+  encodeClaudeProjectDir,
+  locateClaudeTranscript,
+  locateCodexTranscript
+} from '../../src/main/monitor/transcriptLocator'
+
+const tmpDirs: string[] = []
+
+function makeTmpDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tmpDirs.push(dir)
+  return dir
+}
+
+function setMtime(file: string, ms: number): void {
+  const t = new Date(ms)
+  fs.utimesSync(file, t, t)
+}
+
+function writeFile(file: string, content: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content, 'utf8')
+}
+
+afterEach(() => {
+  for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+describe('claudeParser', () => {
+  const ts = '2026-12-25T10:00:00.000Z'
+  const tsMs = Date.parse(ts)
+
+  it('提取 usage、model 与 tool_use，并生成 Edit 摘要', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: ts,
+      message: {
+        id: 'msg_1',
+        model: 'claude-opus-4-5',
+        stop_reason: null,
+        usage: {
+          input_tokens: 120,
+          output_tokens: 30,
+          cache_read_input_tokens: 10,
+          cache_creation_input_tokens: 5
+        },
+        content: [
+          { type: 'text', text: 'Let me edit the file.' },
+          {
+            type: 'tool_use',
+            id: 'tu_1',
+            name: 'Edit',
+            input: { file_path: 'C:\\demo\\src\\auth.ts' }
+          }
+        ]
+      }
+    })
+    const events = parseClaudeLine(line)
+    expect(events).toContainEqual({
+      kind: 'usage',
+      messageId: 'msg_1',
+      model: 'claude-opus-4-5',
+      input: 120,
+      output: 30,
+      cacheRead: 10,
+      cacheWrite: 5,
+      ts: tsMs
+    })
+    expect(events).toContainEqual({ kind: 'model', model: 'claude-opus-4-5', ts: tsMs })
+    expect(events).toContainEqual({
+      kind: 'tool_use',
+      tool: 'Edit',
+      summary: '正在编辑 C:\\demo\\src\\auth.ts',
+      ts: tsMs
+    })
+  })
+
+  it('解析 TodoWrite 进度，并在 end_turn 且有文本时发出 assistant_final', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: ts,
+      message: {
+        id: 'msg_2',
+        model: 'claude-sonnet-4-5',
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 1, output_tokens: 2 },
+        content: [
+          { type: 'tool_use', name: 'TodoWrite', input: { todos: [
+            { content: '读代码', status: 'completed' },
+            { content: '改代码', status: 'in_progress' },
+            { content: '跑测试', status: 'pending' },
+            { content: '脏数据', status: 'weird' },
+            { noContent: true }
+          ] } },
+          { type: 'text', text: '已完成一阶段。' }
+        ]
+      }
+    })
+    const events = parseClaudeLine(line)
+    expect(events).toContainEqual({ kind: 'tool_use', tool: 'TodoWrite', summary: '更新任务清单', ts: tsMs })
+    expect(events).toContainEqual({
+      kind: 'todo_update',
+      todos: [
+        { content: '读代码', status: 'completed' },
+        { content: '改代码', status: 'in_progress' },
+        { content: '跑测试', status: 'pending' },
+        { content: '脏数据', status: 'pending' }
+      ],
+      ts: tsMs
+    })
+    expect(events).toContainEqual({ kind: 'assistant_final', ts: tsMs })
+  })
+
+  it('stop_reason=stop_sequence 且含文本时也发出 assistant_final', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: ts,
+      message: {
+        id: 'msg_3',
+        model: 'claude-sonnet-4-5',
+        stop_reason: 'stop_sequence',
+        usage: { input_tokens: 1, output_tokens: 2 },
+        content: [{ type: 'text', text: 'done' }]
+      }
+    })
+    expect(parseClaudeLine(line)).toContainEqual({ kind: 'assistant_final', ts: tsMs })
+  })
+
+  it('text-only 且 stop_reason=tool_use 时不发出 assistant_final', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: ts,
+      message: {
+        id: 'msg_4',
+        model: 'claude-sonnet-4-5',
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 1, output_tokens: 2 },
+        content: [{ type: 'text', text: 'I will call a tool.' }]
+      }
+    })
+    const events = parseClaudeLine(line)
+    expect(events.some((e) => e.kind === 'assistant_final')).toBe(false)
+  })
+
+  it('end_turn 但没有 text（仅 tool_use）时不发出 assistant_final', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: ts,
+      message: {
+        id: 'msg_5',
+        model: 'claude-sonnet-4-5',
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 1, output_tokens: 2 },
+        content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.ts' } }]
+      }
+    })
+    expect(parseClaudeLine(line).some((e) => e.kind === 'assistant_final')).toBe(false)
+  })
+
+  it('容错：坏行、非 assistant 行、缺 usage 的行', () => {
+    expect(parseClaudeLine('{not json')).toEqual([])
+    expect(parseClaudeLine('null')).toEqual([])
+    expect(parseClaudeLine(JSON.stringify({ type: 'user', message: { content: 'hi' } }))).toEqual([])
+    const noUsage = JSON.stringify({
+      type: 'assistant',
+      timestamp: ts,
+      message: {
+        model: 'claude-sonnet-4-5',
+        content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'C:\\a.ts' } }]
+      }
+    })
+    const events = parseClaudeLine(noUsage)
+    expect(events.some((e) => e.kind === 'usage')).toBe(false)
+    expect(events).toContainEqual({ kind: 'tool_use', tool: 'Read', summary: '读取 C:\\a.ts', ts: tsMs })
+  })
+
+  it('summarizeToolUse 覆盖各工具摘要', () => {
+    expect(summarizeToolUse('Bash', { command: 'npm test' })).toBe('运行 npm test')
+    expect(summarizeToolUse('PowerShell', { command: 'Get-ChildItem' })).toBe('运行 Get-ChildItem')
+    expect(summarizeToolUse('Read', { file_path: 'C:\\a.ts' })).toBe('读取 C:\\a.ts')
+    expect(summarizeToolUse('Write', { file_path: 'C:\\b.ts' })).toBe('写入 C:\\b.ts')
+    expect(summarizeToolUse('MultiEdit', { file_path: 'C:\\c.ts' })).toBe('正在编辑 C:\\c.ts')
+    expect(summarizeToolUse('Grep', { pattern: 'foo' })).toBe('搜索 foo')
+    expect(summarizeToolUse('Glob', { pattern: '**/*.ts' })).toBe('查找 **/*.ts')
+    expect(summarizeToolUse('WebSearch', { query: 'vitest' })).toBe('搜索 vitest')
+    expect(summarizeToolUse('WebFetch', { url: 'https://example.com' })).toBe('访问 https://example.com')
+    expect(summarizeToolUse('TodoWrite', {})).toBe('更新任务清单')
+    expect(summarizeToolUse('UnknownTool', {})).toBe('调用 UnknownTool')
+  })
+
+  it('summarizeToolUse 压缩空白并截断过长命令', () => {
+    const summary = summarizeToolUse('Bash', { command: `  echo\n\t${'a'.repeat(200)}  ` })
+    expect(summary).toBe(`运行 echo ${'a'.repeat(71)}…`)
+    expect(summary.length).toBe(80)
+    expect(summary.endsWith('…')).toBe(true)
+    expect(summarizeToolUse('Bash', { command: 'echo   a\n b' })).toBe('运行 echo a b')
+  })
+})
+
+describe('codexParser', () => {
+  const ts = '2026-12-25T11:00:00.000Z'
+  const tsMs = Date.parse(ts)
+
+  function line(type: string, payload: Record<string, unknown>): string {
+    return JSON.stringify({ timestamp: ts, type, payload })
+  }
+
+  it('token_count 转成累计 usage_total', () => {
+    const events = parseCodexLine(
+      line('event_msg', {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 1000,
+            output_tokens: 50,
+            cached_input_tokens: 200,
+            cache_write_input_tokens: null
+          }
+        }
+      })
+    )
+    expect(events).toEqual([
+      { kind: 'usage_total', input: 1000, output: 50, cacheRead: 200, cacheWrite: 0, ts: tsMs }
+    ])
+  })
+
+  it('task_complete 与 turn_aborted 分别映射 turn_end / turn_aborted', () => {
+    expect(parseCodexLine(line('event_msg', { type: 'task_complete' }))).toEqual([
+      { kind: 'turn_end', ts: tsMs }
+    ])
+    expect(parseCodexLine(line('event_msg', { type: 'turn_aborted' }))).toEqual([
+      { kind: 'turn_aborted', ts: tsMs }
+    ])
+  })
+
+  it('turn_context 与 thread_settings_applied 提取 model', () => {
+    expect(parseCodexLine(line('turn_context', { model: 'gpt-5-codex' }))).toEqual([
+      { kind: 'model', model: 'gpt-5-codex', ts: tsMs }
+    ])
+    expect(
+      parseCodexLine(line('event_msg', { type: 'thread_settings_applied', thread_settings: { model: 'gpt-5' } }))
+    ).toEqual([{ kind: 'model', model: 'gpt-5', ts: tsMs }])
+  })
+
+  it('item_completed/CommandExecution 生成 shell tool_use', () => {
+    const events = parseCodexLine(
+      line('event_msg', {
+        type: 'item_completed',
+        item: { id: 'item_1', type: 'CommandExecution', command: ['bash', '-lc', 'npm test'], status: 'completed' }
+      })
+    )
+    expect(events).toEqual([
+      { kind: 'tool_use', tool: 'shell', summary: '运行 bash -lc npm test', ts: tsMs }
+    ])
+  })
+
+  it('response_item/function_call(exec_command) 不产出事件（避免双计数）', () => {
+    const events = parseCodexLine(
+      line('response_item', {
+        type: 'function_call',
+        name: 'exec_command',
+        arguments: JSON.stringify({ cmd: 'npm test' })
+      })
+    )
+    expect(events).toEqual([])
+  })
+
+  it('AgentMessage 仅 final_answer 或缺失 phase 时发 assistant_final', () => {
+    const mk = (phase?: string) =>
+      line('event_msg', {
+        type: 'item_completed',
+        item: { type: 'AgentMessage', content: 'hi', ...(phase === undefined ? {} : { phase }) }
+      })
+    expect(parseCodexLine(mk('final_answer'))).toEqual([{ kind: 'assistant_final', ts: tsMs }])
+    expect(parseCodexLine(mk('commentary'))).toEqual([])
+    expect(parseCodexLine(mk())).toEqual([{ kind: 'assistant_final', ts: tsMs }])
+    const nullPhase = JSON.stringify({
+      timestamp: ts,
+      type: 'event_msg',
+      payload: { type: 'item_completed', item: { type: 'AgentMessage', content: 'hi', phase: null } }
+    })
+    expect(parseCodexLine(nullPhase)).toEqual([{ kind: 'assistant_final', ts: tsMs }])
+  })
+
+  it('McpToolCall 与 FileChange 生成摘要', () => {
+    expect(
+      parseCodexLine(
+        line('event_msg', {
+          type: 'item_completed',
+          item: { type: 'McpToolCall', tool: 'web_search', name: 'ignored' }
+        })
+      )
+    ).toEqual([{ kind: 'tool_use', tool: 'mcp', summary: '调用 MCP web_search', ts: tsMs }])
+    expect(
+      parseCodexLine(
+        line('event_msg', {
+          type: 'item_completed',
+          item: { type: 'McpToolCall', name: 'fetch_docs' }
+        })
+      )
+    ).toEqual([{ kind: 'tool_use', tool: 'mcp', summary: '调用 MCP fetch_docs', ts: tsMs }])
+    expect(
+      parseCodexLine(line('event_msg', { type: 'item_completed', item: { type: 'FileChange' } }))
+    ).toEqual([{ kind: 'tool_use', tool: 'file_change', summary: '修改文件', ts: tsMs }])
+  })
+
+  it('容错：坏行、缺 payload、未知类型', () => {
+    expect(parseCodexLine('not json')).toEqual([])
+    expect(parseCodexLine(JSON.stringify({ timestamp: ts, type: 'event_msg' }))).toEqual([])
+    expect(parseCodexLine(line('event_msg', { type: 'task_started' }))).toEqual([])
+    expect(parseCodexLine(line('response_item', { type: 'reasoning' }))).toEqual([])
+  })
+})
+
+describe('LogTailer', () => {
+  it('增量读取追加的行且不重复', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, 'line1\n', 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    tailer.poll()
+    expect(lines).toEqual(['line1'])
+    tailer.poll()
+    expect(lines).toEqual(['line1'])
+
+    fs.appendFileSync(file, 'line2\nline3\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['line1', 'line2', 'line3'])
+    tailer.poll()
+    expect(lines).toEqual(['line1', 'line2', 'line3'])
+  })
+
+  it('半行等待写完后作为完整一行输出', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, '{"a":', 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    tailer.poll()
+    expect(lines).toEqual([])
+
+    fs.appendFileSync(file, '1}\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['{"a":1}'])
+  })
+
+  it('文件被截断（size < offset）时从头读取并重置 partial', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, 'one\ntwo\n', 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    tailer.poll()
+    expect(lines).toEqual(['one', 'two'])
+
+    fs.writeFileSync(file, 'three\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['one', 'two', 'three'])
+
+    fs.appendFileSync(file, 'four\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['one', 'two', 'three', 'four'])
+  })
+
+  it('文件不存在时不抛错，创建后仍能读', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'missing.jsonl')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    expect(() => tailer.poll()).not.toThrow()
+    expect(lines).toEqual([])
+
+    fs.writeFileSync(file, 'later\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['later'])
+  })
+
+  it('reset 后从文件头重新读取', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, 'a\nb\n', 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    tailer.poll()
+    tailer.reset()
+    tailer.poll()
+    expect(lines).toEqual(['a', 'b', 'a', 'b'])
+  })
+})
+
+describe('transcriptLocator', () => {
+  it('encodeClaudeProjectDir 将非字母数字替换为 -', () => {
+    expect(encodeClaudeProjectDir('C:\\Projects\\demo')).toBe('C--Projects-demo')
+    expect(encodeClaudeProjectDir('D:/a b/c_d')).toBe('D--a-b-c-d')
+  })
+
+  it('claudeTranscriptPath 拼接标准路径', () => {
+    const home = 'C:\\Users\\me'
+    const p = claudeTranscriptPath('C:\\Projects\\demo', 'sess-1', home)
+    expect(p).toBe(path.join(home, '.claude', 'projects', 'C--Projects-demo', 'sess-1.jsonl'))
+  })
+
+  it('按 sessionId 精确命中 Claude 日志', () => {
+    const home = makeTmpDir('home-')
+    const encodedDir = path.join(home, '.claude', 'projects', 'C--Projects-demo')
+    const exact = path.join(encodedDir, 'sess-1.jsonl')
+    const other = path.join(encodedDir, 'sess-2.jsonl')
+    writeFile(other, '{}\n')
+    writeFile(exact, '{}\n')
+    const now = Date.now()
+    setMtime(other, now)
+    setMtime(exact, now - 1000)
+
+    expect(
+      locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: 'sess-1', startedAt: now - 5000, home })
+    ).toBe(exact)
+  })
+
+  it('无 sessionId 时回退扫描一级目录最新 jsonl，且忽略 subagents 子目录', () => {
+    const home = makeTmpDir('home-')
+    const encodedDir = path.join(home, '.claude', 'projects', 'C--Projects-demo')
+    const topOld = path.join(encodedDir, 'old.jsonl')
+    const topNew = path.join(encodedDir, 'new.jsonl')
+    const subagent = path.join(encodedDir, 'sess-1', 'subagents', 'agent-x.jsonl')
+    writeFile(topOld, '{}\n')
+    writeFile(topNew, '{}\n')
+    writeFile(subagent, '{}\n')
+
+    const now = Date.now()
+    setMtime(topOld, now - 2000)
+    setMtime(topNew, now)
+    setMtime(subagent, now + 60_000)
+
+    const found = locateClaudeTranscript({
+      workdir: 'C:\\Projects\\demo',
+      sessionId: null,
+      startedAt: now - 1000,
+      home
+    })
+    expect(found).toBe(topNew)
+    expect(found).not.toBe(subagent)
+  })
+
+  it('sessionId 路径不存在或日志过旧时返回 null', () => {
+    const home = makeTmpDir('home-')
+    const encodedDir = path.join(home, '.claude', 'projects', 'C--Projects-demo')
+    const stale = path.join(encodedDir, 'stale.jsonl')
+    writeFile(stale, '{}\n')
+    const now = Date.now()
+    setMtime(stale, now - 60_000)
+
+    expect(
+      locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: null, startedAt: now, home })
+    ).toBeNull()
+    expect(
+      locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: 'missing', startedAt: now, home })
+    ).toBeNull()
+  })
+
+  it('codex 日志递归 sessions 目录并筛选 sinceMs 内最新文件', () => {
+    const codexHome = makeTmpDir('codex-')
+    const newer = path.join(codexHome, 'sessions', '2026', '12', '25', 'rollout-new.jsonl')
+    const older = path.join(codexHome, 'sessions', '2026', '12', '24', 'rollout-old.jsonl')
+    const stale = path.join(codexHome, 'sessions', '2026', '11', '01', 'rollout-stale.jsonl')
+    writeFile(newer, '{}\n')
+    writeFile(older, '{}\n')
+    writeFile(stale, '{}\n')
+
+    const now = Date.now()
+    setMtime(newer, now)
+    setMtime(older, now - 10_000)
+    setMtime(stale, now - 600_000)
+
+    expect(locateCodexTranscript({ codexHome, startedAt: now - 5000 })).toBe(newer)
+    // sinceMs = startedAt - 5000，older 也进入候选时仍选最新
+    expect(locateCodexTranscript({ codexHome, startedAt: now - 20_000 })).toBe(newer)
+    // 只有 stale 超过窗口时返回 null
+    expect(locateCodexTranscript({ codexHome, startedAt: now + 600_000 })).toBeNull()
+  })
+
+  it('codex sessions 目录不存在时返回 null', () => {
+    const codexHome = makeTmpDir('codex-')
+    expect(locateCodexTranscript({ codexHome, startedAt: Date.now() })).toBeNull()
+  })
+})
