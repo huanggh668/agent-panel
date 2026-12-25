@@ -160,22 +160,27 @@ export function updateTask(db: DB, id: string, patch: Partial<Task>): Task | nul
 }
 
 export function deleteTask(db: DB, id: string): void {
-  db.prepare<[string]>('DELETE FROM tasks WHERE id = ?').run(id)
-  db.prepare<[string]>('DELETE FROM events WHERE task_id = ?').run(id)
-  db.prepare<[string]>('DELETE FROM usage WHERE task_id = ?').run(id)
-  db.prepare<[string]>('DELETE FROM alerts WHERE task_id = ?').run(id)
+  const tx = db.transaction(() => {
+    db.prepare<[string]>('DELETE FROM tasks WHERE id = ?').run(id)
+    db.prepare<[string]>('DELETE FROM events WHERE task_id = ?').run(id)
+    db.prepare<[string]>('DELETE FROM usage WHERE task_id = ?').run(id)
+    db.prepare<[string]>('DELETE FROM alerts WHERE task_id = ?').run(id)
+  })
+  tx()
 }
+
+export const MAX_EVENTS_PER_TASK = 200
 
 export function addEvent(db: DB, e: TaskEvent): void {
   db.prepare<[string, number, TaskEventKind, string]>(
     'INSERT INTO events (task_id, ts, kind, summary) VALUES (?, ?, ?, ?)'
   ).run(e.taskId, e.ts, e.kind, e.summary)
-  db.prepare<[string, string]>(
-    'DELETE FROM events WHERE task_id = ? AND id NOT IN (SELECT id FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200)'
-  ).run(e.taskId, e.taskId)
+  db.prepare<[string, string, number]>(
+    'DELETE FROM events WHERE task_id = ? AND id NOT IN (SELECT id FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?)'
+  ).run(e.taskId, e.taskId, MAX_EVENTS_PER_TASK)
 }
 
-export function listEvents(db: DB, taskId: string, limit = 200): TaskEvent[] {
+export function listEvents(db: DB, taskId: string, limit = MAX_EVENTS_PER_TASK): TaskEvent[] {
   const rows = db
     .prepare<[string, number], EventRow>('SELECT * FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?')
     .all(taskId, limit)

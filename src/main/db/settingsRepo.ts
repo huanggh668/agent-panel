@@ -32,20 +32,28 @@ function mergeAlertRules(p: Partial<AlertRuleConfig> | undefined): AlertRuleConf
   }
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
 export function mergeSettings(stored: Partial<AppSettings> | undefined): AppSettings {
-  const webhook: WebhookConfig = { ...DEFAULT_WEBHOOK, ...(stored?.webhook ?? {}) }
+  const safe: Partial<AppSettings> | undefined = isPlainObject(stored) ? (stored as Partial<AppSettings>) : undefined
+  const webhook: WebhookConfig = { ...DEFAULT_WEBHOOK, ...(isPlainObject(safe?.webhook) ? (safe.webhook as Partial<WebhookConfig>) : {}) }
+  const recentWorkdirs = Array.isArray(safe?.recentWorkdirs)
+    ? safe.recentWorkdirs.filter((x): x is string => typeof x === 'string')
+    : [...DEFAULT_SETTINGS.recentWorkdirs]
   return {
     ...DEFAULT_SETTINGS,
-    ...stored,
-    recentWorkdirs: [...(stored?.recentWorkdirs ?? DEFAULT_SETTINGS.recentWorkdirs)],
-    alertRules: mergeAlertRules(stored?.alertRules),
+    ...safe,
+    recentWorkdirs,
+    alertRules: mergeAlertRules(isPlainObject(safe?.alertRules) ? (safe.alertRules as Partial<AlertRuleConfig>) : undefined),
     webhook
   }
 }
 
 export function loadAppSettings(db: DB): AppSettings {
   const stored = getSetting<unknown>(db, SETTINGS_KEY_APP, undefined)
-  return mergeSettings(stored && typeof stored === 'object' ? (stored as Partial<AppSettings>) : undefined)
+  return mergeSettings(isPlainObject(stored) ? (stored as Partial<AppSettings>) : undefined)
 }
 
 export function saveAppSettings(db: DB, s: AppSettings): void {

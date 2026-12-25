@@ -15,7 +15,10 @@ interface AlertRow {
 function toAlert(r: AlertRow): Alert {
   let deliveries: DeliveryMap = {}
   try {
-    deliveries = JSON.parse(r.deliveries || '{}') as DeliveryMap
+    const parsed: unknown = JSON.parse(r.deliveries || '{}')
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      deliveries = parsed as DeliveryMap
+    }
   } catch {
     deliveries = {}
   }
@@ -49,7 +52,7 @@ export function insertAlert(
     message: a.message,
     ts: a.ts,
     read: false,
-    deliveries
+    deliveries: { ...deliveries }
   }
 }
 

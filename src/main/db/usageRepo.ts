@@ -80,6 +80,15 @@ export function addUsageDelta(db: DB, taskId: string, d: UsageDelta, now = Date.
   return getUsage(db, taskId)!
 }
 
+/**
+ * Records the total cost of a task and adjusts the daily cost total accordingly.
+ *
+ * Precondition: the task must already have a `usage` row (created by `addUsageDelta`);
+ * otherwise the per-task update is a no-op while the daily total still changes.
+ *
+ * Known limitation: the cost delta is attributed to the day of `now` (the call time).
+ * If the cost is lowered on a later day, the historical day's total is not reversed.
+ */
 export function setUsageCost(db: DB, taskId: string, costUsd: number | null, costUnknown: boolean, now = Date.now()): void {
   const tx = db.transaction(() => {
     const prev = db.prepare<[string], { cost_usd: number | null }>('SELECT cost_usd FROM usage WHERE task_id = ?').get(taskId)
