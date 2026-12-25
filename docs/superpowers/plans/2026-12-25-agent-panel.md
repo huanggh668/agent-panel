@@ -1518,17 +1518,17 @@ function makeCcSwitchDir(): string {
   db.exec(`CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, website_url TEXT, category TEXT, notes TEXT, cost_multiplier TEXT, is_current INTEGER)
            CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)`)
   db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-    'c1', 'claude', 'oksec',
-    JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
-    'https://oksec.com', 'custom', '备注', '1.5', 1
+    'c1', 'claude', 'demo',
+    JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
+    'https://example.com', 'custom', '备注', '1.5', 1
   )
   db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-    'x1', 'codex', 'oksec-codex',
+    'x1', 'codex', 'demo-codex',
     JSON.stringify({ auth: { OPENAI_API_KEY: 'sk-x' }, config: 'model = "deepseek-flash"\nmodel_provider = "custom"', modelCatalog: { models: [{ model: 'deepseek-flash' }, { model: 'gpt-5' }] } }),
     null, null, null, 1.0, 1
   )
   db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('g1', 'gemini', 'ignored', '{}', null, null, null, '1', 1)
-  db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.oksec.com')
+  db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.example.com')
   db.close()
   fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ currentProviderClaude: 'c1', currentProviderCodex: 'x1' }))
   return dir
@@ -1547,7 +1547,7 @@ describe('ccSwitch', () => {
     const c = snap.providers.find((p) => p.id === 'c1')!
     expect(c.isCurrent).toBe(true)
     expect(c.costMultiplier).toBe(1.5)
-    expect(c.endpoints).toEqual(['https://ai.oksec.com'])
+    expect(c.endpoints).toEqual(['https://ai.example.com'])
     expect(c.models).toEqual(['deepseek-v4-flash[1M]'])
     expect(snap.providers.find((p) => p.id === 'x1')!.models).toEqual(['deepseek-flash', 'gpt-5'])
     expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
@@ -1829,15 +1829,15 @@ afterEach(() => {
 })
 
 const claudeProvider: ProviderInfo = {
-  id: 'c1', appType: 'claude', name: 'oksec',
-  settingsConfig: { env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test' } },
+  id: 'c1', appType: 'claude', name: 'demo',
+  settingsConfig: { env: { ANTHROPIC_BASE_URL: 'https://ai.example.com', ANTHROPIC_AUTH_TOKEN: 'sk-test' } },
   category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: true, endpoints: [], models: []
 }
 const codexProvider: ProviderInfo = {
-  id: 'x1', appType: 'codex', name: 'oksec-codex',
+  id: 'x1', appType: 'codex', name: 'demo-codex',
   settingsConfig: {
     auth: { OPENAI_API_KEY: 'sk-x' },
-    config: 'model_provider = "custom"\nmodel = "deepseek-flash"\n[model_providers.custom]\nbase_url = "https://ai.hangxia.cc/v1"',
+    config: 'model_provider = "custom"\nmodel = "deepseek-flash"\n[model_providers.custom]\nbase_url = "https://api.example.com/v1"',
     modelCatalog: { models: [{ model: 'deepseek-flash' }] }
   },
   category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: true, endpoints: [], models: []
@@ -1881,7 +1881,7 @@ describe('claudeLaunch', () => {
     })
     expect(spec.command).toBe('claude')
     expect(spec.args).toEqual(['--settings', 'C:\\app\\hooks.json', '--model', 'deepseek-v4-flash[1M]', '修复 bug'])
-    expect(spec.env.ANTHROPIC_BASE_URL).toBe('https://ai.oksec.com')
+    expect(spec.env.ANTHROPIC_BASE_URL).toBe('https://ai.example.com')
     expect(spec.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-test')
     expect(spec.env.AGENT_PANEL_TASK_ID).toBe('t1')
     expect(spec.env.PATH).toBe('C:\\bin')
@@ -7573,3 +7573,5 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 删除头脑风暴阶段留在 `C:\Projects\tmp\agent-panel-brainstorm` 的原型文件（不属于项目仓库）。
 
+
+> 最终整体审查修订（合并前）：修复 Claude transcript 错挂问题——无 sessionId 的回退扫描阈值由 `startedAt - 5000` 收紧为 `startedAt`；`MonitorService` 记录 `tailerPath` 并隔离跨任务占用（模糊绑定时排除其它 Claude runtime 已占用路径，自定义 locate 也做二次防御）；`SessionStart`/会话 ID 到达且精确路径与当前 tailer 不同时丢弃旧 tailer，待精确文件出现后从 0 读取。删除任务后补发 `alerts-changed`，Toast Notification 以 `liveNotifications` Set 持有直至 click/close/failed 或退出；测试夹具与验证笔记中的内部域名/Provider 名替换为 `example.com` / `demo`。已知残余（非阻塞，记录备查）：会话 ID 到达前窗口期内若 hooks 不可用仍可能发生模糊匹配互换/错挂（后续可评估启动时 `--session-id <uuid>` 预生成）；切换精确文件时之前已发出的用量增量无法回滚、内存进度计数可能残留；stuck 告警未计入终端输出增长；运行时长按墙钟计算（idle 期间仍累加）；recentWorkdirs 写入后不主动广播；新建任务不校验目录存在/CLI 可用；会话视图无 Esc 退出/最近事件展示；Webhook 消息字段与连续失败提示从简；global hooks 保存失败仅主进程日志；CMD 兜底路径仍存在参数二次解析风险（npm 标准 shim 已解析为直接启动）；Codex 多行 notify 去重未处理；版本升级无取消入口。
