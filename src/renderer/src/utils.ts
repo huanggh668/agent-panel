@@ -1,6 +1,7 @@
 import type { TaskStatus, TaskView } from '../../shared/types'
 
 export function fmtDuration(ms: number): string {
+  if (!Number.isFinite(ms)) return '—'
   const s = Math.max(0, Math.floor(ms / 1000))
   if (s < 60) return `${s}s`
   const m = Math.floor(s / 60)
@@ -9,13 +10,15 @@ export function fmtDuration(ms: number): string {
 }
 
 export function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (!Number.isFinite(n)) return '—'
+  if (n >= 999_500) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(n)
 }
 
 export function fmtCost(costUsd: number | null, unknown: boolean): string {
   if (unknown || costUsd === null) return '费用未知'
+  if (!Number.isFinite(costUsd)) return '—'
   if (costUsd > 0 && costUsd < 0.01) return `$${costUsd.toFixed(4)}`
   return `$${costUsd.toFixed(2)}`
 }
@@ -44,11 +47,60 @@ export function totalTokens(
   return usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
 }
 
-export function playBeep(kind: 'strong' | 'normal'): void {
+interface BeepAudioContext {
+  currentTime: number
+  destination: object
+  resume(): Promise<void>
+  createOscillator(): {
+    frequency: { value: number }
+    type: string
+    connect(dest: unknown): void
+    start(when: number): void
+    stop(when: number): void
+  }
+  createGain(): {
+    gain: {
+      setValueAtTime(value: number, time: number): void
+      exponentialRampToValueAtTime(value: number, time: number): void
+    }
+    connect(dest: unknown): void
+  }
+}
+
+type BeepAudioContextCtor = new () => BeepAudioContext
+
+let audioCtx: BeepAudioContext | null = null
+let audioCtxFailed = false
+
+function getAudioContext(): BeepAudioContext | null {
+  if (audioCtx) return audioCtx
+  if (audioCtxFailed) return null
   try {
-    const Ctor =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    const g = globalThis as unknown as {
+      AudioContext?: BeepAudioContextCtor
+      webkitAudioContext?: BeepAudioContextCtor
+      window?: { AudioContext?: BeepAudioContextCtor; webkitAudioContext?: BeepAudioContextCtor }
+    }
+    const Ctor = g.window?.AudioContext ?? g.window?.webkitAudioContext ?? g.AudioContext ?? g.webkitAudioContext
+    if (!Ctor) {
+      audioCtxFailed = true
+      return null
+    }
     const ctx = new Ctor()
+    audioCtx = ctx
+    void ctx.resume().catch(() => {})
+    return ctx
+  } catch {
+    // 浏览器未允许音频时忽略，并避免重复创建失败
+    audioCtxFailed = true
+    return null
+  }
+}
+
+export function playBeep(kind: 'strong' | 'normal'): void {
+  const ctx = getAudioContext()
+  if (!ctx) return
+  try {
     const beep = (freq: number, start: number, dur: number): void => {
       const osc = ctx.createOscillator()
       const gain = ctx.createGain()
@@ -67,8 +119,7 @@ export function playBeep(kind: 'strong' | 'normal'): void {
     } else {
       beep(660, 0, 0.12)
     }
-    setTimeout(() => void ctx.close(), 800)
   } catch {
-    // 浏览器未允许音频时忽略
+    // 单次播放异常不影响后续提示音
   }
 }

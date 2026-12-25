@@ -18,6 +18,20 @@ import type {
 const invoke = ipcRenderer.invoke.bind(ipcRenderer)
 const EVENT_CHANNEL = 'panel:event'
 
+// 单次监听 + Set 分发：多个组件订阅事件时不会触发 MaxListenersExceededWarning
+const eventCallbacks = new Set<(e: PanelEvent) => void>()
+let eventDispatcherInstalled = false
+
+const dispatchPanelEvent = (_: IpcRendererEvent, e: PanelEvent): void => {
+  for (const cb of [...eventCallbacks]) {
+    try {
+      cb(e)
+    } catch (err) {
+      console.error('panel:event callback failed', err)
+    }
+  }
+}
+
 const api = {
   // tasks
   listTasks: (): Promise<TaskView[]> => invoke(IPC.tasksList),
@@ -70,9 +84,14 @@ const api = {
   pickDirectory: (): Promise<string | null> => invoke(IPC.pickDirectory),
   revealPath: (p: string): Promise<void> => invoke(IPC.revealPath, p),
   onEvent: (cb: (e: PanelEvent) => void): (() => void) => {
-    const listener = (_: IpcRendererEvent, e: PanelEvent): void => cb(e)
-    ipcRenderer.on(EVENT_CHANNEL, listener)
-    return () => ipcRenderer.removeListener(EVENT_CHANNEL, listener)
+    eventCallbacks.add(cb)
+    if (!eventDispatcherInstalled) {
+      ipcRenderer.on(EVENT_CHANNEL, dispatchPanelEvent)
+      eventDispatcherInstalled = true
+    }
+    return () => {
+      eventCallbacks.delete(cb)
+    }
   }
 }
 

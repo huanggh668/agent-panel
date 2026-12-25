@@ -1,10 +1,11 @@
 import type { DailyTotals } from '../../../shared/types'
-import { fmtCost, fmtTokens } from '../utils'
+import { STATUS_META, fmtCost, fmtTokens } from '../utils'
 
 export interface TopBarProps {
   running: number
   waiting: number
   queued: number
+  maxConcurrent: number
   daily: DailyTotals | null
   search: string
   onSearch: (v: string) => void
@@ -25,10 +26,10 @@ export function TopBar(p: TopBarProps): JSX.Element {
       </button>
       <b className="brand">Agent Panel</b>
       <span className="chip">运行中 {p.running}</span>
-      <span className="chip" style={{ color: '#d29922' }}>
+      <span className="chip" style={{ color: STATUS_META.waiting_permission.color }}>
         待确认 {p.waiting}
       </span>
-      <button className="chip chip-btn" onClick={p.onOpenQueue}>{`并发 · 排队 ${p.queued}`}</button>
+      <button className="chip chip-btn" onClick={p.onOpenQueue}>{`并发 ${p.running + p.waiting}/${p.maxConcurrent} · 排队 ${p.queued}`}</button>
       <span className="dim">
         {p.daily
           ? `今日 ${fmtTokens(p.daily.totalTokens)} tok · ${fmtCost(p.daily.costUsd, false)}`

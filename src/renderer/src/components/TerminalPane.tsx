@@ -14,7 +14,7 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
       theme: { background: '#0d1117', foreground: '#c9d1d9' },
       disableStdin: !interactive,
       scrollback: interactive ? 3000 : 500,
-      convertEol: true
+      convertEol: !interactive
     })
     const fit = new FitAddon()
     term.loadAddon(fit)
@@ -28,14 +28,31 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
     }
     doFit()
     let disposed = false
+    let lastCols = 0
+    let lastRows = 0
+    const syncResize = (): void => {
+      if (!interactive) return
+      if (term.cols <= 0 || term.rows <= 0) return
+      if (term.cols === lastCols && term.rows === lastRows) return
+      lastCols = term.cols
+      lastRows = term.rows
+      window.panel.resizeTerminal(taskId, term.cols, term.rows)
+    }
+    syncResize()
+    const rafId = interactive
+      ? window.requestAnimationFrame(() => {
+          if (disposed) return
+          // 不抢弹窗/输入框焦点，仅在无焦点元素时聚焦终端
+          if (document.activeElement === document.body || document.activeElement === null) term.focus()
+        })
+      : null
     const ro = new ResizeObserver(() => {
       if (disposed) return
       doFit()
-      if (interactive) window.panel.resizeTerminal(taskId, term.cols, term.rows)
+      syncResize()
     })
     ro.observe(ref.current)
     const inputSub = interactive ? term.onData((d) => window.panel.writeTerminal(taskId, d)) : null
-    if (interactive) window.panel.resizeTerminal(taskId, term.cols, term.rows)
 
     // 历史返回前先缓冲实时增量，避免实时数据被晚到的历史插到前面
     let historyLoaded = false
@@ -65,6 +82,7 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
 
     return () => {
       disposed = true
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
       off()
       inputSub?.dispose()
       ro.disconnect()

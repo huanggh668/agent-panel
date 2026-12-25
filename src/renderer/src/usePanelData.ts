@@ -43,12 +43,26 @@ export function usePanelData(): PanelData {
     try {
       do {
         tasksDirtyRef.current = false
-        const [list, dailyTotals] = await Promise.all([window.panel.listTasks(), window.panel.getDailyTotals()])
-        setTasks(list)
-        setDaily(dailyTotals)
+        const [listRes, dailyRes] = await Promise.allSettled([
+          window.panel.listTasks(),
+          window.panel.getDailyTotals()
+        ])
+        let failed = false
+        if (listRes.status === 'fulfilled') {
+          setTasks(listRes.value)
+        } else {
+          failed = true
+          console.error('刷新任务列表失败', listRes.reason)
+        }
+        if (dailyRes.status === 'fulfilled') {
+          setDaily(dailyRes.value)
+        } else {
+          failed = true
+          console.error('刷新每日统计失败', dailyRes.reason)
+        }
+        // 失败期间有新事件到来时，稍等再补拉，避免失败时忙等
+        if (failed && tasksDirtyRef.current) await new Promise((r) => setTimeout(r, 300))
       } while (tasksDirtyRef.current)
-    } catch {
-      // 忽略瞬时 IPC 失败，后续事件会再次触发刷新
     } finally {
       tasksBusyRef.current = false
     }
@@ -63,10 +77,13 @@ export function usePanelData(): PanelData {
     try {
       do {
         alertsDirtyRef.current = false
-        setAlerts(await window.panel.listAlerts())
+        try {
+          setAlerts(await window.panel.listAlerts())
+        } catch (err) {
+          console.error('刷新告警失败', err)
+          if (alertsDirtyRef.current) await new Promise((r) => setTimeout(r, 300))
+        }
       } while (alertsDirtyRef.current)
-    } catch {
-      // 忽略瞬时 IPC 失败
     } finally {
       alertsBusyRef.current = false
     }
