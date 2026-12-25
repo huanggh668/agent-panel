@@ -395,6 +395,48 @@ describe('TaskService', () => {
     expect(fs.existsSync(path.join(home, 'skills', 'v3'))).toBe(false)
   })
 
+  it('codex 启动：同 home 的 queued 恢复子任务不阻止技能同步', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
+    dirs.push(homeDir)
+    const userSkills = path.join(homeDir, '.codex', 'skills')
+    const putSkill = (dirName: string): void => {
+      fs.mkdirSync(path.join(userSkills, dirName), { recursive: true })
+      fs.writeFileSync(path.join(userSkills, dirName, 'SKILL.md'), `---\nname: ${dirName}\n---\n`)
+    }
+    putSkill('v1')
+    const { svc, db, spawned } = makeSvc({ homeDir })
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [orig] = svc.createTasks([input('codex queued-sibling', { agent: 'codex' })])
+    const home = getTask(db, orig.id)!.codexHome!
+    expect(spawned).toHaveLength(1)
+    expect(fs.existsSync(path.join(home, 'skills', 'v1', 'SKILL.md'))).toBe(true)
+
+    spawned[0].emitExit(0)
+    updateTask(db, orig.id, { cliSessionId: 'sid-codex-queued' })
+
+    // 占满并发槽，让两个共享 home 的恢复子任务都处于 queued
+    svc.createTasks([input('blocker')])
+    expect(spawned).toHaveLength(2)
+    const child1 = svc.resumeTask(orig.id, 'child1')
+    const child2 = svc.resumeTask(orig.id, 'child2')
+    expect(child1).not.toBeNull()
+    expect(child2).not.toBeNull()
+    expect(spawned).toHaveLength(2)
+    expect(getTask(db, child1!.id)?.status).toBe('queued')
+    expect(getTask(db, child2!.id)?.status).toBe('queued')
+
+    // 切换用户技能源；释放并发槽后先启动的子任务仍应同步 v2，另一个仍 queued 的兄弟不阻止同步
+    fs.rmSync(userSkills, { recursive: true, force: true })
+    putSkill('v2')
+    spawned[1].emitExit(0)
+    expect(spawned).toHaveLength(3)
+    const child1Status = getTask(db, child1!.id)?.status
+    const child2Status = getTask(db, child2!.id)?.status
+    expect([child1Status, child2Status].sort()).toEqual(['queued', 'running'])
+    expect(fs.existsSync(path.join(home, 'skills', 'v1'))).toBe(false)
+    expect(fs.existsSync(path.join(home, 'skills', 'v2', 'SKILL.md'))).toBe(true)
+  })
+
   it('keeps shared codexHome until the last task is deleted and refuses outside paths', () => {
     const { svc, db, dir, spawned } = makeSvc()
     svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })

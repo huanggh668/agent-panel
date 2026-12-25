@@ -481,14 +481,17 @@ export class TaskService {
     return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
   }
 
-  /** 是否存在其它未终止任务共享同一隔离 home（避免并发启动时替换/清空正在读取的 skills）。 */
+  /**
+   * 是否存在其它正在使用同一隔离 home 的任务（running/waiting_permission/idle）。
+   * 排队中（queued）的兄弟任务尚未启动、不会读取 home，不阻止当前启动同步技能。
+   */
   private hasOtherActiveTaskSharingHome(taskId: string, home: string): boolean {
     return listTasks(this.deps.db).some(
       (t) =>
         t.id !== taskId &&
         t.codexHome !== null &&
         this.samePath(t.codexHome, home) &&
-        !isTerminalStatus(t.status)
+        (t.status === 'running' || t.status === 'waiting_permission' || t.status === 'idle')
     )
   }
 
