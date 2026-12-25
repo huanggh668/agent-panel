@@ -1,7 +1,7 @@
 import type { DB } from '../db/db'
 import { insertAlert, setAlertDelivery } from '../db/alertRepo'
 import { ALERT_STRONG_TYPES, DEFAULT_SETTINGS } from '../../shared/defaults'
-import type { Alert, AlertLevel, AlertType, AppSettings, DeliveryMap, Task, WebhookConfig } from '../../shared/types'
+import type { Alert, AlertLevel, AlertRuleConfig, AlertType, AppSettings, DeliveryMap, Task, WebhookConfig } from '../../shared/types'
 import { evaluatePeriodicAlerts } from './alertRules'
 import type { WebhookMessage, WebhookResult } from './webhook'
 
@@ -20,6 +20,28 @@ export const ALERT_TITLES: Record<AlertType, string> = {
   failed: '任务失败',
   stuck: '疑似卡住',
   completed: '任务完成'
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v)
+}
+
+export function resolveRules(settings: AppSettings): AlertRuleConfig {
+  const raw = (settings.alertRules ?? {}) as Partial<AlertRuleConfig>
+  const def = DEFAULT_SETTINGS.alertRules
+  const channels = {} as AlertRuleConfig['channels']
+  for (const t of Object.keys(def.channels) as AlertType[]) {
+    const override = raw.channels?.[t]
+    channels[t] = { ...def.channels[t], ...(override && typeof override === 'object' ? override : {}) }
+  }
+  return {
+    waitingPermissionMinutes: isFiniteNumber(raw.waitingPermissionMinutes)
+      ? raw.waitingPermissionMinutes
+      : def.waitingPermissionMinutes,
+    stuckMinutes: isFiniteNumber(raw.stuckMinutes) ? raw.stuckMinutes : def.stuckMinutes,
+    dedupeMinutes: isFiniteNumber(raw.dedupeMinutes) ? raw.dedupeMinutes : def.dedupeMinutes,
+    channels
+  }
 }
 
 export class AlertService {
@@ -43,13 +65,13 @@ export class AlertService {
   raise(task: Task, type: AlertType, message: string): Alert | null {
     const now = this.clock()
     const settings = this.deps.getSettings()
-    const rules = settings.alertRules ?? DEFAULT_SETTINGS.alertRules
+    const rules = resolveRules(settings)
     const key = `${task.id}:${type}`
     const last = this.lastSent.get(key)
     if (last !== undefined && now - last < rules.dedupeMinutes * 60_000) return null
 
     const level: AlertLevel = ALERT_STRONG_TYPES.includes(type) ? 'strong' : 'normal'
-    const channels = rules.channels?.[type] ?? DEFAULT_SETTINGS.alertRules.channels[type]
+    const channels = rules.channels[type]
     const alert = insertAlert(this.deps.db, { taskId: task.id, type, level, message, ts: now })
     this.lastSent.set(key, now)
     const deliveries: DeliveryMap = {}
@@ -108,7 +130,7 @@ export class AlertService {
   ): void {
     const now = this.clock()
     const settings = this.deps.getSettings()
-    const rules = settings.alertRules ?? DEFAULT_SETTINGS.alertRules
+    const rules = resolveRules(settings)
     for (const task of tasks) {
       const candidates = evaluatePeriodicAlerts({
         task,

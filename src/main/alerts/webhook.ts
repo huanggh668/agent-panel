@@ -41,11 +41,21 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500
 }
 
+function parseBusinessCode(rawCode: unknown): number | null {
+  if (typeof rawCode === 'number') return Number.isFinite(rawCode) ? rawCode : null
+  if (typeof rawCode === 'string' && /^-?\d+$/.test(rawCode)) {
+    const code = Number(rawCode)
+    return Number.isFinite(code) ? code : null
+  }
+  return null
+}
+
 export function buildDingtalkRequest(cfg: WebhookConfig, msg: WebhookMessage, nowSec: number): WebhookRequest {
   let url = cfg.url
   if (cfg.secret) {
-    const sign = encodeURIComponent(hmacBase64(cfg.secret, `${nowSec}\n${cfg.secret}`))
-    url += `${url.includes('?') ? '&' : '?'}timestamp=${nowSec}&sign=${sign}`
+    const tsMs = nowSec * 1000
+    const sign = encodeURIComponent(hmacBase64(cfg.secret, `${tsMs}\n${cfg.secret}`))
+    url += `${url.includes('?') ? '&' : '?'}timestamp=${tsMs}&sign=${sign}`
   }
   return {
     url,
@@ -125,25 +135,29 @@ export async function sendWebhook(
         retryable = isRetryableStatus(res.status)
         if (!retryable) finalError = lastErr
       } else {
-        const data = (await res.json().catch(() => null)) as Record<string, unknown> | null
-        if (!data || typeof data !== 'object') {
+        // 读取阶段的中止/网络异常向上抛出走可重试分支，只有解析失败才判定为状态不可重试
+        const text = await res.text()
+        let parsed: unknown = null
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          parsed = null
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           finalError = '响应无法解析'
         } else {
+          const data = parsed as Record<string, unknown>
           const rawCode = data.errcode ?? data.code ?? data.StatusCode
-          if (rawCode === undefined || rawCode === null || String(rawCode).trim() === '') {
+          const code = parseBusinessCode(rawCode)
+          if (code === null) {
             finalError = '响应无法解析'
+          } else if (code === 0) {
+            return { ok: true }
           } else {
-            const code = Number(rawCode)
-            if (!Number.isFinite(code)) {
-              finalError = '响应无法解析'
-            } else if (code === 0) {
-              return { ok: true }
-            } else {
-              const rawMsg = data.errmsg ?? data.msg ?? data.StatusMessage
-              const remoteMsg =
-                rawMsg === undefined || rawMsg === null ? '' : String(rawMsg).slice(0, MAX_REMOTE_MESSAGE_LENGTH)
-              finalError = `返回错误 code=${code} msg=${remoteMsg}`
-            }
+            const rawMsg = data.errmsg ?? data.msg ?? data.StatusMessage
+            const remoteMsg =
+              rawMsg === undefined || rawMsg === null ? '' : String(rawMsg).slice(0, MAX_REMOTE_MESSAGE_LENGTH)
+            finalError = `返回错误 code=${code} msg=${remoteMsg}`
           }
         }
       }

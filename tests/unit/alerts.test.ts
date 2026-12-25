@@ -35,13 +35,15 @@ describe('alertRules', () => {
 describe('webhook payloads', () => {
   const msg = { title: '[任务失败] 修复登录', body: '退出码 1', level: 'strong' as const }
   // 独立使用 node:crypto 按钉钉/飞书规范计算：secret='SEC', nowSec=1700000000
-  const DINGTALK_SIGN_BASE64 = '40LsaF5ojMkFSHPPPAIUdgsCCbVt3rOyls566llgnmQ='
+  // 钉钉使用毫秒时间戳 1700000000000，待签串为 `${tsMs}\n${secret}`；飞书保持秒级
+  const DINGTALK_SIGN_BASE64 = 'r+2we0q01lkZqz38LA5IPNbHN81U1leRf3Au4PSQb6Q='
   const FEISHU_SIGN_BASE64 = 'yKzlnG5gJbbUvULgjP0QN/V99n1fNH31XG8Rrvl9pfk='
 
-  it('builds dingtalk request with sign when secret set', () => {
+  it('builds dingtalk request with millisecond timestamp and sign when secret set', () => {
     const r = buildDingtalkRequest({ type: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=abc', secret: 'SEC' }, msg, 1700000000)
-    expect(r.url).toContain('timestamp=1700000000&sign=')
+    expect(r.url).toContain('timestamp=1700000000000&sign=')
     const signParam = r.url.split('sign=')[1] ?? ''
+    expect(signParam).toBe(encodeURIComponent(DINGTALK_SIGN_BASE64))
     expect(decodeURIComponent(signParam)).toBe(DINGTALK_SIGN_BASE64)
     expect(r.body.msgtype).toBe('markdown')
   })
@@ -119,23 +121,77 @@ describe('webhook payloads', () => {
     expect(calls).toBe(1)
   })
 
-  it('fails on non-JSON or empty 200 responses', async () => {
-    const htmlFetch = (async () => new Response('<html>bad gateway</html>', { status: 200 })) as unknown as typeof fetch
+  it('fails on non-JSON or empty 200 responses without retrying', async () => {
+    let calls = 0
+    const sleeps: number[] = []
+    const htmlFetch = (async () => {
+      calls++
+      return new Response('<html>bad gateway</html>', { status: 200 })
+    }) as unknown as typeof fetch
     const r1 = await sendWebhook(
       { type: 'wecom', url: 'https://qyapi.weixin.qq.com/x', secret: '' },
       msg,
-      { fetchImpl: htmlFetch, nowSec: 1, sleep: async () => {} }
+      { fetchImpl: htmlFetch, nowSec: 1, sleep: async (ms) => { sleeps.push(ms) } }
     )
     expect(r1.ok).toBe(false)
     expect(r1.error).toContain('响应无法解析')
-    const emptyFetch = (async () => new Response('', { status: 200 })) as unknown as typeof fetch
+    expect(calls).toBe(1)
+    expect(sleeps).toEqual([])
+
+    calls = 0
+    const emptyFetch = (async () => {
+      calls++
+      return new Response('', { status: 200 })
+    }) as unknown as typeof fetch
     const r2 = await sendWebhook(
       { type: 'wecom', url: 'https://qyapi.weixin.qq.com/x', secret: '' },
       msg,
-      { fetchImpl: emptyFetch, nowSec: 1, sleep: async () => {} }
+      { fetchImpl: emptyFetch, nowSec: 1, sleep: async (ms) => { sleeps.push(ms) } }
     )
     expect(r2.ok).toBe(false)
     expect(r2.error).toContain('响应无法解析')
+    expect(calls).toBe(1)
+    expect(sleeps).toEqual([])
+  })
+
+  it('strictly validates business codes and rejects missing or malformed values', async () => {
+    const bodies: unknown[] = [
+      {},
+      { errcode: null },
+      { errcode: '   ' },
+      { errcode: 'abc' },
+      { errcode: false },
+      { errcode: [0] }
+    ]
+    for (const body of bodies) {
+      let calls = 0
+      const sleeps: number[] = []
+      const fetchImpl = (async () => {
+        calls++
+        return new Response(JSON.stringify(body), { status: 200 })
+      }) as unknown as typeof fetch
+      const r = await sendWebhook(
+        { type: 'wecom', url: 'https://x', secret: '' },
+        msg,
+        { fetchImpl, nowSec: 1, sleep: async (ms) => { sleeps.push(ms) } }
+      )
+      expect(r.ok).toBe(false)
+      expect(r.error).toContain('响应无法解析')
+      expect(calls).toBe(1)
+      expect(sleeps).toEqual([])
+    }
+  })
+
+  it('accepts numeric string and finite number business codes', async () => {
+    for (const body of [{ errcode: '0' }, { code: 0 }, { StatusCode: '-0' }]) {
+      const fetchImpl = (async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof fetch
+      const r = await sendWebhook(
+        { type: 'wecom', url: 'https://x', secret: '' },
+        msg,
+        { fetchImpl, nowSec: 1, sleep: async () => {} }
+      )
+      expect(r.ok).toBe(true)
+    }
   })
 
   it('retries HTTP 429 up to max attempts with backoff', async () => {
@@ -208,6 +264,19 @@ describe('webhook payloads', () => {
     expect(r2.error).not.toContain('SECRET')
     expect(r2.error).toContain('https://hooks.example/x?…')
     expect((r2.error ?? '').length).toBeLessThanOrEqual(300)
+
+    const hugeThrow = (async () => {
+      throw new Error(`fetch failed https://hooks.example/x?access_token=SECRET ${'y'.repeat(500)}`)
+    }) as unknown as typeof fetch
+    const r3 = await sendWebhook(
+      { type: 'dingtalk', url: 'https://hooks.example/x?access_token=SECRET', secret: '' },
+      msg,
+      { fetchImpl: hugeThrow, nowSec: 1, sleep: async () => {} }
+    )
+    expect(r3.ok).toBe(false)
+    expect(r3.error).not.toContain('SECRET')
+    expect(r3.error).not.toBe('')
+    expect((r3.error ?? '').length).toBeLessThanOrEqual(300)
   })
 
   it('passes an AbortSignal timeout to fetch and fails on timeout', async () => {
@@ -226,6 +295,8 @@ describe('webhook payloads', () => {
       { fetchImpl, nowSec: 1, requestTimeoutMs: 5, sleep: async () => {} }
     )
     expect(r.ok).toBe(false)
+    expect(r.error).toBeTruthy()
+    expect(r.error).toMatch(/abort|timeout|超时|中止/i)
     expect(sawSignal).toBe(true)
     expect(calls).toBe(3)
   })
@@ -335,7 +406,7 @@ describe('AlertService', () => {
     expect(trayl()).toBe(2)
   })
 
-  it('does not play sound when soundEnabled is false', () => {
+  it('does not play sound when soundEnabled is false', async () => {
     const { svc, sounds, toasts } = make({
       ...DEFAULT_SETTINGS,
       soundEnabled: false,
@@ -345,6 +416,7 @@ describe('AlertService', () => {
     expect(a).not.toBeNull()
     expect(toasts).toHaveLength(1)
     expect(sounds).toEqual([])
+    await flush()
   })
 
   it('resetAll only clears the exact task dedupe key', () => {
@@ -399,6 +471,39 @@ describe('AlertService', () => {
     const m = make(missingChannels)
     expect(m.svc.raise(task, 'failed', '任务失败')).not.toBeNull()
     expect(m.toasts).toHaveLength(1)
+  })
+
+  it('falls back defaults per field and merges partial channel overrides', () => {
+    const partial = {
+      ...DEFAULT_SETTINGS,
+      alertRules: {
+        ...DEFAULT_SETTINGS.alertRules,
+        dedupeMinutes: undefined,
+        waitingPermissionMinutes: Number.NaN,
+        stuckMinutes: undefined,
+        channels: { waiting_timeout: { sound: false } }
+      },
+      soundEnabled: false,
+      webhook: { type: null, url: '', secret: '' }
+    } as unknown as AppSettings
+    const { svc, toasts, setNow } = make(partial)
+
+    // dedupeMinutes 回退到默认 10 分钟
+    expect(svc.raise(task, 'failed', 'a')).not.toBeNull()
+    setNow(100_000 + 10 * 60_000 - 1)
+    expect(svc.raise(task, 'failed', 'b')).toBeNull()
+    setNow(100_000 + 10 * 60_000)
+    expect(svc.raise(task, 'failed', 'c')).not.toBeNull()
+
+    // waitingPermissionMinutes 回退到默认 2 分钟；部分渠道覆盖仍然保留默认 toast
+    setNow(120_000)
+    svc.evaluatePeriodic([{ ...task, status: 'waiting_permission' }], new Map([[task.id, 0]]), () => 0)
+    expect(toasts.filter((a) => a.type === 'waiting_timeout')).toHaveLength(1)
+
+    // stuckMinutes 回退到默认 5 分钟
+    setNow(300_001)
+    svc.evaluatePeriodic([task], new Map([[task.id, 0]]), () => 1)
+    expect(toasts.filter((a) => a.type === 'stuck')).toHaveLength(1)
   })
 
   it('does not consume the dedupe key when alert insertion fails', () => {
