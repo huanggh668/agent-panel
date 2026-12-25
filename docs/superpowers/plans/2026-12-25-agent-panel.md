@@ -5062,6 +5062,8 @@ export function setDefaultProvider(opts: SetDefaultOptions): { ok: boolean; erro
 预期：全部 PASS。
 
 > 注意：规格 §14 第 3 项验证完成后，若实测 cc-switch 写盘内容与本实现（`env` 整体替换、`config.toml` 原样写入）不同，须在此处按实测结果调整并更新测试。`assertNotRunning` 在任务 16 的 IPC 层接入（Windows 下用 `tasklist` 检查 `cc-switch` 进程；实现一个 `isCcSwitchRunning()`：执行 `tasklist /FI "IMAGENAME eq cc-switch.exe" /NH`，输出包含 `cc-switch` 则返回“请先关闭 cc-switch 再操作”）。
+>
+> 实现修订（质量审查后）：`mergeCodexConfig` 不再手写 TOML 解析，改用 `smol-toml` 的 `parse`/`stringify` 做深度合并（plain object 递归合并，数组/标量替换，保留未知顶层键、用户段与表内未知键；写入前重新 parse 复核合法性；幂等）；bearer 判定基于合并后目标表是否含 `experimental_bearer_token`。非 bearer 路径写 `auth.json` 前先与既有内容合并（保留 `tokens` 等未知键），bearerUpdated 时不写 auth。备份包含 `cc-switch.db` 的 `-wal`/`-shm` sidecar，恢复按 db→wal→shm 覆盖/删除；写库 `{ fileMustExist: true, timeout: 5000 }`；备份目录冲突时递增后缀、POSIX 收紧权限；`restoreBackups` 返回失败列表，失败列表非空时错误文案如实提示“已恢复部分文件”。catalog 存在时统一将顶层 `model_catalog_json` 设为 `cc-switch-model-catalog.json` 并写文件，不存在且指向该托管文件时移除键与旧文件。写后校验额外直查 DB `is_current`。`mergeClaudeSettings` 对非 env 的 plain object 做深度合并，`env` 整体替换。
 
 - [ ] **步骤 5：Commit**
 
