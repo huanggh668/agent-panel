@@ -13,7 +13,7 @@ const SKILL_DIRS: Record<AgentKind, { user: string[]; project: string[] }> = {
     project: ['.claude/skills']
   },
   codex: {
-    user: ['.codex/skills'],
+    user: ['.codex/skills', '.agents/skills'],
     project: ['.agents/skills', '.codex/skills']
   },
   opencode: {
@@ -21,12 +21,28 @@ const SKILL_DIRS: Record<AgentKind, { user: string[]; project: string[] }> = {
     project: ['.opencode/skills', '.claude/skills', '.agents/skills']
   },
   pi: {
-    user: ['.omp/agent/skills', '.claude/skills', '.agents/skills'],
-    project: ['.omp/skills', '.claude/skills', '.agents/skills', '.codex/skills', '.opencode/skills']
+    user: ['.omp/agent/skills', '.claude/skills', '.agent/skills', '.agents/skills'],
+    project: [
+      '.omp/skills',
+      '.agent/skills',
+      '.agents/skills',
+      '.claude/skills',
+      '.codex/skills',
+      '.opencode/skills'
+    ]
   }
 }
 
+const PI_OMP_AGENT_SKILLS_REL = '.omp/agent/skills'
+
 const ROOT_MARKDOWN_AGENTS: ReadonlySet<AgentKind> = new Set(['opencode', 'pi'])
+
+/** 解析 omp 的 agentDir：优先 PI_CODING_AGENT_DIR，否则 `<homeDir>/.omp/agent`。 */
+export function resolvePiAgentDir(homeDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const override = typeof env.PI_CODING_AGENT_DIR === 'string' ? env.PI_CODING_AGENT_DIR.trim() : ''
+  if (override) return override
+  return path.join(homeDir, '.omp', 'agent')
+}
 
 function foldWhitespace(value: string): string {
   return value.replace(/\s+/g, ' ').trim()
@@ -48,10 +64,60 @@ function stripInlineComment(line: string): string {
   return line.replace(/[ \t]+#.*$/, '').trim()
 }
 
+/**
+ * 解析带引号的标量：支持跨行拼接、双引号 `\"` 与单引号 `''` 转义，
+ * 忽略闭引号之后的注释/空白；找不到闭引号返回 null（由调用方按旧逻辑兜底）。
+ */
+function parseQuotedScalar(rest: string, contLines: string[]): string | null {
+  const segments = [rest, ...contLines.map((line) => line.trim())].filter((s) => s.length > 0)
+  if (segments.length === 0) return null
+  const quote = segments[0][0]
+  if (quote !== '"' && quote !== "'") return null
+
+  let content = ''
+  let segIndex = 0
+  let seg = segments[0]
+  let i = 1
+  while (segIndex < segments.length) {
+    while (i < seg.length) {
+      const ch = seg[i]
+      if (quote === '"') {
+        if (ch === '\\' && i + 1 < seg.length) {
+          const next = seg[i + 1]
+          content += next === '"' ? '"' : ch + next
+          i += 2
+          continue
+        }
+        if (ch === '"') return content
+        content += ch
+        i++
+      } else {
+        if (ch === "'") {
+          if (i + 1 < seg.length && seg[i + 1] === "'") {
+            content += "'"
+            i += 2
+            continue
+          }
+          return content
+        }
+        content += ch
+        i++
+      }
+    }
+    segIndex++
+    if (segIndex < segments.length) {
+      if (content.length > 0) content += ' '
+      seg = segments[segIndex]
+      i = 0
+    }
+  }
+  return null
+}
+
 /** 解析标量值：支持块标量（> / >- / | / |-）、普通（含缩进续行）与成对引号。 */
 function parseScalar(restRaw: string, contLines: string[]): string {
-  const rest = restRaw.trim()
-  const block = /^([>|])([+-]?)$/.exec(rest)
+  const restNoComment = stripInlineComment(restRaw)
+  const block = /^([>|])([+-]?)$/.exec(restNoComment)
   if (block) {
     const style = block[1]
     const chomp = block[2]
@@ -73,12 +139,14 @@ function parseScalar(restRaw: string, contLines: string[]): string {
     return content
   }
 
+  const rest = restRaw.trim()
   // 引号开头（含纯缩进续行里的引号）按带引号标量处理：# 与注释均保持原样
   const firstNonEmpty = rest || (contLines.find((line) => line.trim() !== '')?.trim() ?? '')
-  const isQuoted = firstNonEmpty.startsWith('"') || firstNonEmpty.startsWith("'")
-  if (isQuoted) {
-    const quotedParts = [rest, ...contLines.map((line) => line.trim())].filter(Boolean)
-    return unquote(quotedParts.join(' '))
+  if (firstNonEmpty.startsWith('"') || firstNonEmpty.startsWith("'")) {
+    const quoted = parseQuotedScalar(rest, contLines)
+    if (quoted !== null) return quoted
+    const fallback = [rest, ...contLines.map((line) => line.trim())].filter(Boolean).join(' ')
+    return unquote(fallback)
   }
 
   const first = stripInlineComment(restRaw)
@@ -348,15 +416,24 @@ export function scanSkillsForAgent(opts: {
   agent: AgentKind
   workdir: string
   homeDir: string
+  env?: NodeJS.ProcessEnv
 }): SkillInfo[] {
   const { agent, workdir, homeDir } = opts
+  const env = opts.env ?? process.env
   const dirs = SKILL_DIRS[agent]
   if (!dirs) return []
+
+  const resolveUserDir = (rel: string): string => {
+    if (agent === 'pi' && rel === PI_OMP_AGENT_SKILLS_REL) {
+      return path.join(resolvePiAgentDir(homeDir, env), 'skills')
+    }
+    return resolveRelDir(homeDir, rel)
+  }
 
   const state: ScanState = { results: [], seen: new Set() }
   const visited = new Set<string>()
   // 该 Agent 的用户技能目录集合：项目层恰好命中这些目录时跳过，留给用户阶段以 scope:'user' 扫描
-  const userDirKeys = new Set(dirs.user.map((rel) => dirKey(resolveRelDir(homeDir, rel))))
+  const userDirKeys = new Set(dirs.user.map((rel) => dirKey(resolveUserDir(rel))))
 
   const scanDir = (dir: string, scope: SkillInfo['scope']): void => {
     if (state.results.length >= MAX_SKILLS) return
@@ -378,7 +455,7 @@ export function scanSkillsForAgent(opts: {
   }
 
   for (const rel of dirs.user) {
-    scanDir(resolveRelDir(homeDir, rel), 'user')
+    scanDir(resolveUserDir(rel), 'user')
     if (state.results.length >= MAX_SKILLS) break
   }
 

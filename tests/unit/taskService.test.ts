@@ -11,6 +11,7 @@ import { getUsage } from '../../src/main/db/usageRepo'
 import { listAlerts } from '../../src/main/db/alertRepo'
 import { saveAppSettings } from '../../src/main/db/settingsRepo'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
+import { resolvePiAgentDir } from '../../src/main/skills/skillScanner'
 import type { Alert, Task } from '../../src/shared/types'
 import type { PanelEvent } from '../../src/shared/ipc'
 
@@ -356,6 +357,42 @@ describe('TaskService', () => {
     expect(spawned).toHaveLength(2)
     expect(getTask(db, child!.id)?.codexHome).toBe(persisted.codexHome)
     expect(fs.existsSync(path.join(persisted.codexHome!, 'skills'))).toBe(false)
+  })
+
+  it('codex 启动：共享 home 的兄弟任务未终止时跳过 skills 同步，无共享时正常同步', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
+    dirs.push(homeDir)
+    const userSkills = path.join(homeDir, '.codex', 'skills')
+    const putSkill = (dirName: string): void => {
+      fs.mkdirSync(path.join(userSkills, dirName), { recursive: true })
+      fs.writeFileSync(path.join(userSkills, dirName, 'SKILL.md'), `---\nname: ${dirName}\n---\n`)
+    }
+    putSkill('v1')
+    const { svc, db, spawned } = makeSvc({ homeDir })
+    const [orig] = svc.createTasks([input('codex shared', { agent: 'codex' })])
+    const home = getTask(db, orig.id)!.codexHome!
+    expect(fs.existsSync(path.join(home, 'skills', 'v1', 'SKILL.md'))).toBe(true)
+
+    spawned[0].emitExit(0)
+    updateTask(db, orig.id, { cliSessionId: 'sid-codex-shared' })
+    fs.rmSync(userSkills, { recursive: true, force: true })
+    putSkill('v2')
+    // 无其它未终止任务共享 home：正常同步
+    const child1 = svc.resumeTask(orig.id, '继续')
+    expect(child1).not.toBeNull()
+    expect(spawned).toHaveLength(2)
+    expect(fs.existsSync(path.join(home, 'skills', 'v1'))).toBe(false)
+    expect(fs.existsSync(path.join(home, 'skills', 'v2', 'SKILL.md'))).toBe(true)
+
+    // child1 保持未终止状态（idle）共享 home：第二个恢复任务跳过同步
+    updateTask(db, child1!.id, { status: 'idle' })
+    fs.rmSync(userSkills, { recursive: true, force: true })
+    putSkill('v3')
+    const child2 = svc.resumeTask(orig.id, '再来')
+    expect(child2).not.toBeNull()
+    expect(spawned).toHaveLength(3)
+    expect(fs.existsSync(path.join(home, 'skills', 'v2', 'SKILL.md'))).toBe(true)
+    expect(fs.existsSync(path.join(home, 'skills', 'v3'))).toBe(false)
   })
 
   it('keeps shared codexHome until the last task is deleted and refuses outside paths', () => {
@@ -815,6 +852,50 @@ describe('TaskService', () => {
     }
   })
 
+  it('pi 启动：共享 home 的兄弟任务未终止时跳过 skills 同步，无共享时正常同步', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
+    dirs.push(homeDir)
+    const userSkills = path.join(homeDir, '.omp', 'agent', 'skills')
+    const putSkill = (dirName: string): void => {
+      fs.mkdirSync(path.join(userSkills, dirName), { recursive: true })
+      fs.writeFileSync(path.join(userSkills, dirName, 'SKILL.md'), `---\nname: ${dirName}\n---\n`)
+    }
+    putSkill('v1')
+    const saved = process.env.PI_CODING_AGENT_DIR
+    delete process.env.PI_CODING_AGENT_DIR
+    try {
+      const { svc, db, spawned } = makeSvc({ ccSwitchDir, homeDir })
+      const [orig] = svc.createTasks([input('pi shared', { agent: 'pi', providerId: 'p1' })])
+      const home = getTask(db, orig.id)!.codexHome!
+      expect(fs.existsSync(path.join(home, 'skills', 'v1', 'SKILL.md'))).toBe(true)
+
+      spawned[0].emitExit(0)
+      updateTask(db, orig.id, { cliSessionId: 'sid-pi-shared' })
+      fs.rmSync(userSkills, { recursive: true, force: true })
+      putSkill('v2')
+      // 无其它未终止任务共享 home：正常同步
+      const child1 = svc.resumeTask(orig.id, '继续')
+      expect(child1).not.toBeNull()
+      expect(spawned).toHaveLength(2)
+      expect(fs.existsSync(path.join(home, 'skills', 'v1'))).toBe(false)
+      expect(fs.existsSync(path.join(home, 'skills', 'v2', 'SKILL.md'))).toBe(true)
+
+      // child1 保持未终止状态（idle）共享 home：第二个恢复任务跳过同步
+      updateTask(db, child1!.id, { status: 'idle' })
+      fs.rmSync(userSkills, { recursive: true, force: true })
+      putSkill('v3')
+      const child2 = svc.resumeTask(orig.id, '再来')
+      expect(child2).not.toBeNull()
+      expect(spawned).toHaveLength(3)
+      expect(fs.existsSync(path.join(home, 'skills', 'v2', 'SKILL.md'))).toBe(true)
+      expect(fs.existsSync(path.join(home, 'skills', 'v3'))).toBe(false)
+    } finally {
+      if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
+      else process.env.PI_CODING_AGENT_DIR = saved
+    }
+  })
+
   it('pi 启动：优先使用 PI_CODING_AGENT_DIR 下的 skills 作为源', () => {
     const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
     const envAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-env-omp-'))
@@ -825,6 +906,8 @@ describe('TaskService', () => {
     const saved = process.env.PI_CODING_AGENT_DIR
     process.env.PI_CODING_AGENT_DIR = envAgentDir
     try {
+      // 复制源与扫描器共用同一个目录解析函数
+      expect(resolvePiAgentDir(path.join(envAgentDir, 'unused-home'), process.env)).toBe(envAgentDir)
       const { svc, db } = makeSvc({ ccSwitchDir })
       const [t] = svc.createTasks([input('pi env skills', { agent: 'pi', providerId: 'p1' })])
       const persisted = getTask(db, t.id)!

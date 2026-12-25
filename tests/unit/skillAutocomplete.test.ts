@@ -61,13 +61,7 @@ describe('detectSkillTrigger', () => {
       trigger: '/',
       query: 'foo'
     })
-    // 负值夹到 0，即 token 开头
-    expect(detectSkillTrigger('/foo', -3, 'claude')).toEqual({
-      start: 0,
-      end: 4,
-      trigger: '/',
-      query: ''
-    })
+    expect(detectSkillTrigger('/foo', -3, 'claude')).toBeNull()
     expect(detectSkillTrigger('x /foo', -3, 'claude')).toBeNull()
   })
 
@@ -78,10 +72,9 @@ describe('detectSkillTrigger', () => {
       trigger: '/',
       query: 'foo'
     })
-    const atTokenStart = { start: 0, end: 4, trigger: '/', query: '' }
-    expect(detectSkillTrigger('/foo', Number.NEGATIVE_INFINITY, 'claude')).toEqual(atTokenStart)
-    expect(detectSkillTrigger('/foo', Number.NaN, 'claude')).toEqual(atTokenStart)
-    expect(detectSkillTrigger('/foo', undefined as unknown as number, 'claude')).toEqual(atTokenStart)
+    expect(detectSkillTrigger('/foo', Number.NEGATIVE_INFINITY, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/foo', Number.NaN, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/foo', undefined as unknown as number, 'claude')).toBeNull()
     expect(detectSkillTrigger('x /foo', Number.NaN, 'claude')).toBeNull()
     expect(detectSkillTrigger('', Number.NaN, 'claude')).toBeNull()
   })
@@ -111,18 +104,28 @@ describe('detectSkillTrigger', () => {
       trigger: '/',
       query: 'my'
     })
-    // 光标之后的 token 片段非法时整体不触发
-    expect(detectSkillTrigger('/abc/def', 4, 'claude')).toBeNull()
+    // 词中部的 / 不触发；但 /abc 本身作为完整 token 仍可触发
+    expect(detectSkillTrigger('/abc/def', 4, 'claude')).toEqual({
+      start: 0,
+      end: 4,
+      trigger: '/',
+      query: 'abc'
+    })
+    expect(detectSkillTrigger('/abc/def', 6, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/abc/def', 8, 'claude')).toBeNull()
   })
 
   it('handles the caret at token start or between two tokens', () => {
-    expect(detectSkillTrigger('/my-skill', 0, 'claude')).toEqual({
+    // 光标在触发符之前（尚未输入 /）不触发；紧跟在 / 之后触发空 query
+    expect(detectSkillTrigger('/my-skill', 0, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/my-skill', 1, 'claude')).toEqual({
       start: 0,
       end: 9,
       trigger: '/',
       query: ''
     })
-    expect(detectSkillTrigger('run /my-skill', 4, 'claude')).toEqual({
+    expect(detectSkillTrigger('run /my-skill', 4, 'claude')).toBeNull()
+    expect(detectSkillTrigger('run /my-skill', 5, 'claude')).toEqual({
       start: 4,
       end: 13,
       trigger: '/',
@@ -135,11 +138,40 @@ describe('detectSkillTrigger', () => {
       trigger: '/',
       query: 'alpha'
     })
-    expect(detectSkillTrigger(text, 11, 'claude')).toEqual({
+    expect(detectSkillTrigger(text, 11, 'claude')).toBeNull()
+    expect(detectSkillTrigger(text, 12, 'claude')).toEqual({
       start: 11,
       end: 16,
       trigger: '/',
       query: ''
+    })
+  })
+
+  it('stops right expansion at punctuation like Chinese commas', () => {
+    const text = '请用 /code-review，重点看安全性'
+    const start = text.indexOf('/code-review')
+    const end = start + '/code-review'.length
+    expect(detectSkillTrigger(text, end, 'claude')).toEqual({
+      start,
+      end,
+      trigger: '/',
+      query: 'code-review'
+    })
+    expect(detectSkillTrigger(text, end + 1, 'claude')).toBeNull()
+
+    const ascii = '/code-review, next'
+    expect(detectSkillTrigger(ascii, '/code-review'.length, 'claude')).toEqual({
+      start: 0,
+      end: '/code-review'.length,
+      trigger: '/',
+      query: 'code-review'
+    })
+    const period = '/code-review。后续'
+    expect(detectSkillTrigger(period, '/code-review'.length, 'claude')).toEqual({
+      start: 0,
+      end: '/code-review'.length,
+      trigger: '/',
+      query: 'code-review'
     })
   })
 
@@ -166,6 +198,7 @@ describe('detectSkillTrigger', () => {
   })
 
   it('does not trigger inside words, URLs, or after whitespace', () => {
+    expect(detectSkillTrigger('a/b', 2, 'claude')).toBeNull()
     expect(detectSkillTrigger('a/b', 3, 'claude')).toBeNull()
     expect(detectSkillTrigger('http://x', 8, 'claude')).toBeNull()
     expect(detectSkillTrigger('https://example.com/path', 24, 'claude')).toBeNull()
@@ -197,6 +230,20 @@ describe('detectSkillTrigger', () => {
     expect(detectSkillTrigger('/br', 3, 'codex')).toBeNull()
     expect(detectSkillTrigger('$foo/bar', 8, 'codex')).toBeNull()
     expect(detectSkillTrigger('$foo', 4, 'claude')).toBeNull()
+    expect(detectSkillTrigger('$HOME', 5, 'claude')).toBeNull()
+    expect(detectSkillTrigger('$HOME', 5, 'codex')).toEqual({
+      start: 0,
+      end: 5,
+      trigger: '$',
+      query: 'HOME'
+    })
+    expect(detectSkillTrigger('echo $HOME', 10, 'codex')).toEqual({
+      start: 5,
+      end: 10,
+      trigger: '$',
+      query: 'HOME'
+    })
+    expect(detectSkillTrigger('a$HOME', 6, 'codex')).toBeNull()
   })
 
   it('pi keeps the /skill: prefix in the raw query', () => {

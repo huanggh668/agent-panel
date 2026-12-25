@@ -26,6 +26,7 @@ import { buildCodexHome, buildCodexLaunch } from '../sessions/codexLaunch'
 import { buildOmpLaunch, writeOmpHome } from '../sessions/ompLaunch'
 import { buildOpenCodeLaunch } from '../sessions/opencodeLaunch'
 import { writeClaudeHooksSettings } from '../sessions/hooksSettings'
+import { resolvePiAgentDir } from '../skills/skillScanner'
 import type { LaunchSpec } from '../sessions/launchTypes'
 import { loadProviderSnapshot, redactSnapshot } from '../config/ccSwitch'
 import { computeCost, loadPricing, type ModelPrice } from '../config/pricing'
@@ -480,6 +481,17 @@ export class TaskService {
     return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
   }
 
+  /** 是否存在其它未终止任务共享同一隔离 home（避免并发启动时替换/清空正在读取的 skills）。 */
+  private hasOtherActiveTaskSharingHome(taskId: string, home: string): boolean {
+    return listTasks(this.deps.db).some(
+      (t) =>
+        t.id !== taskId &&
+        t.codexHome !== null &&
+        this.samePath(t.codexHome, home) &&
+        !isTerminalStatus(t.status)
+    )
+  }
+
   private homeDir(): string {
     return this.deps.homeDir ?? os.homedir()
   }
@@ -569,7 +581,11 @@ export class TaskService {
         const codexUserSkillsDir = this.deps.homeDir
           ? path.join(this.deps.homeDir, '.codex', 'skills')
           : null
-        buildCodexHome(codexHome, provider, this.deps.hookReporterPath, codexUserSkillsDir)
+        // 有兄弟任务共享同一 home 时跳过同步（传 undefined），避免运行中的任务被替换/清空技能
+        const codexSkillsArg = this.hasOtherActiveTaskSharingHome(task.id, codexHome)
+          ? undefined
+          : codexUserSkillsDir
+        buildCodexHome(codexHome, provider, this.deps.hookReporterPath, codexSkillsArg)
         spec = buildCodexLaunch({
           provider,
           model: task.model,
@@ -599,11 +615,16 @@ export class TaskService {
             : piProvider
               ? path.resolve(this.deps.appData, 'omp-homes', task.id)
               : null
-        const ompSourceBase =
-          process.env.PI_CODING_AGENT_DIR?.trim() ||
-          (this.deps.homeDir ? path.join(this.deps.homeDir, '.omp', 'agent') : '')
-        const ompUserSkillsDir = ompSourceBase ? path.join(ompSourceBase, 'skills') : null
-        if (ompHome && piProvider) writeOmpHome(ompHome, piProvider, { userSkillsDir: ompUserSkillsDir })
+        const ompUserSkillsDir =
+          this.deps.homeDir || process.env.PI_CODING_AGENT_DIR?.trim()
+            ? path.join(resolvePiAgentDir(this.deps.homeDir ?? '', process.env), 'skills')
+            : null
+        if (ompHome && piProvider) {
+          const ompSkillsArg = this.hasOtherActiveTaskSharingHome(task.id, ompHome)
+            ? undefined
+            : ompUserSkillsDir
+          writeOmpHome(ompHome, piProvider, { userSkillsDir: ompSkillsArg })
+        }
         const isResume = !!task.resumeOf
         cliSessionId = isResume ? task.cliSessionId : randomUUID()
         if (isResume && !cliSessionId) throw new Error('恢复任务缺少会话 ID')

@@ -8,7 +8,7 @@ export interface SkillTrigger {
   query: string
 }
 
-const QUERY_RE = /^[A-Za-z0-9._:-]*$/
+const QUERY_CHAR_RE = /^[A-Za-z0-9._:-]$/
 
 /** 仅将 NaN/非 number 归 0；±Infinity 按上下界夹紧到 [0, length]。 */
 function clampPosition(value: number, length: number): number {
@@ -23,25 +23,22 @@ export function skillTriggerChar(agent: AgentKind): '/' | '$' {
 export function detectSkillTrigger(text: string, caret: number, agent: AgentKind): SkillTrigger | null {
   if (typeof text !== 'string') return null
   const pos = clampPosition(caret, text.length)
-  const lineStart = text.lastIndexOf('\n', pos - 1) + 1
-  const nextNewline = text.indexOf('\n', pos)
-  const lineEnd = nextNewline === -1 ? text.length : nextNewline
-
-  // 光标所在位置向左右扩展到当前行的空白边界，得到完整 token（支持光标在 token 中间/开头）
-  let tokenStart = pos
-  while (tokenStart > lineStart && !/\s/.test(text[tokenStart - 1])) tokenStart--
-  let tokenEnd = pos
-  while (tokenEnd < lineEnd && !/\s/.test(text[tokenEnd])) tokenEnd++
-  if (tokenEnd <= tokenStart) return null
-
-  const token = text.slice(tokenStart, tokenEnd)
   const trigger = skillTriggerChar(agent)
-  if (token[0] !== trigger) return null
-  if (!QUERY_RE.test(token.slice(1))) return null
-  // query 仅取触发符之后到光标的片段（用于过滤），替换范围 end 为完整 token 末尾
-  const queryEnd = Math.max(tokenStart + 1, pos)
-  const query = text.slice(tokenStart + 1, queryEnd)
-  return { start: tokenStart, end: tokenEnd, trigger, query }
+
+  // 向左只吸收合法 query 字符，紧邻其前必须是触发符，且触发符位于行首或前面是空白
+  let runStart = pos
+  while (runStart > 0 && QUERY_CHAR_RE.test(text[runStart - 1])) runStart--
+  const triggerIndex = runStart - 1
+  if (triggerIndex < 0) return null
+  if (text[triggerIndex] !== trigger) return null
+  if (triggerIndex > 0 && !/\s/.test(text[triggerIndex - 1])) return null
+
+  // 向右只吸收合法 query 字符，遇到中文逗号/句号/# 等立即停止
+  let tokenEnd = pos
+  while (tokenEnd < text.length && QUERY_CHAR_RE.test(text[tokenEnd])) tokenEnd++
+
+  const query = text.slice(triggerIndex + 1, pos)
+  return { start: triggerIndex, end: tokenEnd, trigger, query }
 }
 
 export function filterSkills(skills: SkillInfo[], query: string, agent: AgentKind): SkillInfo[] {

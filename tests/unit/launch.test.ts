@@ -276,23 +276,45 @@ describe('codexLaunch', () => {
     expect(fs.readFileSync(path.join(sessionsDir, 'keep.jsonl'), 'utf8')).toBe('{}')
   })
 
-  it('copies user skills into CODEX_HOME/skills and removes stale destinations when source is missing', () => {
+  it('atomically syncs user skills into CODEX_HOME/skills and honors undefined/null source semantics', () => {
     const base = tmp()
     const src = path.join(base, 'user-skills')
     writeFakeSkill(src, 'a', 'skill-a')
     const home = path.join(base, 'codex-home')
     fs.mkdirSync(path.join(home, 'skills', 'stale'), { recursive: true })
     fs.writeFileSync(path.join(home, 'skills', 'stale', 'SKILL.md'), 'old')
+    const leftovers = () =>
+      fs.readdirSync(home).filter((n) => n.startsWith('skills.tmp-') || n.startsWith('skills.bak-'))
+
     buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', src)
     expect(fs.readFileSync(path.join(home, 'skills', 'a', 'SKILL.md'), 'utf8')).toContain('name: skill-a')
     expect(fs.existsSync(path.join(home, 'skills', 'stale'))).toBe(false)
+    expect(leftovers()).toEqual([])
 
-    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', path.join(base, 'missing'))
+    // 4th 参数未传（undefined）：完全不动 dest
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs')
+    expect(fs.readFileSync(path.join(home, 'skills', 'a', 'SKILL.md'), 'utf8')).toContain('name: skill-a')
+
+    // 显式 null / 空串 / 源不存在：清除旧 dest
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', null)
     expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
 
     writeFakeSkill(path.join(home, 'skills'), 'b', 'skill-b')
-    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs')
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', '')
     expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
+
+    writeFakeSkill(path.join(home, 'skills'), 'b', 'skill-b')
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', path.join(base, 'missing'))
+    expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
+
+    // 有效源再次同步：替换旧内容且不残留 staging/backup
+    fs.mkdirSync(path.join(home, 'skills', 'old'), { recursive: true })
+    fs.writeFileSync(path.join(home, 'skills', 'old', 'SKILL.md'), 'old')
+    writeFakeSkill(src, 'c', 'skill-c')
+    buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs', src)
+    expect(fs.existsSync(path.join(home, 'skills', 'old'))).toBe(false)
+    expect(fs.readFileSync(path.join(home, 'skills', 'c', 'SKILL.md'), 'utf8')).toContain('name: skill-c')
+    expect(leftovers()).toEqual([])
   })
 
   it('sets CODEX_HOME and model flag without mutating baseEnv', () => {
@@ -431,23 +453,43 @@ describe('ompLaunch', () => {
     expect(fs.readFileSync(path.join(home, 'config.yml'), 'utf8')).toBe('skills:\n  enableClaudeUser: true\n')
   })
 
-  it('copies user skills into omp home skills and removes stale destinations when source is absent', () => {
+  it('atomically syncs user skills into omp home skills and honors undefined/null source semantics', () => {
     const base = tmp()
     const src = path.join(base, 'omp-user', 'skills')
     writeFakeSkill(src, 'a', 'skill-a')
     const home = path.join(base, 'omp-home')
     fs.mkdirSync(path.join(home, 'skills', 'stale'), { recursive: true })
     fs.writeFileSync(path.join(home, 'skills', 'stale', 'SKILL.md'), 'old')
+    const leftovers = () =>
+      fs.readdirSync(home).filter((n) => n.startsWith('skills.tmp-') || n.startsWith('skills.bak-'))
+
     writeOmpHome(home, piProvider, { userSkillsDir: src })
     expect(fs.readFileSync(path.join(home, 'skills', 'a', 'SKILL.md'), 'utf8')).toContain('name: skill-a')
     expect(fs.existsSync(path.join(home, 'skills', 'stale'))).toBe(false)
+    expect(leftovers()).toEqual([])
 
-    writeOmpHome(home, piProvider, { userSkillsDir: path.join(base, 'missing-skills') })
+    // 未传 opts / userSkillsDir 为 undefined：完全不动 dest
+    writeOmpHome(home, piProvider)
+    expect(fs.readFileSync(path.join(home, 'skills', 'a', 'SKILL.md'), 'utf8')).toContain('name: skill-a')
+    writeOmpHome(home, piProvider, {})
+    expect(fs.existsSync(path.join(home, 'skills', 'a'))).toBe(true)
+
+    // 显式 null / 源不存在：清除旧 dest
+    writeOmpHome(home, piProvider, { userSkillsDir: null })
     expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
 
     writeFakeSkill(path.join(home, 'skills'), 'b', 'skill-b')
-    writeOmpHome(home, piProvider)
+    writeOmpHome(home, piProvider, { userSkillsDir: path.join(base, 'missing-skills') })
     expect(fs.existsSync(path.join(home, 'skills'))).toBe(false)
+
+    // 有效源再次同步：替换旧内容且不残留 staging/backup
+    fs.mkdirSync(path.join(home, 'skills', 'old'), { recursive: true })
+    fs.writeFileSync(path.join(home, 'skills', 'old', 'SKILL.md'), 'old')
+    writeFakeSkill(src, 'c', 'skill-c')
+    writeOmpHome(home, piProvider, { userSkillsDir: src })
+    expect(fs.existsSync(path.join(home, 'skills', 'old'))).toBe(false)
+    expect(fs.readFileSync(path.join(home, 'skills', 'c', 'SKILL.md'), 'utf8')).toContain('name: skill-c')
+    expect(leftovers()).toEqual([])
   })
 
   it('selects the providers-map key by name, then id, then first key and uses its first model', () => {

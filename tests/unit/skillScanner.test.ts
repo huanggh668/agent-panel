@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { parseSkillFrontmatter, scanSkillsForAgent } from '../../src/main/skills/skillScanner'
+import { parseSkillFrontmatter, resolvePiAgentDir, scanSkillsForAgent } from '../../src/main/skills/skillScanner'
 import type { AgentKind } from '../../src/shared/types'
 
 const tempDirs: string[] = []
@@ -34,8 +34,13 @@ function makeWorkdir(): string {
   return makeTemp('agent-panel-skills-work-')
 }
 
-function scan(agent: AgentKind, homeDir: string, workdir: string): ReturnType<typeof scanSkillsForAgent> {
-  return scanSkillsForAgent({ agent, workdir, homeDir })
+function scan(
+  agent: AgentKind,
+  homeDir: string,
+  workdir: string,
+  env: NodeJS.ProcessEnv = {}
+): ReturnType<typeof scanSkillsForAgent> {
+  return scanSkillsForAgent({ agent, workdir, homeDir, env })
 }
 
 afterEach(() => {
@@ -137,6 +142,24 @@ describe('parseSkillFrontmatter', () => {
       description: 'x#y'
     })
   })
+
+  it('allows trailing comments after block headers and quoted scalars', () => {
+    expect(
+      parseSkillFrontmatter('---\nname: a\ndescription: | # comment\n  line # keep\n---\n')
+    ).toEqual({ name: 'a', description: 'line # keep' })
+    expect(
+      parseSkillFrontmatter('---\nname: a\ndescription: >- # note\n  one\n  two\n---\n')
+    ).toEqual({ name: 'a', description: 'one two' })
+    expect(
+      parseSkillFrontmatter('---\nname: "my-skill" # note\ndescription: \'Deploy helper\' # internal\n---\n')
+    ).toEqual({ name: 'my-skill', description: 'Deploy helper' })
+    expect(
+      parseSkillFrontmatter('---\nname: "a \\"b\\"" # c\ndescription: "multi # keep"   # tail\n---\n')
+    ).toEqual({ name: 'a "b"', description: 'multi # keep' })
+    expect(
+      parseSkillFrontmatter("---\nname: 'it''s' # c\ndescription: 'x # y' # tail\n---\n")
+    ).toEqual({ name: "it's", description: 'x # y' })
+  })
 })
 
 describe('scanSkillsForAgent', () => {
@@ -159,12 +182,14 @@ describe('scanSkillsForAgent', () => {
     const home = makeHome()
     const workdir = makeWorkdir()
     writeSkill(path.join(home, '.codex', 'skills'), 'codex-user', skillMd('codex-user', 'u'))
+    writeSkill(path.join(home, '.agents', 'skills'), 'agents-user', skillMd('agents-user', 'au'))
     writeSkill(path.join(home, '.claude', 'skills'), 'claude-only', skillMd('claude-only', 'x'))
     writeSkill(path.join(workdir, '.agents', 'skills'), 'agents-proj', skillMd('agents-proj', 'p1'))
     writeSkill(path.join(workdir, '.codex', 'skills'), 'codex-proj', skillMd('codex-proj', 'p2'))
 
     expect(scan('codex', home, workdir)).toEqual([
       { name: 'agents-proj', description: 'p1', scope: 'project' },
+      { name: 'agents-user', description: 'au', scope: 'user' },
       { name: 'codex-proj', description: 'p2', scope: 'project' },
       { name: 'codex-user', description: 'u', scope: 'user' }
     ])
@@ -203,10 +228,12 @@ describe('scanSkillsForAgent', () => {
     const workdir = makeWorkdir()
     writeSkill(path.join(home, '.omp', 'agent', 'skills'), 'u-omp', skillMd('u-omp', 'uo'))
     writeSkill(path.join(home, '.claude', 'skills'), 'u-claude', skillMd('u-claude', 'uc'))
+    writeSkill(path.join(home, '.agent', 'skills'), 'u-agent', skillMd('u-agent', 'ua1'))
     writeSkill(path.join(home, '.agents', 'skills'), 'u-agents', skillMd('u-agents', 'ua'))
     const projOmp = path.join(workdir, '.omp', 'skills')
     writeSkill(projOmp, 'p-omp', skillMd('p-omp', 'po'))
     writeFile(path.join(projOmp, 'note.md'), skillMd('note-md', 'nm'))
+    writeSkill(path.join(workdir, '.agent', 'skills'), 'p-agent', skillMd('p-agent', 'pa1'))
     writeSkill(path.join(workdir, '.codex', 'skills'), 'p-codex', skillMd('p-codex', 'pc'))
     writeSkill(path.join(workdir, '.opencode', 'skills'), 'p-opencode', skillMd('p-opencode', 'po2'))
     writeSkill(path.join(workdir, '.claude', 'skills'), 'p-claude', skillMd('p-claude', 'pcl'))
@@ -214,14 +241,38 @@ describe('scanSkillsForAgent', () => {
 
     expect(scan('pi', home, workdir)).toEqual([
       { name: 'note-md', description: 'nm', scope: 'project' },
+      { name: 'p-agent', description: 'pa1', scope: 'project' },
       { name: 'p-agents', description: 'pag', scope: 'project' },
       { name: 'p-claude', description: 'pcl', scope: 'project' },
       { name: 'p-codex', description: 'pc', scope: 'project' },
       { name: 'p-omp', description: 'po', scope: 'project' },
       { name: 'p-opencode', description: 'po2', scope: 'project' },
+      { name: 'u-agent', description: 'ua1', scope: 'user' },
       { name: 'u-agents', description: 'ua', scope: 'user' },
       { name: 'u-claude', description: 'uc', scope: 'user' },
       { name: 'u-omp', description: 'uo', scope: 'user' }
+    ])
+  })
+
+  it('resolvePiAgentDir and pi scanning follow PI_CODING_AGENT_DIR consistently', () => {
+    const home = makeHome()
+    const workdir = makeWorkdir()
+    const envAgentDir = makeTemp('agent-panel-skills-pi-env-')
+    writeSkill(path.join(envAgentDir, 'skills'), 'env-agent-skill', skillMd('env-agent-skill', 'env'))
+    writeSkill(path.join(home, '.omp', 'agent', 'skills'), 'home-agent-skill', skillMd('home-agent-skill', 'home'))
+    writeSkill(path.join(home, '.agents', 'skills'), 'global-agents-skill', skillMd('global-agents-skill', 'g'))
+
+    expect(resolvePiAgentDir(home, {})).toBe(path.join(home, '.omp', 'agent'))
+    expect(resolvePiAgentDir(home, { PI_CODING_AGENT_DIR: '  ' })).toBe(path.join(home, '.omp', 'agent'))
+    expect(resolvePiAgentDir(home, { PI_CODING_AGENT_DIR: envAgentDir })).toBe(envAgentDir)
+
+    expect(scan('pi', home, workdir, { PI_CODING_AGENT_DIR: envAgentDir })).toEqual([
+      { name: 'env-agent-skill', description: 'env', scope: 'user' },
+      { name: 'global-agents-skill', description: 'g', scope: 'user' }
+    ])
+    expect(scan('pi', home, workdir)).toEqual([
+      { name: 'global-agents-skill', description: 'g', scope: 'user' },
+      { name: 'home-agent-skill', description: 'home', scope: 'user' }
     ])
   })
 
