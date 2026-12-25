@@ -4805,6 +4805,8 @@ export class VersionManager {
 运行：`npx vitest run tests/unit/versionManager.test.ts`
 预期：全部 PASS。
 
+> 实现修订（质量审查后）：`defaultVersionDeps` 不使用 `shell: true`，统一经 `buildSpawnSpec` 直连可执行入口；`exec`/`runStream` 支持超时与 `AbortSignal`，超时/取消时用 `taskkill /PID <pid> /T /F`（Windows）清理进程树；`runStream` 输出仅保留尾部 256KB、`onChunk` 异常隔离、统一 settle 一次。`VersionManager` 对 agent 做运行时白名单校验，新增 `cancel(agent)` / `dispose()`；`check` 与 `npm view` 并行并用 `epoch/checkSeq` 防止旧结果覆盖升级后的缓存；`upgrade` 成功直接读本地版本刷新缓存（不依赖 `npm view`），失败输出过滤堆栈/日志路径、脱敏并限长；`compareSemver`/`parseLocalVersion`/npm 输出解析补强（前导 v、预发布、构建元数据、带引号输出）。测试补齐非法 agent、并发升级/检查、取消与 dispose、错误文案与解析边界。
+
 - [ ] **步骤 5：Commit**
 
 ```bash
