@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import { IPC } from '../shared/ipc'
+import { isAgentKind } from '../shared/defaults'
 import type { AppInfo, AppSettings } from '../shared/types'
 import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
 import { getDailyTotals, dayKey } from './db/usageRepo'
@@ -165,7 +166,7 @@ export function registerIpc(ctx: AppContext): void {
   ipcMain.handle(IPC.providersGet, () => redactSnapshot(taskService.getSnapshot()))
   ipcMain.handle(IPC.providersRefresh, () => taskService.refreshProviders())
   ipcMain.handle(IPC.providersSetDefault, (_e, agent: unknown, providerId: unknown) => {
-    if ((agent !== 'claude' && agent !== 'codex') || !isSafeProviderId(providerId)) {
+    if (!isAgentKind(agent) || !isSafeProviderId(providerId)) {
       return { ok: false, error: '参数无效' }
     }
     try {
@@ -240,7 +241,7 @@ export function registerIpc(ctx: AppContext): void {
     return list
   })
   ipcMain.handle(IPC.versionsUpgrade, async (_e, agent: unknown) => {
-    if (agent !== 'claude' && agent !== 'codex') {
+    if (!isAgentKind(agent)) {
       return { ok: false, error: '参数无效' }
     }
     const r = await versions.upgrade(agent, (chunk) => ctx.emit({ type: 'upgrade-output', agent, chunk }))

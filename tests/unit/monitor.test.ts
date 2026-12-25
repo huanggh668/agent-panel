@@ -567,4 +567,164 @@ describe('MonitorService (claude)', () => {
     expect(log.usage.map((u) => u.input)).toEqual([100, 50])
     expect(svc.getProgress('tb')!.toolCallCount).toBe(2)
   })
+
+  it('opencode 任务跳过日志轮询，不产生任何副作用', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    let locateCalls = 0
+    const { svc, log } = setup(task({ agent: 'opencode' }), () => {
+      locateCalls++
+      return file
+    })
+    fs.appendFileSync(
+      file,
+      JSON.stringify({
+        type: 'message',
+        id: 'e1',
+        timestamp: '2026-12-25T10:00:00.000Z',
+        message: { role: 'user' }
+      }) + '\n'
+    )
+    expect(() => svc.poll()).not.toThrow()
+    expect(locateCalls).toBe(0)
+    expect(log.usage).toEqual([])
+    expect(log.tools).toEqual([])
+    expect(log.statuses).toEqual([])
+    expect(log.activities).toBe(0)
+  })
+
+  it('noteTerminalActivity 仅对 opencode 生效并按 1 秒节流', () => {
+    let now = 10_000
+    const open = setup(task({ agent: 'opencode' }), () => null, { now: () => now })
+    open.svc.noteTerminalActivity('t1')
+    expect(open.log.activities).toBe(1)
+    expect(open.svc.getLastActivityAt('t1')).toBe(10_000)
+
+    now = 10_999
+    open.svc.noteTerminalActivity('t1')
+    expect(open.log.activities).toBe(1)
+
+    now = 11_000
+    open.svc.noteTerminalActivity('t1')
+    expect(open.log.activities).toBe(2)
+    expect(open.svc.getLastActivityAt('t1')).toBe(11_000)
+
+    open.svc.noteTerminalActivity('missing-task')
+    expect(open.log.activities).toBe(2)
+
+    const claude = setup(task(), () => null, { now: () => now })
+    claude.svc.noteTerminalActivity('t1')
+    expect(claude.log.activities).toBe(0)
+    expect(claude.svc.getLastActivityAt('t1')).toBe(now)
+
+    const pi = setup(task({ agent: 'pi' }), () => null, { now: () => now })
+    pi.svc.noteTerminalActivity('t1')
+    expect(pi.log.activities).toBe(0)
+  })
+
+  it('opencode 任务在 unregister 后 noteTerminalActivity 不再触发活动回调', () => {
+    const open = setup(task({ agent: 'opencode' }), () => null)
+    open.svc.unregisterTask('t1')
+    open.svc.noteTerminalActivity('t1')
+    expect(open.log.activities).toBe(0)
+  })
+})
+
+describe('MonitorService (pi / omp)', () => {
+  const ompTs = '2026-12-25T10:00:00.000Z'
+  const ompEntry = (entry: Record<string, unknown>) => JSON.stringify({ timestamp: ompTs, ...entry }) + '\n'
+
+  it('解析 omp 日志产生用量、工具进度与回合结束', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+
+    fs.appendFileSync(
+      file,
+      ompEntry({ type: 'session', id: 'sid-pi', cwd: 'C:\\demo' }) +
+        ompEntry({ type: 'message', id: 'u1', message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } }) +
+        ompEntry({
+          type: 'message',
+          id: 'a1',
+          message: {
+            role: 'assistant',
+            model: 'pi-demo/m1',
+            stop: 'toolUse',
+            usage: { input: 100, output: 20, cacheRead: 5, cacheWrite: 0, totalTokens: 125 },
+            content: [{ type: 'toolCall', name: 'read', arguments: { path: 'src/a.ts' } }]
+          }
+        })
+    )
+    svc.poll()
+    expect(log.statuses).toEqual([])
+    expect(log.usage).toEqual([
+      { input: 100, output: 20, cacheRead: 5, cacheWrite: 0, model: 'pi-demo/m1' }
+    ])
+    expect(log.tools).toEqual(['读取 src/a.ts'])
+    expect(log.progresses.at(-1)).toMatchObject({ currentAction: '读取 src/a.ts', toolCallCount: 1 })
+
+    // 同一 entry id 的重复 usage 不应重复计入；stop=stop 由 assistant_final 触发 turn_end
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a1',
+        message: {
+          role: 'assistant',
+          model: 'pi-demo/m1',
+          stop: 'stop',
+          usage: { input: 50, output: 5 },
+          content: []
+        }
+      })
+    )
+    svc.poll()
+    expect(log.usage).toHaveLength(1)
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(log.turnEnds).toBe(1)
+  })
+
+  it('stop=aborted 回到 idle 但不触发 turnEnd', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-abort',
+        message: { role: 'assistant', model: 'm', stop: 'aborted', content: [] }
+      })
+    )
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(log.turnEnds).toBe(0)
+  })
+
+  it('pi resume 任务跳过历史日志并从基线后追加内容继续解析', () => {
+    const file = tmpFile()
+    fs.writeFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'old',
+        message: { role: 'assistant', stop: 'stop', usage: { input: 999, output: 999 }, content: [] }
+      })
+    )
+    const { svc, log } = setup(task({ agent: 'pi', resumeOf: 't0', cliSessionId: 'sid-pi' }), file)
+    svc.poll()
+    expect(log.usage).toEqual([])
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'new',
+        message: { role: 'assistant', stop: 'stop', usage: { input: 12, output: 3 }, content: [] }
+      })
+    )
+    svc.poll()
+    expect(log.usage).toHaveLength(1)
+    expect(log.usage[0]).toMatchObject({ input: 12, output: 3 })
+    expect(log.turnEnds).toBe(1)
+  })
 })

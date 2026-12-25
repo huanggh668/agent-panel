@@ -296,6 +296,43 @@ describe('validateTaskInputs', () => {
     }
   })
 
+  it('accepts all four agents and allows empty providerId for opencode/pi', () => {
+    for (const agent of ['claude', 'codex', 'opencode', 'pi'] as const) {
+      const r = validateTaskInputs([{ prompt: 'p', workdir: 'C:\\demo', agent, providerId: 'prov-1' }])
+      expect(r.ok, agent).toBe(true)
+    }
+    for (const agent of ['opencode', 'pi'] as const) {
+      for (const providerId of ['', '   ']) {
+        const r = validateTaskInputs([{ prompt: 'p', workdir: 'C:\\demo', agent, providerId }])
+        expect(r.ok, `${agent}:${JSON.stringify(providerId)}`).toBe(true)
+        if (r.ok) expect(r.inputs[0].providerId).toBe('')
+      }
+      const nonEmpty = validateTaskInputs([{ prompt: 'p', workdir: 'C:\\demo', agent, providerId: ' prov-1 ' }])
+      expect(nonEmpty.ok).toBe(true)
+      if (nonEmpty.ok) expect(nonEmpty.inputs[0].providerId).toBe('prov-1')
+    }
+    for (const agent of ['claude', 'codex'] as const) {
+      for (const providerId of ['', '   ']) {
+        const r = validateTaskInputs([{ prompt: 'p', workdir: 'C:\\demo', agent, providerId }])
+        expect(r.ok, `${agent}:${JSON.stringify(providerId)}`).toBe(false)
+        if (!r.ok) expect(r.error).toContain('providerId')
+      }
+    }
+    const unknown = validateTaskInputs([{ prompt: 'p', workdir: 'C:\\demo', agent: 'gemini', providerId: 'p' }])
+    expect(unknown.ok).toBe(false)
+    if (!unknown.ok) expect(unknown.error).toContain('agent')
+  })
+
+  it('rejects invalid providerId values for opencode/pi when non-empty', () => {
+    for (const agent of ['opencode', 'pi'] as const) {
+      for (const providerId of ['p'.repeat(129), 'p\nq', 'p\u0000q', 5]) {
+        const r = validateTaskInputs([{ prompt: 'p', workdir: 'C:\\demo', agent, providerId }])
+        expect(r.ok, `${agent}:${String(providerId)}`).toBe(false)
+        if (!r.ok) expect(r.error).toContain('providerId')
+      }
+    }
+  })
+
   it('accepts boundary lengths for optional and required fields', () => {
     const r = validateTaskInputs([
       {

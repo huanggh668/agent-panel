@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { describe, expect, it } from 'vitest'
 import {
+  AGENTS,
   compareSemver,
   formatUpgradeError,
   parseLocalVersion,
@@ -9,10 +10,24 @@ import {
   type VersionDeps
 } from '../../src/main/version/versionManager'
 
+const PKG_TO_AGENT: Record<string, string> = {
+  '@anthropic-ai/claude-code': 'claude',
+  '@openai/codex': 'codex',
+  'opencode-ai': 'opencode',
+  '@oh-my-pi/pi-coding-agent': 'pi'
+}
+const CMD_TO_AGENT: Record<string, string> = {
+  claude: 'claude',
+  codex: 'codex',
+  opencode: 'opencode',
+  omp: 'pi'
+}
+
 describe('version parsing', () => {
   it('parses claude and codex version strings', () => {
     expect(parseLocalVersion('2.1.358 (Claude Code)')).toBe('2.1.358')
     expect(parseLocalVersion('codex-cli 0.179.0')).toBe('0.179.0')
+    expect(parseLocalVersion('omp/19.4.9')).toBe('19.4.9')
     expect(parseLocalVersion('no version here')).toBeNull()
   })
 
@@ -65,7 +80,7 @@ describe('upgrade error formatting', () => {
   })
 })
 
-type AgentKey = 'claude' | 'codex'
+type AgentKey = 'claude' | 'codex' | 'opencode' | 'pi'
 
 interface FakeState {
   local: Record<string, string>
@@ -88,8 +103,9 @@ interface FakeOptions {
 }
 
 function agentFromUpgradeArgs(args: string[]): AgentKey | null {
-  if (args.includes('@anthropic-ai/claude-code@latest')) return 'claude'
-  if (args.includes('@openai/codex@latest')) return 'codex'
+  for (const [pkg, agent] of Object.entries(PKG_TO_AGENT)) {
+    if (args.includes(`${pkg}@latest`)) return agent as AgentKey
+  }
   return null
 }
 
@@ -102,11 +118,11 @@ function fakeDeps(initial: FakeOptions) {
   const deps: VersionDeps = {
     exec: async (cmd, args) => {
       execCalls.push({ cmd, args: [...args] })
-      if (args[0] === '--version') return { stdout: state.local[cmd] ?? '', stderr: '' }
+      if (args[0] === '--version') return { stdout: state.local[CMD_TO_AGENT[cmd] ?? cmd] ?? '', stderr: '' }
       if (args[0] === 'view') {
         if (initial.viewError) throw initial.viewError
         const pkg = args[1]
-        const agent = pkg === '@anthropic-ai/claude-code' ? 'claude' : pkg === '@openai/codex' ? 'codex' : null
+        const agent = PKG_TO_AGENT[pkg]
         if (!agent) throw new Error('unexpected package')
         if (!state.latest[agent]) throw new Error('network down')
         return { stdout: state.latest[agent] + '\n', stderr: '' }
@@ -138,11 +154,18 @@ function fakeDeps(initial: FakeOptions) {
 describe('VersionManager', () => {
   it('checks local and latest and flags update', async () => {
     const { deps } = fakeDeps({
-      local: { claude: '2.1.358 (Claude Code)', codex: 'codex-cli 0.179.0' },
-      latest: { claude: '2.2.0', codex: '0.179.0' }
+      local: {
+        claude: '2.1.358 (Claude Code)',
+        codex: 'codex-cli 0.179.0',
+        opencode: '0.1.0',
+        pi: 'omp/19.4.9'
+      },
+      latest: { claude: '2.2.0', codex: '0.179.0', opencode: '0.2.0', pi: '19.4.9' }
     })
     const vm = new VersionManager(deps)
     const list = await vm.checkAll()
+    expect(list).toHaveLength(4)
+    expect(list.map((v) => v.agent).sort()).toEqual(['claude', 'codex', 'opencode', 'pi'])
     expect(list.find((v) => v.agent === 'claude')).toMatchObject({
       localVersion: '2.1.358',
       latestVersion: '2.2.0',
@@ -151,7 +174,54 @@ describe('VersionManager', () => {
       checkedAt: 999
     })
     expect(list.find((v) => v.agent === 'codex')).toMatchObject({ updateAvailable: false })
-    expect(vm.getCached()).toHaveLength(2)
+    expect(list.find((v) => v.agent === 'opencode')).toMatchObject({
+      localVersion: '0.1.0', latestVersion: '0.2.0', updateAvailable: true, packageName: 'opencode-ai'
+    })
+    expect(list.find((v) => v.agent === 'pi')).toMatchObject({
+      localVersion: '19.4.9',
+      latestVersion: '19.4.9',
+      updateAvailable: false,
+      packageName: '@oh-my-pi/pi-coding-agent'
+    })
+    expect(vm.getCached()).toHaveLength(4)
+  })
+
+  it('exposes four agents and invokes the right local command per agent', async () => {
+    expect(AGENTS).toEqual(['claude', 'codex', 'opencode', 'pi'])
+    const { deps, execCalls } = fakeDeps({
+      local: { pi: 'omp/19.4.9', opencode: '1.2.3' },
+      latest: {}
+    })
+    const vm = new VersionManager(deps)
+    expect(await vm.getLocal('pi')).toBe('19.4.9')
+    expect(execCalls[0]).toEqual({ cmd: 'omp', args: ['--version'] })
+    expect(await vm.getLocal('opencode')).toBe('1.2.3')
+    expect(execCalls[1]).toEqual({ cmd: 'opencode', args: ['--version'] })
+  })
+
+  it('upgrades pi using its npm package', async () => {
+    const { deps, streamCalls, state } = fakeDeps({
+      local: { pi: 'omp/19.4.9' },
+      latest: { pi: '19.5.0' }
+    })
+    const vm = new VersionManager(deps)
+    const r = await vm.upgrade('pi', () => {})
+    expect(r).toEqual({ ok: true })
+    expect(streamCalls[0].args).toEqual(['i', '-g', '@oh-my-pi/pi-coding-agent@latest'])
+    expect(state.local.pi).toBe('19.5.0')
+    expect(vm.getCached().find((v) => v.agent === 'pi')).toMatchObject({
+      localVersion: '19.5.0', latestVersion: '19.5.0', updateAvailable: false
+    })
+  })
+
+  it('upgrades opencode using its npm package', async () => {
+    const { deps, streamCalls } = fakeDeps({
+      local: { opencode: '0.1.0' },
+      latest: { opencode: '0.2.0' }
+    })
+    const r = await new VersionManager(deps).upgrade('opencode', () => {})
+    expect(r).toEqual({ ok: true })
+    expect(streamCalls[0].args).toEqual(['i', '-g', 'opencode-ai@latest'])
   })
 
   it('parses quoted npm view version output', async () => {
@@ -212,7 +282,7 @@ describe('VersionManager', () => {
     claude.error = 'tampered'
     first.pop()
     const again = vm.getCached()
-    expect(again).toHaveLength(2)
+    expect(again).toHaveLength(4)
     expect(again.find((v) => v.agent === 'claude')).toMatchObject({ localVersion: '2.1.358', error: null })
   })
 

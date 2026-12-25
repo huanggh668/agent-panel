@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import { AGENT_KINDS, AGENT_META } from '../../../shared/defaults'
 import { getTheme, isThemeId, THEMES } from '../../../shared/themes'
 import type {
   AgentKind,
@@ -283,6 +284,7 @@ export const SettingsDialog = memo(function SettingsDialog({
 
   const setDefault = async (agent: AgentKind, providerId: string): Promise<void> => {
     if (defaultBusy !== null || providers?.fromCache) return
+    if (!AGENT_META[agent].supportsDefaultSwitch) return
     const provider = providerList.find((p) => p.id === providerId && p.appType === agent)
     const name = provider?.name ?? providerId
     const confirmText =
@@ -325,8 +327,8 @@ export const SettingsDialog = memo(function SettingsDialog({
 
   const startUpgrade = async (agent: AgentKind): Promise<void> => {
     if (upgrading !== null || checking || nodeUnavailable) return
-    const pkg = agent === 'claude' ? 'Claude Code (@anthropic-ai/claude-code)' : 'Codex (@openai/codex)'
-    if (!window.confirm(`确定升级 ${pkg}？\n将执行 npm i -g @latest，仅对新会话生效。`)) return
+    const meta = AGENT_META[agent]
+    if (!window.confirm(`确定升级 ${meta.label} (${meta.packageName})？\n将执行 npm i -g @latest，仅对新会话生效。`)) return
     activeAgentRef.current = agent
     setVersionMsg(null)
     setUpgradeError(null)
@@ -563,11 +565,13 @@ export const SettingsDialog = memo(function SettingsDialog({
                 {refreshingProviders ? '刷新中…' : '刷新'}
               </button>
             </div>
-            {(['claude', 'codex'] as AgentKind[]).map((agent) => {
+            {AGENT_KINDS.map((agent) => {
               const list = providerList.filter((p) => p.appType === agent)
+              const meta = AGENT_META[agent]
+              const unsupportedTitle = '该 Agent 暂不支持在面板中设为默认，请在 cc-switch 中切换'
               return (
                 <div key={agent}>
-                  <div className="section-title">{agent === 'claude' ? 'Claude' : 'Codex'}</div>
+                  <div className="section-title">{meta.shortLabel}</div>
                   {list.length === 0 && <div className="dim">（无可用 provider）</div>}
                   {list.map((p) => {
                     const busyKey = `${agent}:${p.id}`
@@ -583,8 +587,16 @@ export const SettingsDialog = memo(function SettingsDialog({
                         </div>
                         <button
                           className="btn"
-                          disabled={p.isCurrent || defaultBusy !== null || !!providers?.fromCache}
-                          title={providers?.fromCache ? '配置来自缓存，请先刷新恢复连接' : undefined}
+                          disabled={
+                            !meta.supportsDefaultSwitch || p.isCurrent || defaultBusy !== null || !!providers?.fromCache
+                          }
+                          title={
+                            !meta.supportsDefaultSwitch
+                              ? unsupportedTitle
+                              : providers?.fromCache
+                                ? '配置来自缓存，请先刷新恢复连接'
+                                : undefined
+                          }
                           onClick={() => void setDefault(agent, p.id)}
                         >
                           {defaultBusy === busyKey ? '处理中…' : '设为默认'}
@@ -631,7 +643,7 @@ export const SettingsDialog = memo(function SettingsDialog({
               <div key={v.agent} className="provider-row">
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div>
-                    <b>{v.agent === 'claude' ? 'Claude Code' : 'Codex'}</b>{' '}
+                    <b>{AGENT_META[v.agent].label}</b>{' '}
                     <span className="dim">{v.packageName}</span>
                   </div>
                   <div className="dim">

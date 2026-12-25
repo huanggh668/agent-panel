@@ -1,8 +1,60 @@
 import type { AgentKind, AlertChannel, AlertRuleConfig, AlertType, AppSettings, WebhookConfig } from './types'
 
+export const AGENT_KINDS: readonly AgentKind[] = ['claude', 'codex', 'opencode', 'pi']
+
+export function isAgentKind(v: unknown): v is AgentKind {
+  return typeof v === 'string' && (AGENT_KINDS as readonly string[]).includes(v)
+}
+
+export interface AgentMeta {
+  label: string
+  shortLabel: string
+  command: string
+  packageName: string
+  skillPrefix: string
+  supportsDefaultSwitch: boolean
+}
+
+export const AGENT_META: Record<AgentKind, AgentMeta> = {
+  claude: {
+    label: 'Claude Code',
+    shortLabel: 'Claude',
+    command: 'claude',
+    packageName: '@anthropic-ai/claude-code',
+    skillPrefix: '/',
+    supportsDefaultSwitch: true
+  },
+  codex: {
+    label: 'Codex',
+    shortLabel: 'Codex',
+    command: 'codex',
+    packageName: '@openai/codex',
+    skillPrefix: '$',
+    supportsDefaultSwitch: true
+  },
+  opencode: {
+    label: 'OpenCode',
+    shortLabel: 'OpenCode',
+    command: 'opencode',
+    packageName: 'opencode-ai',
+    skillPrefix: '/',
+    supportsDefaultSwitch: false
+  },
+  pi: {
+    label: 'Pi (omp)',
+    shortLabel: 'Pi',
+    command: 'omp',
+    packageName: '@oh-my-pi/pi-coding-agent',
+    skillPrefix: '/skill:',
+    supportsDefaultSwitch: false
+  }
+}
+
 export const AGENT_PACKAGES: Record<AgentKind, string> = {
-  claude: '@anthropic-ai/claude-code',
-  codex: '@openai/codex'
+  claude: AGENT_META.claude.packageName,
+  codex: AGENT_META.codex.packageName,
+  opencode: AGENT_META.opencode.packageName,
+  pi: AGENT_META.pi.packageName
 }
 
 const strongAll: Record<AlertChannel, boolean> = { toast: true, tray: true, sound: true, webhook: true }

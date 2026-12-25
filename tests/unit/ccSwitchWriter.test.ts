@@ -1361,6 +1361,37 @@ describe('ccSwitchWriter - 拒绝与备份', () => {
   })
 })
 
+describe('ccSwitchWriter - OpenCode / Pi 不支持设为默认', () => {
+  it('opencode/pi 直接返回失败且不触碰任何文件', () => {
+    for (const agent of ['opencode', 'pi'] as const) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccw-unsupported-'))
+      dirs.push(root)
+      const ccDir = path.join(root, 'cc')
+      const backupRoot = path.join(root, 'backups')
+      const homeDir = path.join(root, 'home')
+      fs.mkdirSync(ccDir, { recursive: true })
+      fs.writeFileSync(path.join(ccDir, 'settings.json'), JSON.stringify({ keep: true }))
+      const before = fs.readFileSync(path.join(ccDir, 'settings.json'), 'utf8')
+      const r = setDefaultProvider({
+        ccSwitchDir: ccDir,
+        agent,
+        providerId: 'p1',
+        backupRoot,
+        homeDir,
+        assertNotRunning: () => {
+          throw new Error('should not be called')
+        }
+      })
+      expect(r.ok).toBe(false)
+      expect(r.error).toContain('暂不支持')
+      expect(fs.readdirSync(root).sort()).toEqual(['cc'])
+      expect(fs.readFileSync(path.join(ccDir, 'settings.json'), 'utf8')).toBe(before)
+      expect(fs.existsSync(backupRoot)).toBe(false)
+      expect(fs.existsSync(homeDir)).toBe(false)
+    }
+  })
+})
+
 describe('ccSwitchWriter - WAL 备份与恢复', () => {
   it('WAL 模式下成功切换：备份包含 -wal/-shm 且切换生效', () => {
     const ctx = setup()

@@ -86,3 +86,32 @@ export function locateClaudeTranscript(opts: {
 export function locateCodexTranscript(opts: { codexHome: string; startedAt: number }): string | null {
   return findNewestJsonl(walkJsonl(path.join(opts.codexHome, 'sessions')), opts.startedAt - 5000)
 }
+
+function findOmpSessionFiles(dir: string, sessionId: string, acc: string[] = []): string[] {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return acc
+  }
+  const exact = `${sessionId}.jsonl`
+  const stampedSuffix = `_${sessionId}.jsonl`
+  for (const e of entries) {
+    const p = path.join(dir, e.name)
+    if (e.isDirectory()) findOmpSessionFiles(p, sessionId, acc)
+    else if (e.isFile() && (e.name === exact || e.name.endsWith(stampedSuffix))) acc.push(p)
+  }
+  return acc
+}
+
+/** omp 会话日志：<agentDir>/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl（精确按 sessionId 匹配） */
+export function locateOmpTranscript(opts: {
+  agentDir: string
+  sessionId: string | null
+  excludePaths?: ReadonlySet<string>
+}): string | null {
+  if (!opts.sessionId) return null
+  if (!isSafeSessionId(opts.sessionId)) return null
+  const root = path.join(opts.agentDir, 'sessions')
+  return findNewestJsonl(findOmpSessionFiles(root, opts.sessionId), 0, opts.excludePaths)
+}

@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import { AGENT_PACKAGES } from '../../shared/defaults'
+import { AGENT_KINDS, AGENT_META, AGENT_PACKAGES, isAgentKind } from '../../shared/defaults'
 import type { AgentKind, VersionInfo } from '../../shared/types'
 import { baseEnvObject } from '../sessions/launchTypes'
 import { buildSpawnSpec } from '../sessions/sessionManager'
@@ -22,7 +22,7 @@ export interface VersionDeps {
   now?: () => number
 }
 
-export const AGENTS: AgentKind[] = ['claude', 'codex']
+export const AGENTS: AgentKind[] = [...AGENT_KINDS]
 
 const STREAM_TIMEOUT_MS = 10 * 60_000
 const MAX_STREAM_OUTPUT = 256 * 1024
@@ -31,7 +31,7 @@ const MAX_ERROR_DETAIL = 1024
 const MAX_UPGRADE_ERROR = 2000
 
 function isAgent(value: unknown): value is AgentKind {
-  return typeof value === 'string' && (AGENTS as string[]).includes(value)
+  return isAgentKind(value)
 }
 
 function packageNameOf(agent: AgentKind): string {
@@ -411,8 +411,8 @@ export class VersionManager {
   private cache: Partial<Record<AgentKind, VersionInfo>> = {}
   private upgrading = new Set<AgentKind>()
   private activeUpgrades = new Map<AgentKind, AbortController>()
-  private epoch: Record<AgentKind, number> = { claude: 0, codex: 0 }
-  private checkSeq: Record<AgentKind, number> = { claude: 0, codex: 0 }
+  private epoch: Record<AgentKind, number> = { claude: 0, codex: 0, opencode: 0, pi: 0 }
+  private checkSeq: Record<AgentKind, number> = { claude: 0, codex: 0, opencode: 0, pi: 0 }
 
   constructor(private deps: VersionDeps = defaultVersionDeps()) {}
 
@@ -427,7 +427,7 @@ export class VersionManager {
   async getLocal(agent: AgentKind): Promise<string | null> {
     if (!isAgent(agent)) return null
     try {
-      const r = await this.deps.exec(agent, ['--version'], 10_000)
+      const r = await this.deps.exec(AGENT_META[agent].command, ['--version'], 10_000)
       return parseLocalVersion(r.stdout, r.stderr)
     } catch {
       return null

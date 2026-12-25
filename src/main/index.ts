@@ -108,6 +108,7 @@ if (!gotLock) {
         hookReporterPath: paths.hookReporterPath,
         pricingFallbackPath: paths.pricingFallbackPath,
         ccSwitchDir: paths.ccSwitchDir,
+        homeDir: paths.homeDir,
         hookUrl: hookServer.url,
         hookToken: hookServer.token,
         notifier,

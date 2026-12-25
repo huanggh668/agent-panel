@@ -467,6 +467,10 @@ export function setDefaultProvider(opts: SetDefaultOptions): {
   const now = opts.now ?? Date.now()
   const agent = opts.agent
 
+  if (agent === 'opencode' || agent === 'pi') {
+    return { ok: false, error: 'OpenCode / Pi 暂不支持在面板中设为默认，请在 cc-switch 中切换' }
+  }
+
   const busy = opts.assertNotRunning?.()
   if (busy) return { ok: false, error: busy }
 

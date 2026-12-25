@@ -11,6 +11,13 @@ import {
 } from '../../src/main/sessions/hooksSettings'
 import { buildClaudeLaunch } from '../../src/main/sessions/claudeLaunch'
 import { buildCodexHome, buildCodexLaunch } from '../../src/main/sessions/codexLaunch'
+import {
+  buildOmpLaunch,
+  ompModelRef,
+  ompProviderKey,
+  writeOmpHome
+} from '../../src/main/sessions/ompLaunch'
+import { buildOpenCodeConfig, buildOpenCodeLaunch } from '../../src/main/sessions/opencodeLaunch'
 import type { ProviderInfo } from '../../src/shared/types'
 
 const dirs: string[] = []
@@ -307,6 +314,235 @@ describe('codexLaunch', () => {
       baseEnv: {}, panelEnv: {}
     })
     expect(spec.args).toEqual(['-m', 'deepseek-flash', '--', '- hello'])
+  })
+})
+
+const piProvider: ProviderInfo = {
+  id: 'p1', appType: 'pi', name: 'demo-pi',
+  settingsConfig: {
+    name: 'pi-demo',
+    baseUrl: 'https://pi.example/v1',
+    api: 'openai-completions',
+    apiKey: 'dummy-key',
+    models: [{ id: 'm1', name: 'Model One', reasoning: true }, { id: 'm2', name: 'Model Two' }]
+  },
+  category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: false, endpoints: [], models: ['m1', 'm2']
+}
+
+const opencodeProvider: ProviderInfo = {
+  id: 'o1', appType: 'opencode', name: 'demo-opencode',
+  settingsConfig: {
+    config: JSON.stringify({
+      provider: {
+        acme: {
+          npm: '@ai-sdk/openai-compatible',
+          options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' },
+          models: { 'gpt-x': { name: 'GPT X' } }
+        }
+      }
+    }),
+    model: 'acme/gpt-x'
+  },
+  category: null, websiteUrl: null, notes: null, costMultiplier: 1, isCurrent: false, endpoints: [], models: []
+}
+
+describe('ompLaunch', () => {
+  it('derives provider key from settingsConfig.name with id fallback', () => {
+    expect(ompProviderKey(piProvider)).toBe('pi-demo')
+    expect(ompProviderKey({ ...piProvider, settingsConfig: { name: '   ' } })).toBe('p1')
+    expect(ompProviderKey({ ...piProvider, settingsConfig: {} })).toBe('p1')
+  })
+
+  it('builds model refs with provider key prefix', () => {
+    expect(ompModelRef(piProvider, 'm2')).toBe('pi-demo/m2')
+    expect(ompModelRef(piProvider, ' pi-demo/m2 ')).toBe('pi-demo/m2')
+    expect(ompModelRef(piProvider, null)).toBe('pi-demo/m1')
+    expect(ompModelRef(piProvider, '   ')).toBe('pi-demo/m1')
+    const fromCfg: ProviderInfo = {
+      ...piProvider,
+      settingsConfig: { name: 'cfg', models: [{ id: 'cfg-model' }] },
+      models: []
+    }
+    expect(ompModelRef(fromCfg, null)).toBe('cfg/cfg-model')
+    const noModels: ProviderInfo = {
+      ...piProvider,
+      settingsConfig: { name: 'empty', models: [] },
+      models: []
+    }
+    expect(ompModelRef(noModels, null)).toBeNull()
+  })
+
+  it('writes isolated omp home models.json and minimal config.yml, overwriting stale content', () => {
+    const home = path.join(tmp(), 'omp-home')
+    writeOmpHome(home, piProvider)
+    const models = JSON.parse(fs.readFileSync(path.join(home, 'models.json'), 'utf8'))
+    expect(models).toEqual({
+      providers: {
+        'pi-demo': {
+          name: 'pi-demo',
+          baseUrl: 'https://pi.example/v1',
+          api: 'openai-completions',
+          apiKey: 'dummy-key',
+          models: piProvider.settingsConfig.models
+        }
+      }
+    })
+    expect(fs.readFileSync(path.join(home, 'config.yml'), 'utf8')).toBe('skills:\n  enableClaudeUser: true\n')
+
+    fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({ providers: { old: { apiKey: 'old-secret' } } }))
+    writeOmpHome(home, piProvider)
+    const rewritten = fs.readFileSync(path.join(home, 'models.json'), 'utf8')
+    expect(rewritten).not.toContain('old-secret')
+    expect(rewritten).not.toContain('old')
+  })
+
+  it('keeps an explicit providers map as-is when writing omp home', () => {
+    const home = path.join(tmp(), 'omp-home')
+    const providers = {
+      acme: { name: 'Acme', baseUrl: 'https://acme.example/v1', apiKey: 'dummy-key', models: [{ id: 'a1' }] }
+    }
+    writeOmpHome(home, { ...piProvider, settingsConfig: { providers } })
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'models.json'), 'utf8'))).toEqual({ providers })
+    expect(fs.readFileSync(path.join(home, 'config.yml'), 'utf8')).toBe('skills:\n  enableClaudeUser: true\n')
+  })
+
+  it('builds a new omp session with model, session dir, session id and prompt', () => {
+    const home = path.join(tmp(), 'omp-home')
+    const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', EMPTY: undefined }
+    const spec = buildOmpLaunch({
+      provider: piProvider, model: null, prompt: '修复 bug', ompHome: home,
+      baseEnv, panelEnv: { AGENT_PANEL_TASK_ID: 't1' }, sessionId: 'uuid-1'
+    })
+    expect(spec.command).toBe('omp')
+    expect(spec.args).toEqual([
+      '--model', 'pi-demo/m1',
+      '--session-dir', path.join(home, 'sessions'),
+      '--session-id', 'uuid-1',
+      '修复 bug'
+    ])
+    expect(spec.env.PI_CODING_AGENT_DIR).toBe(home)
+    expect(spec.env.PATH).toBe('C:\\bin')
+    expect(spec.env.AGENT_PANEL_TASK_ID).toBe('t1')
+    expect(spec.env).not.toHaveProperty('EMPTY')
+    expect(spec.codexHome).toBe(home)
+    expect(baseEnv).toEqual({ PATH: 'C:\\bin', EMPTY: undefined })
+  })
+
+  it('resumes an omp session and passes prompt without --', () => {
+    const home = path.join(tmp(), 'omp-home')
+    const spec = buildOmpLaunch({
+      provider: piProvider, model: 'm2', prompt: '继续', ompHome: home,
+      baseEnv: {}, panelEnv: {}, resumeSessionId: 'uuid-1', sessionId: 'should-be-ignored'
+    })
+    expect(spec.args).toEqual([
+      '--model', 'pi-demo/m2',
+      '--session-dir', path.join(home, 'sessions'),
+      '--resume', 'uuid-1',
+      '继续'
+    ])
+  })
+
+  it('keeps inherited PI_CODING_AGENT_DIR when ompHome is null and omits --session-dir', () => {
+    const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', PI_CODING_AGENT_DIR: 'C:\\existing-omp' }
+    const spec = buildOmpLaunch({
+      provider: null, model: null, prompt: 'hello', ompHome: null,
+      baseEnv, panelEnv: { AGENT_PANEL_TASK_ID: 't1' }, sessionId: 'uuid-1'
+    })
+    expect(spec.env.PI_CODING_AGENT_DIR).toBe('C:\\existing-omp')
+    expect(spec.codexHome).toBeNull()
+    expect(spec.args).toEqual(['--session-id', 'uuid-1', 'hello'])
+
+    const plain = buildOmpLaunch({
+      provider: null, model: null, prompt: 'hello', ompHome: null,
+      baseEnv: { PATH: 'C:\\bin' }, panelEnv: {}
+    })
+    expect(plain.env).not.toHaveProperty('PI_CODING_AGENT_DIR')
+    expect(plain.args).toEqual(['hello'])
+  })
+
+  it('prefixes a space for dash-leading prompts and omits whitespace-only prompts', () => {
+    const dash = buildOmpLaunch({
+      provider: piProvider, model: null, prompt: '- hello', ompHome: null,
+      baseEnv: {}, panelEnv: {}, sessionId: 'uuid-1'
+    })
+    expect(dash.args).toEqual(['--model', 'pi-demo/m1', '--session-id', 'uuid-1', ' - hello'])
+    expect(dash.args).not.toContain('--')
+
+    for (const prompt of ['', '  \n\t ']) {
+      const empty = buildOmpLaunch({
+        provider: piProvider, model: null, prompt, ompHome: null,
+        baseEnv: {}, panelEnv: {}, sessionId: 'uuid-1'
+      })
+      expect(empty.args, JSON.stringify(prompt)).toEqual(['--model', 'pi-demo/m1', '--session-id', 'uuid-1'])
+    }
+  })
+})
+
+describe('opencodeLaunch', () => {
+  it('builds inline config from JSON config string and appends model', () => {
+    const cfg = buildOpenCodeConfig(opencodeProvider)
+    expect(cfg).toEqual({
+      provider: {
+        acme: {
+          npm: '@ai-sdk/openai-compatible',
+          options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' },
+          models: { 'gpt-x': { name: 'GPT X' } }
+        }
+      },
+      model: 'acme/gpt-x'
+    })
+  })
+
+  it('accepts config objects, provider maps and preserves existing model', () => {
+    const direct = buildOpenCodeConfig({
+      ...opencodeProvider,
+      settingsConfig: { config: { provider: { p: { options: { baseURL: 'https://x' } } }, model: 'inside' }, model: 'outside' }
+    })
+    expect(direct).toEqual({ provider: { p: { options: { baseURL: 'https://x' } } }, model: 'inside' })
+
+    const fromProvider = buildOpenCodeConfig({
+      ...opencodeProvider,
+      settingsConfig: { provider: { p: { npm: 'x', options: { apiKey: 'dummy-key' } } }, model: ' p/m ' }
+    })
+    expect(fromProvider).toEqual({ provider: { p: { npm: 'x', options: { apiKey: 'dummy-key' } } }, model: 'p/m' })
+  })
+
+  it('returns null when there is no usable config', () => {
+    expect(buildOpenCodeConfig(null)).toBeNull()
+    expect(buildOpenCodeConfig({ ...opencodeProvider, settingsConfig: {} })).toBeNull()
+    expect(buildOpenCodeConfig({ ...opencodeProvider, settingsConfig: { config: '{not json' } })).toBeNull()
+    expect(buildOpenCodeConfig({ ...opencodeProvider, settingsConfig: { config: '[]' } })).toBeNull()
+    expect(buildOpenCodeConfig({ ...opencodeProvider, settingsConfig: { model: 'only-model' } })).toBeNull()
+  })
+
+  it('injects OPENCODE_CONFIG_CONTENT and builds args', () => {
+    const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', EMPTY: undefined }
+    const spec = buildOpenCodeLaunch({
+      provider: opencodeProvider, model: ' acme/gpt-x ', prompt: 'hello', baseEnv,
+      panelEnv: { AGENT_PANEL_TASK_ID: 't1' }, resumeSessionId: 'sid-1'
+    })
+    expect(spec.command).toBe('opencode')
+    expect(spec.args).toEqual(['-s', 'sid-1', '-m', 'acme/gpt-x', '--prompt', 'hello'])
+    expect(JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT)).toEqual(buildOpenCodeConfig(opencodeProvider))
+    expect(spec.env.PATH).toBe('C:\\bin')
+    expect(spec.env.AGENT_PANEL_TASK_ID).toBe('t1')
+    expect(spec.env).not.toHaveProperty('EMPTY')
+    expect(spec.codexHome).toBeNull()
+    expect(baseEnv).toEqual({ PATH: 'C:\\bin', EMPTY: undefined })
+  })
+
+  it('omits config env without provider and skips empty model/prompt', () => {
+    const spec = buildOpenCodeLaunch({
+      provider: null, model: '  ', prompt: ' \n ', baseEnv: { PATH: 'C:\\bin' }, panelEnv: {}
+    })
+    expect(spec.env).not.toHaveProperty('OPENCODE_CONFIG_CONTENT')
+    expect(spec.args).toEqual([])
+
+    const withModel = buildOpenCodeLaunch({
+      provider: { ...opencodeProvider, settingsConfig: {} }, model: 'm', prompt: 'p', baseEnv: {}, panelEnv: {}
+    })
+    expect(withModel.env).not.toHaveProperty('OPENCODE_CONFIG_CONTENT')
+    expect(withModel.args).toEqual(['-m', 'm', '--prompt', 'p'])
   })
 })
 

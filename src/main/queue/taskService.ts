@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { DB } from '../db/db'
 import {
@@ -21,11 +23,17 @@ import { SessionManager, defaultPtySpawner, type PtySpawner } from '../sessions/
 import { AlertService, type NotifierHooks } from '../alerts/alertService'
 import { buildClaudeLaunch } from '../sessions/claudeLaunch'
 import { buildCodexHome, buildCodexLaunch } from '../sessions/codexLaunch'
+import { buildOmpLaunch, writeOmpHome } from '../sessions/ompLaunch'
+import { buildOpenCodeLaunch } from '../sessions/opencodeLaunch'
 import { writeClaudeHooksSettings } from '../sessions/hooksSettings'
 import type { LaunchSpec } from '../sessions/launchTypes'
 import { loadProviderSnapshot, redactSnapshot } from '../config/ccSwitch'
 import { computeCost, loadPricing, type ModelPrice } from '../config/pricing'
-import { locateClaudeTranscript, locateCodexTranscript } from '../monitor/transcriptLocator'
+import {
+  locateClaudeTranscript,
+  locateCodexTranscript,
+  locateOmpTranscript
+} from '../monitor/transcriptLocator'
 import { sanitizeSettings } from '../validation'
 import type { PanelEvent } from '../../shared/ipc'
 import type {
@@ -74,6 +82,7 @@ export interface TaskServiceDeps {
   spawnPty?: PtySpawner
   now?: () => number
   commandResolver?: (agent: AgentKind) => string
+  homeDir?: string
 }
 
 export class TaskService {
@@ -336,7 +345,7 @@ export class TaskService {
       // ignore
     }
     const codexHome = task.codexHome
-    if (codexHome && this.isManagedCodexHome(codexHome)) {
+    if (codexHome && this.isManagedAgentHome(task.agent, codexHome)) {
       const shared = listTasks(this.deps.db).some((t) => t.codexHome && this.samePath(t.codexHome, codexHome))
       if (!shared) {
         try {
@@ -471,9 +480,16 @@ export class TaskService {
     return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
   }
 
-  private isManagedCodexHome(codexHome: string): boolean {
-    const root = path.resolve(this.deps.appData, 'codex-homes') + path.sep
-    const resolved = path.resolve(codexHome)
+  private homeDir(): string {
+    return this.deps.homeDir ?? os.homedir()
+  }
+
+  /** 仅允许位于 appData 对应 Agent 托管根目录下的路径；其余 Agent 无托管 home。 */
+  private isManagedAgentHome(agent: AgentKind, home: string): boolean {
+    const sub = agent === 'codex' ? 'codex-homes' : agent === 'pi' ? 'omp-homes' : null
+    if (!sub) return false
+    const root = path.resolve(this.deps.appData, sub) + path.sep
+    const resolved = path.resolve(home)
     return process.platform === 'win32'
       ? resolved.toLowerCase().startsWith(root.toLowerCase())
       : resolved.startsWith(root)
@@ -527,6 +543,7 @@ export class TaskService {
       const resumeSessionId = task.resumeOf ? task.cliSessionId : null
       let spec: LaunchSpec
       let codexHome: string | null = null
+      let cliSessionId: string | null = task.cliSessionId
       if (task.agent === 'claude') {
         let hooksPath: string | null = null
         if (settings.claudeHooksMode === 'flag') {
@@ -542,10 +559,10 @@ export class TaskService {
           panelEnv,
           resumeSessionId
         })
-      } else {
+      } else if (task.agent === 'codex') {
         // 仅接受位于 appData/codex-homes 下的 codexHome；异常值直接忽略并改用任务专属目录
         codexHome =
-          task.codexHome && this.isManagedCodexHome(task.codexHome)
+          task.codexHome && this.isManagedAgentHome('codex', task.codexHome)
             ? path.resolve(task.codexHome)
             : path.resolve(this.deps.appData, 'codex-homes', task.id)
         buildCodexHome(codexHome, provider, this.deps.hookReporterPath)
@@ -558,11 +575,54 @@ export class TaskService {
           panelEnv,
           resumeSessionId
         })
+      } else if (task.agent === 'opencode') {
+        spec = buildOpenCodeLaunch({
+          provider,
+          model: task.model,
+          prompt: task.prompt,
+          baseEnv: process.env,
+          panelEnv,
+          resumeSessionId
+        })
+        codexHome = null
+      } else {
+        // pi：provider 只认 pi 类型；仅允许 appData/omp-homes 下的复用目录
+        const piProvider =
+          this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === 'pi') ?? null
+        const ompHome =
+          task.codexHome && this.isManagedAgentHome('pi', task.codexHome)
+            ? path.resolve(task.codexHome)
+            : piProvider
+              ? path.resolve(this.deps.appData, 'omp-homes', task.id)
+              : null
+        if (ompHome && piProvider) writeOmpHome(ompHome, piProvider)
+        const isResume = !!task.resumeOf
+        cliSessionId = isResume ? task.cliSessionId : randomUUID()
+        if (isResume && !cliSessionId) throw new Error('恢复任务缺少会话 ID')
+        spec = buildOmpLaunch({
+          provider: piProvider,
+          model: task.model,
+          prompt: task.prompt,
+          ompHome,
+          baseEnv: process.env,
+          panelEnv,
+          resumeSessionId: isResume ? cliSessionId : null,
+          sessionId: isResume ? null : cliSessionId
+        })
+        codexHome = ompHome
       }
       if (this.deps.commandResolver) spec = { ...spec, command: this.deps.commandResolver(task.agent) }
       const startedAt = this.clock()
-      updateTask(this.deps.db, task.id, { status: 'running', startedAt, codexHome })
-      const started: Task = { ...task, status: 'running', startedAt, codexHome }
+      const patch: Partial<Task> = { status: 'running', startedAt, codexHome }
+      if (cliSessionId) patch.cliSessionId = cliSessionId
+      updateTask(this.deps.db, task.id, patch)
+      const started: Task = {
+        ...task,
+        status: 'running',
+        startedAt,
+        codexHome,
+        ...(cliSessionId ? { cliSessionId } : {})
+      }
       this.statusSince.set(task.id, startedAt)
       this.monitor.registerTask(started, (exclude) => this.locateTranscript(started, exclude))
       this.sessions.start(task.id, spec, task.workdir)
@@ -605,9 +665,19 @@ export class TaskService {
         excludePaths: exclude
       })
     }
-    return task.codexHome
-      ? locateCodexTranscript({ codexHome: task.codexHome, startedAt: task.startedAt ?? this.clock() })
-      : null
+    if (task.agent === 'codex') {
+      return task.codexHome
+        ? locateCodexTranscript({ codexHome: task.codexHome, startedAt: task.startedAt ?? this.clock() })
+        : null
+    }
+    if (task.agent === 'opencode') return null
+    const agentDir =
+      task.codexHome ?? (process.env.PI_CODING_AGENT_DIR?.trim() || path.join(this.homeDir(), '.omp', 'agent'))
+    return locateOmpTranscript({
+      agentDir,
+      sessionId: live.cliSessionId ?? task.cliSessionId,
+      excludePaths: exclude
+    })
   }
 
   private recomputeCost(taskId: string): void {
@@ -628,6 +698,7 @@ export class TaskService {
   private handleTerminalData(taskId: string, data: string): void {
     // 被删除的任务不再写日志，也不再向渲染层推送终端数据
     if (!getTask(this.deps.db, taskId)) return
+    this.monitor.noteTerminalActivity(taskId)
     try {
       const file = this.logFilePath(taskId)
       const dir = path.dirname(file)

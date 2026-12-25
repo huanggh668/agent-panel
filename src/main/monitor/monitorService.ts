@@ -2,11 +2,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseClaudeLine } from './claudeParser'
 import { parseCodexLine } from './codexParser'
+import { parseOmpLine } from './ompParser'
 import { LogTailer } from './logTailer'
 import type { HookMessage } from './hookServer'
 import { nextStatus, type EngineEvent } from './stateMachine'
 import type { ParsedEvent } from './parsedEvent'
-import type { Task, TaskProgress, TaskStatus, TodoItem, UsageDelta } from '../../shared/types'
+import type { AgentKind, Task, TaskProgress, TaskStatus, TodoItem, UsageDelta } from '../../shared/types'
 
 export interface MonitorCallbacks {
   onStatus(taskId: string, next: TaskStatus): void
@@ -21,7 +22,7 @@ export interface MonitorCallbacks {
 
 interface Runtime {
   taskId: string
-  agent: 'claude' | 'codex'
+  agent: AgentKind
   locate: (exclude?: ReadonlySet<string>) => string | null
   tailer: LogTailer | null
   tailerPath: string | null
@@ -41,6 +42,7 @@ interface Runtime {
   todos: TodoItem[]
   progressUpdatedAt: number
   lastActivityAt: number
+  lastTerminalNoteAt: number
 }
 
 function finiteNonNeg(v: unknown): number {
@@ -119,7 +121,8 @@ export class MonitorService {
       toolCallCount: 0,
       todos: [],
       progressUpdatedAt: now,
-      lastActivityAt: now
+      lastActivityAt: now,
+      lastTerminalNoteAt: 0
     })
   }
 
@@ -139,6 +142,23 @@ export class MonitorService {
   setStatus(taskId: string, status: TaskStatus): void {
     const rt = this.runtimes.get(taskId)
     if (rt) rt.status = status
+  }
+
+  /**
+   * opencode 没有 transcript 监控，终端输出作为活动信号（1 秒节流）。
+   * 其它 Agent 仍以 transcript/hook 为活动信号，避免 TUI 动画抑制 stuck 告警。
+   */
+  noteTerminalActivity(taskId: string): void {
+    const rt = this.runtimes.get(taskId)
+    if (!rt || rt.agent !== 'opencode') return
+    const now = this.clock()
+    if (now - rt.lastTerminalNoteAt < 1000) return
+    rt.lastTerminalNoteAt = now
+    try {
+      this.touch(rt)
+    } catch (err) {
+      console.error('[monitor] activity callback failed', rt.taskId, err)
+    }
   }
 
   handleHook(msg: HookMessage): void {
@@ -182,6 +202,8 @@ export class MonitorService {
    */
   poll(): void {
     for (const rt of this.runtimes.values()) {
+      // opencode 无 transcript 监控，仅依赖终端输出活动与进程退出
+      if (rt.agent === 'opencode') continue
       try {
         const onError = (err: unknown) => console.error('[monitor] line handler error', err)
         if (!rt.tailer) {
@@ -258,9 +280,15 @@ export class MonitorService {
   }
 
   private onLine(rt: Runtime, line: string): void {
+    if (rt.agent === 'opencode') return
     let events: ParsedEvent[]
     try {
-      events = rt.agent === 'claude' ? parseClaudeLine(line) : parseCodexLine(line)
+      events =
+        rt.agent === 'claude'
+          ? parseClaudeLine(line)
+          : rt.agent === 'codex'
+            ? parseCodexLine(line)
+            : parseOmpLine(line)
     } catch (err) {
       console.error('[monitor] parse line failed', rt.taskId, err)
       return
@@ -355,7 +383,7 @@ export class MonitorService {
         return
       case 'assistant_final':
         if (rt.lastPromptAt > 0 && e.ts < rt.lastPromptAt) return
-        if (rt.agent === 'claude') this.applyEngine(rt, { kind: 'turn_end' })
+        if (rt.agent === 'claude' || rt.agent === 'pi') this.applyEngine(rt, { kind: 'turn_end' })
         return
       case 'turn_end':
         if (rt.lastPromptAt > 0 && e.ts < rt.lastPromptAt) return

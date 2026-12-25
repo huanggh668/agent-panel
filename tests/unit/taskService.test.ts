@@ -1,15 +1,17 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import Database from 'better-sqlite3'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TaskService } from '../../src/main/queue/taskService'
 import type { PtyLike, PtySpawner } from '../../src/main/sessions/sessionManager'
 import { openDb } from '../../src/main/db/db'
 import { createTask, getTask, listEvents, updateTask } from '../../src/main/db/taskRepo'
+import { getUsage } from '../../src/main/db/usageRepo'
 import { listAlerts } from '../../src/main/db/alertRepo'
 import { saveAppSettings } from '../../src/main/db/settingsRepo'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
-import type { Alert } from '../../src/shared/types'
+import type { Alert, Task } from '../../src/shared/types'
 import type { PanelEvent } from '../../src/shared/ipc'
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024
@@ -39,6 +41,52 @@ interface MakeSvcOptions {
   syncExitOnKill?: boolean
   /** pty.onExit 注册回调后抛错，模拟 spawn 成功但 SessionManager.start 回调注册阶段失败 */
   failOnExitRegister?: (attempt: number) => boolean
+  ccSwitchDir?: string
+  homeDir?: string
+}
+
+interface CcProviderRow {
+  id: string
+  appType: string
+  name: string
+  config: unknown
+}
+
+function makeCcSwitchDir(rows: CcProviderRow[]): string {
+  const ccDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-cc-'))
+  dirs.push(ccDir)
+  const db = new Database(path.join(ccDir, 'cc-switch.db'))
+  try {
+    db.exec(`CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, website_url TEXT, category TEXT, notes TEXT, cost_multiplier TEXT, is_current INTEGER);
+             CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)`)
+    for (const row of rows) {
+      db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+        row.id, row.appType, row.name, JSON.stringify(row.config), null, null, null, '1', 0
+      )
+    }
+  } finally {
+    db.close()
+  }
+  fs.writeFileSync(
+    path.join(ccDir, 'settings.json'),
+    JSON.stringify({ currentProviderPi: 'p1', currentProviderOpenCode: 'o1' })
+  )
+  return ccDir
+}
+
+function piProviderRow(): CcProviderRow {
+  return {
+    id: 'p1',
+    appType: 'pi',
+    name: 'demo-pi',
+    config: {
+      name: 'pi-demo',
+      baseUrl: 'https://pi.example/v1',
+      api: 'openai-completions',
+      apiKey: 'dummy-key',
+      models: [{ id: 'm1', name: 'M1' }, { id: 'm2', name: 'M2' }]
+    }
+  }
 }
 
 function makeSvc(options: MakeSvcOptions = {}) {
@@ -90,7 +138,8 @@ function makeSvc(options: MakeSvcOptions = {}) {
     appData: dir,
     hookReporterPath: 'C:\\app\\hook-reporter.cjs',
     pricingFallbackPath: path.join(dir, 'none-pricing.json'),
-    ccSwitchDir: path.join(dir, 'no-ccswitch'),
+    ccSwitchDir: options.ccSwitchDir ?? path.join(dir, 'no-ccswitch'),
+    homeDir: options.homeDir ?? path.join(dir, 'home'),
     hookUrl: 'http://127.0.0.1:1/hook',
     hookToken: 'tok',
     notifier: {
@@ -654,6 +703,224 @@ describe('TaskService', () => {
     expect(spawned).toHaveLength(1)
     expect(spawned[0].args.at(-1)).toBe('q')
     expect(getTask(db, t.id)?.status).toBe('running')
+  })
+
+  it('pi 新任务：启动 omp、写入隔离目录并持久化 cliSessionId/codexHome', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const { svc, db, dir, spawned } = makeSvc({ ccSwitchDir })
+    const saved = process.env.PI_CODING_AGENT_DIR
+    delete process.env.PI_CODING_AGENT_DIR
+    try {
+      const [t] = svc.createTasks([input('pi task', { agent: 'pi', providerId: 'p1' })])
+      expect(spawned).toHaveLength(1)
+      expect(spawned[0].file).toBe('omp')
+      const args = spawned[0].args
+      expect(args[args.indexOf('--model') + 1]).toBe('pi-demo/m1')
+      expect(args).toContain('--session-id')
+      expect(args).toContain('--session-dir')
+      expect(args.at(-1)).toBe('pi task')
+
+      const persisted = getTask(db, t.id)!
+      expect(persisted.status).toBe('running')
+      expect(persisted.cliSessionId).toBeTruthy()
+      expect(args[args.indexOf('--session-id') + 1]).toBe(persisted.cliSessionId)
+      expect(persisted.codexHome).toBe(path.resolve(dir, 'omp-homes', t.id))
+      expect(spawned[0].opts.env.PI_CODING_AGENT_DIR).toBe(persisted.codexHome)
+      expect(args[args.indexOf('--session-dir') + 1]).toBe(path.join(persisted.codexHome!, 'sessions'))
+
+      const models = JSON.parse(fs.readFileSync(path.join(persisted.codexHome!, 'models.json'), 'utf8'))
+      expect(models.providers['pi-demo']).toMatchObject({
+        name: 'pi-demo',
+        baseUrl: 'https://pi.example/v1',
+        api: 'openai-completions',
+        apiKey: 'dummy-key'
+      })
+      expect(models.providers['pi-demo'].models).toEqual([
+        { id: 'm1', name: 'M1' },
+        { id: 'm2', name: 'M2' }
+      ])
+      expect(fs.readFileSync(path.join(persisted.codexHome!, 'config.yml'), 'utf8')).toBe(
+        'skills:\n  enableClaudeUser: true\n'
+      )
+    } finally {
+      if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
+      else process.env.PI_CODING_AGENT_DIR = saved
+    }
+  })
+
+  it('pi 无 provider：不设 PI 环境变量，日志从注入 homeDir 的 .omp/agent 定位', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
+    dirs.push(homeDir)
+    const saved = process.env.PI_CODING_AGENT_DIR
+    delete process.env.PI_CODING_AGENT_DIR
+    try {
+      const { svc, db, spawned } = makeSvc({ homeDir })
+      const [t] = svc.createTasks([input('pi default', { agent: 'pi', providerId: '' })])
+      expect(spawned).toHaveLength(1)
+      expect(spawned[0].file).toBe('omp')
+      expect(spawned[0].opts.env).not.toHaveProperty('PI_CODING_AGENT_DIR')
+      expect(spawned[0].args).not.toContain('--model')
+      expect(spawned[0].args).not.toContain('--session-dir')
+      expect(spawned[0].args).toContain('--session-id')
+
+      const persisted = getTask(db, t.id)!
+      expect(persisted.codexHome).toBeNull()
+      expect(persisted.cliSessionId).toBeTruthy()
+      expect(spawned[0].args[spawned[0].args.indexOf('--session-id') + 1]).toBe(persisted.cliSessionId)
+
+      const ts = '2026-12-25T10:00:00.000Z'
+      const dir = path.join(homeDir, '.omp', 'agent', 'sessions', 'C--Projects-demo')
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(
+        path.join(dir, `2026-12-25T10-00-00_${persisted.cliSessionId}.jsonl`),
+        [
+          JSON.stringify({ type: 'session', id: persisted.cliSessionId, cwd: 'C:\\Projects\\demo', timestamp: ts }),
+          JSON.stringify({ type: 'message', id: 'u1', timestamp: ts, message: { role: 'user', content: 'hi' } }),
+          JSON.stringify({
+            type: 'message',
+            id: 'a1',
+            timestamp: ts,
+            message: {
+              role: 'assistant',
+              model: 'pi-demo/m1',
+              stop: 'stop',
+              usage: { input: 42, output: 7 },
+              content: []
+            }
+          })
+        ].join('\n') + '\n'
+      )
+      svc.poll()
+      expect(getUsage(db, t.id)).toMatchObject({ inputTokens: 42, outputTokens: 7 })
+      expect(getTask(db, t.id)?.status).toBe('idle')
+    } finally {
+      if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
+      else process.env.PI_CODING_AGENT_DIR = saved
+    }
+  })
+
+  it('pi 恢复任务：复用原 cliSessionId 与 omp home，传入 --resume', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const { svc, db, spawned } = makeSvc({ ccSwitchDir })
+    const [orig] = svc.createTasks([input('pi orig', { agent: 'pi', providerId: 'p1' })])
+    const origTask = getTask(db, orig.id)!
+    const origHome = origTask.codexHome!
+    const origSid = origTask.cliSessionId!
+    spawned[0].emitExit(0)
+
+    const child = svc.resumeTask(orig.id, '继续')
+    expect(child).not.toBeNull()
+    expect(getTask(db, child!.id)?.codexHome).toBe(origHome)
+    expect(getTask(db, child!.id)?.cliSessionId).toBe(origSid)
+    expect(spawned).toHaveLength(2)
+    const args = spawned[1].args
+    expect(spawned[1].file).toBe('omp')
+    expect(args[args.indexOf('--resume') + 1]).toBe(origSid)
+    expect(args).not.toContain('--session-id')
+    expect(args.at(-1)).toBe('继续')
+    expect(spawned[1].opts.env.PI_CODING_AGENT_DIR).toBe(origHome)
+  })
+
+  it('pi 恢复时 provider 已不存在：复用原目录且跳过 models 重写', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const { svc, db, spawned } = makeSvc({ ccSwitchDir })
+    const [orig] = svc.createTasks([input('pi orig', { agent: 'pi', providerId: 'p1' })])
+    const origHome = getTask(db, orig.id)!.codexHome!
+    fs.writeFileSync(path.join(origHome, 'models.json'), '{"keep":true}')
+    spawned[0].emitExit(0)
+    updateTask(db, orig.id, { providerId: 'gone' })
+
+    const child = svc.resumeTask(orig.id, '继续')
+    expect(child).not.toBeNull()
+    expect(spawned).toHaveLength(2)
+    expect(fs.readFileSync(path.join(origHome, 'models.json'), 'utf8')).toBe('{"keep":true}')
+    expect(spawned[1].opts.env.PI_CODING_AGENT_DIR).toBe(origHome)
+    expect(spawned[1].args).not.toContain('--model')
+  })
+
+  it('opencode 新任务：命令 opencode、参数含 --prompt、不写 cliSessionId 且无 transcript', () => {
+    const { svc, db, spawned } = makeSvc()
+    const [t] = svc.createTasks([input('oc task', { agent: 'opencode', providerId: '' })])
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].file).toBe('opencode')
+    expect(spawned[0].args).toEqual(['--prompt', 'oc task'])
+    expect(spawned[0].opts.env).not.toHaveProperty('OPENCODE_CONFIG_CONTENT')
+    const persisted = getTask(db, t.id)!
+    expect(persisted.providerId).toBeNull()
+    expect(persisted.cliSessionId).toBeNull()
+    expect(persisted.codexHome).toBeNull()
+    const locate = (svc as unknown as { locateTranscript(task: Task): string | null }).locateTranscript.bind(svc)
+    expect(locate(persisted)).toBeNull()
+  })
+
+  it('opencode 带 provider 时注入 OPENCODE_CONFIG_CONTENT 与模型参数', () => {
+    const ccSwitchDir = makeCcSwitchDir([
+      {
+        id: 'o1',
+        appType: 'opencode',
+        name: 'demo-oc',
+        config: {
+          config: JSON.stringify({
+            provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' } } }
+          }),
+          model: 'acme/m1'
+        }
+      }
+    ])
+    const { svc, spawned } = makeSvc({ ccSwitchDir })
+    svc.createTasks([input('oc with provider', { agent: 'opencode', providerId: 'o1', model: 'acme/m1' })])
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].file).toBe('opencode')
+    expect(spawned[0].args).toEqual(['-m', 'acme/m1', '--prompt', 'oc with provider'])
+    expect(JSON.parse(spawned[0].opts.env.OPENCODE_CONFIG_CONTENT)).toEqual({
+      provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' } } },
+      model: 'acme/m1'
+    })
+  })
+
+  it('pi 忽略越界 codexHome 并生成任务专属 omp-homes 目录', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const { svc, db, dir, spawned } = makeSvc({ ccSwitchDir })
+    saveAppSettings(db, { ...DEFAULT_SETTINGS, maxConcurrent: 0 })
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'omp-outside-'))
+    dirs.push(outside)
+    const marker = path.join(outside, 'keep.txt')
+    fs.writeFileSync(marker, 'outside')
+
+    const [t1] = svc.createTasks([input('pi evil', { agent: 'pi', providerId: 'p1' })])
+    updateTask(db, t1.id, { codexHome: outside })
+    svc.deleteTask(t1.id)
+    expect(fs.existsSync(marker)).toBe(true)
+
+    const [t2] = svc.createTasks([input('pi evil 2', { agent: 'pi', providerId: 'p1' })])
+    updateTask(db, t2.id, { codexHome: outside })
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    expect(spawned).toHaveLength(1)
+    expect(path.resolve(spawned[0].opts.env.PI_CODING_AGENT_DIR)).toBe(
+      path.resolve(dir, 'omp-homes', t2.id)
+    )
+    expect(fs.existsSync(marker)).toBe(true)
+  })
+
+  it('pi 恢复任务共享 omp-homes，删除子任务保留直到最后一个删除', () => {
+    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
+    const { svc, db, spawned } = makeSvc({ ccSwitchDir })
+    const [orig] = svc.createTasks([input('pi orig', { agent: 'pi', providerId: 'p1' })])
+    const origHome = getTask(db, orig.id)!.codexHome!
+    const marker = path.join(origHome, 'models.json')
+    expect(fs.existsSync(marker)).toBe(true)
+    spawned[0].emitExit(0)
+
+    const child = svc.resumeTask(orig.id, '继续')
+    expect(child).not.toBeNull()
+    expect(getTask(db, child!.id)?.codexHome).toBe(origHome)
+    expect(spawned).toHaveLength(2)
+
+    svc.deleteTask(child!.id)
+    expect(fs.existsSync(origHome)).toBe(true)
+    expect(fs.existsSync(marker)).toBe(true)
+    svc.deleteTask(orig.id)
+    expect(fs.existsSync(origHome)).toBe(false)
   })
 
   it('getTerminalHistory rejects unknown/illegal task ids and logFilePath guards traversal', () => {

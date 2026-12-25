@@ -68,7 +68,12 @@ function missingDir(): string {
   return path.join(os.tmpdir(), `ccswitch-missing-${Date.now()}-${Math.random().toString(36).slice(2)}`)
 }
 
-const EMPTY_SNAPSHOT = { fetchedAt: 0, fromCache: true, providers: [], defaults: { claude: null, codex: null } }
+const EMPTY_SNAPSHOT = {
+  fetchedAt: 0,
+  fromCache: true,
+  providers: [],
+  defaults: { claude: null, codex: null, opencode: null, pi: null }
+}
 
 afterEach(() => {
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true })
@@ -86,7 +91,7 @@ describe('ccSwitch', () => {
     expect(c.endpoints).toEqual(['https://ai.example.com'])
     expect(c.models).toEqual(['deepseek-v4-flash[1M]'])
     expect(snap.providers.find((p) => p.id === 'x1')!.models).toEqual(['deepseek-flash', 'gpt-5'])
-    expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
+    expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1', opencode: null, pi: null })
   })
 
   it('falls back to cached snapshot when db is unavailable', () => {
@@ -124,6 +129,96 @@ describe('ccSwitch', () => {
     expect(extractModels('claude', { env: 'nope' })).toEqual([])
   })
 
+  it('extracts models for pi and opencode providers', () => {
+    expect(
+      extractModels('pi', {
+        models: [{ id: 'pi-a', name: 'Pi A' }, { id: 'pi-b' }, 'pi-c', { name: 'pi-by-name' }, null, {}]
+      })
+    ).toEqual(['pi-a', 'pi-b', 'pi-c', 'pi-by-name'])
+    expect(
+      extractModels('pi', {
+        providers: {
+          acme: { models: [{ id: 'acme-1' }, 'acme-2'] },
+          other: { models: [{ id: 'other-1' }] }
+        }
+      })
+    ).toEqual(['acme-1', 'acme-2', 'other-1'])
+
+    const cfgJson = JSON.stringify({
+      provider: {
+        acme: {
+          models: { 'gpt-a': { name: 'A' }, 'gpt-b': {} }
+        },
+        beta: {
+          models: [{ id: 'beta-a' }, { name: 'beta-b' }, 'beta-c']
+        }
+      },
+      model: 'acme/gpt-a'
+    })
+    expect(extractModels('opencode', { config: cfgJson })).toEqual([
+      'gpt-a', 'gpt-b', 'beta-a', 'beta-b', 'beta-c', 'acme/gpt-a'
+    ])
+    expect(
+      extractModels('opencode', {
+        config: { provider: { p: { models: ['m-array'] } }, models: { 'top-key': {} } },
+        model: 'p/m-array'
+      })
+    ).toEqual(['m-array', 'top-key', 'p/m-array'])
+    expect(
+      extractModels('opencode', {
+        provider: { direct: { models: { 'direct-model': {} } } },
+        models: [{ id: 'direct-array' }],
+        model: 'direct/direct-model'
+      })
+    ).toEqual(['direct-model', 'direct-array', 'direct/direct-model'])
+    expect(extractModels('opencode', { config: '{not json', models: [], model: '  ' })).toEqual([])
+  })
+
+  it('reads opencode/pi providers and their settings default keys with is_current fallback', () => {
+    const dir = makeCcsDir({
+      settings: { currentProviderOpenCode: 'o1', currentProviderPi: 'p1' },
+      setup(db) {
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+          'p1', 'pi', 'demo-pi',
+          JSON.stringify({ name: 'demo-pi', baseUrl: 'https://pi.example/v1', api: 'openai', apiKey: 'dummy-pi-key', models: [{ id: 'pm1' }, { id: 'pm2' }] }),
+          null, null, null, '1', 0
+        )
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+          'o1', 'opencode', 'demo-opencode',
+          JSON.stringify({ config: JSON.stringify({ provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-oc-key' }, models: { 'oc-m1': {} } } } }), model: 'acme/oc-m1' }),
+          null, null, null, '1', 0
+        )
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+          'p2', 'pi', 'other-pi', JSON.stringify({ name: 'other-pi', models: [{ id: 'p2m' }] }), null, null, null, '1', 1
+        )
+      }
+    })
+    const snap = readProviderSnapshot(dir, 1)
+    expect(snap.providers.map((p) => p.id).sort()).toEqual(['c1', 'o1', 'p1', 'p2', 'x1'])
+    expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1', opencode: 'o1', pi: 'p1' })
+    const p1 = snap.providers.find((p) => p.id === 'p1')!
+    expect(p1.appType).toBe('pi')
+    expect(p1.models).toEqual(['pm1', 'pm2'])
+    expect(p1.isCurrent).toBe(true)
+    const o1 = snap.providers.find((p) => p.id === 'o1')!
+    expect(o1.appType).toBe('opencode')
+    expect(o1.models).toEqual(['oc-m1', 'acme/oc-m1'])
+    expect(o1.isCurrent).toBe(true)
+    expect(snap.providers.find((p) => p.id === 'p2')!.isCurrent).toBe(false)
+
+    // 缺失 settings 键时回退 is_current
+    const fallbackDir = makeCcsDir({
+      settings: { currentProviderOpenCode: 'ghost', currentProviderPi: 'ghost-pi' },
+      setup(db) {
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('p1', 'pi', 'demo-pi', '{}', null, null, null, '1', 1)
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('o1', 'opencode', 'demo-oc', '{}', null, null, null, '1', 1)
+      }
+    })
+    expect(readProviderSnapshot(fallbackDir, 1).defaults).toEqual({
+      claude: 'c1', codex: 'x1', opencode: 'o1', pi: 'p1'
+    })
+  })
+
   it('filters provider_endpoints by app_type', () => {
     const dir = makeCcsDir({
       setup(db) {
@@ -147,7 +242,7 @@ describe('ccSwitch', () => {
       }
     })
     const snap = readProviderSnapshot(dir, 1)
-    expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
+    expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1', opencode: null, pi: null })
     expect(snap.providers.find((p) => p.id === 'c1')!.isCurrent).toBe(true)
     expect(snap.providers.find((p) => p.id === 'c2')!.isCurrent).toBe(false)
     expect(snap.providers.find((p) => p.id === 'x1')!.isCurrent).toBe(true)
@@ -162,7 +257,7 @@ describe('ccSwitch', () => {
       }
     })
     const snap = readProviderSnapshot(dir, 1)
-    expect(snap.defaults).toEqual({ claude: null, codex: null })
+    expect(snap.defaults).toEqual({ claude: null, codex: null, opencode: null, pi: null })
     expect(snap.providers.every((p) => !p.isCurrent)).toBe(true)
   })
 
@@ -170,7 +265,7 @@ describe('ccSwitch', () => {
     for (const settings of ['{not json', null]) {
       const dir = makeCcsDir({ settings })
       const snap = readProviderSnapshot(dir, 1)
-      expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
+      expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1', opencode: null, pi: null })
       expect(snap.providers.find((p) => p.id === 'c1')!.isCurrent).toBe(true)
       expect(snap.providers.find((p) => p.id === 'x1')!.isCurrent).toBe(true)
     }
@@ -188,7 +283,11 @@ describe('ccSwitch', () => {
       JSON.stringify({ fetchedAt: 1, providers: 'nope', defaults: { claude: null, codex: null } }),
       JSON.stringify({ fetchedAt: 1, providers: [] }),
       JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: null } }),
-      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: 1, codex: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: null, codex: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: null, codex: null, opencode: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: null, codex: null, pi: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: null, codex: null, opencode: null, pi: 1 } }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: 1, codex: null, opencode: null, pi: null } }),
       JSON.stringify({ fetchedAt: 1, providers: [], defaults: [] })
     ]
     for (const raw of invalid) {
@@ -199,7 +298,12 @@ describe('ccSwitch', () => {
 
   it('accepts a well-formed cached snapshot', () => {
     const db = openDb(':memory:')
-    const valid = { fetchedAt: 42, fromCache: false, providers: [], defaults: { claude: null, codex: 'x1' } }
+    const valid = {
+      fetchedAt: 42,
+      fromCache: false,
+      providers: [],
+      defaults: { claude: null, codex: 'x1', opencode: 'o1', pi: null }
+    }
     putCache(db, JSON.stringify(valid))
     expect(loadProviderSnapshot(db, missingDir())).toEqual({ ...valid, fromCache: true })
   })
@@ -238,7 +342,7 @@ describe('ccSwitch', () => {
     expect(r.models).toEqual(['deepseek-v4-flash[1M]'])
     expect(r.costMultiplier).toBe(1.5)
     expect(r.isCurrent).toBe(true)
-    expect(redacted.defaults).toEqual({ claude: 'c1', codex: 'x1' })
+    expect(redacted.defaults).toEqual({ claude: 'c1', codex: 'x1', opencode: null, pi: null })
 
     const text = JSON.stringify(redacted)
     expect(text).not.toContain('sk-test')
@@ -253,6 +357,35 @@ describe('ccSwitch', () => {
     r.name = 'changed'
     expect(redacted.providers.find((p) => p.id === 'c1')!.settingsConfig).toEqual({})
     expect(snap.providers.find((p) => p.id === 'c1')!.name).toBe('demo')
+  })
+
+  it('redacts settingsConfig for all four agent types', () => {
+    const dir = makeCcsDir({
+      setup(db) {
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+          'p1', 'pi', 'demo-pi',
+          JSON.stringify({ name: 'demo-pi', baseUrl: 'https://pi.example/v1', apiKey: 'dummy-pi-key', models: [{ id: 'pm1' }] }),
+          null, null, null, '1', 0
+        )
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+          'o1', 'opencode', 'demo-opencode',
+          JSON.stringify({ config: JSON.stringify({ provider: { acme: { options: { apiKey: 'dummy-oc-key' } } } }) }),
+          null, null, null, '1', 0
+        )
+      }
+    })
+    const snap = readProviderSnapshot(dir, 1)
+    const redacted = redactSnapshot(snap)
+    expect(redacted.providers.map((p) => p.appType).sort()).toEqual(['claude', 'codex', 'opencode', 'pi'])
+    expect(redacted.providers.every((p) => Object.keys(p.settingsConfig).length === 0)).toBe(true)
+    const text = JSON.stringify(redacted)
+    for (const secret of ['sk-test', 'sk-x', 'dummy-pi-key', 'dummy-oc-key', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY']) {
+      expect(text).not.toContain(secret)
+    }
+    // 原始快照仍保留主进程离线启动所需配置
+    const original = JSON.stringify(snap)
+    expect(original).toContain('dummy-pi-key')
+    expect(original).toContain('dummy-oc-key')
   })
 })
 

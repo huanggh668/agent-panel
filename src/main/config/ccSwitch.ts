@@ -3,7 +3,7 @@ import path from 'node:path'
 import Database from 'better-sqlite3'
 import type { DB } from '../db/db'
 import { getSetting, setSetting } from '../db/settingsRepo'
-import { SETTINGS_KEY_CCSWITCH } from '../../shared/defaults'
+import { AGENT_KINDS, SETTINGS_KEY_CCSWITCH } from '../../shared/defaults'
 import type { AgentKind, ProviderInfo, ProviderSnapshot } from '../../shared/types'
 
 interface ProviderRow {
@@ -24,10 +24,68 @@ interface EndpointRow {
   url: string
 }
 
-const AGENTS: AgentKind[] = ['claude', 'codex']
+const AGENTS: AgentKind[] = [...AGENT_KINDS]
+const DEFAULT_SETTING_KEYS: Record<AgentKind, string> = {
+  claude: 'currentProviderClaude',
+  codex: 'currentProviderCodex',
+  opencode: 'currentProviderOpenCode',
+  pi: 'currentProviderPi'
+}
+
+function emptyDefaults(): Record<AgentKind, string | null> {
+  return { claude: null, codex: null, opencode: null, pi: null }
+}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+function firstNonEmptyModel(v: Record<string, unknown>): string | null {
+  for (const key of ['id', 'name', 'model']) {
+    const raw = v[key]
+    if (typeof raw === 'string' && raw.trim()) return raw.trim()
+  }
+  return null
+}
+
+/** 收集模型 id：支持字符串、字符串/对象数组（id|model|name）以及普通对象键。 */
+function collectModelIds(value: unknown, out: Set<string>): void {
+  if (typeof value === 'string') {
+    const t = value.trim()
+    if (t) out.add(t)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        const t = item.trim()
+        if (t) out.add(t)
+      } else if (isPlainObject(item)) {
+        const id = firstNonEmptyModel(item)
+        if (id) out.add(id)
+      }
+    }
+    return
+  }
+  if (isPlainObject(value)) {
+    for (const key of Object.keys(value)) {
+      const t = key.trim()
+      if (t) out.add(t)
+    }
+  }
+}
+
+function parseConfigRecord(v: unknown): Record<string, unknown> | null {
+  if (isPlainObject(v)) return v
+  if (typeof v === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(v)
+      return isPlainObject(parsed) ? parsed : null
+    } catch {
+      return null
+    }
+  }
+  return null
 }
 
 function parseJsonObject(raw: string | null): Record<string, unknown> {
@@ -41,7 +99,7 @@ function parseJsonObject(raw: string | null): Record<string, unknown> {
 }
 
 function emptySnapshot(): ProviderSnapshot {
-  return { fetchedAt: 0, fromCache: true, providers: [], defaults: { claude: null, codex: null } }
+  return { fetchedAt: 0, fromCache: true, providers: [], defaults: emptyDefaults() }
 }
 
 function isValidSnapshot(v: unknown): v is ProviderSnapshot {
@@ -50,9 +108,11 @@ function isValidSnapshot(v: unknown): v is ProviderSnapshot {
   if (!Array.isArray(v.providers)) return false
   if (!isPlainObject(v.defaults)) return false
   const d = v.defaults
-  if (!('claude' in d) || !('codex' in d)) return false
-  if (d.claude !== null && typeof d.claude !== 'string') return false
-  if (d.codex !== null && typeof d.codex !== 'string') return false
+  for (const app of AGENTS) {
+    if (!(app in d)) return false
+    const val = d[app]
+    if (val !== null && typeof val !== 'string') return false
+  }
   return true
 }
 
@@ -63,7 +123,7 @@ export function extractModels(appType: AgentKind, cfg: Record<string, unknown>):
     for (const [k, v] of Object.entries(env)) {
       if (typeof v === 'string' && v && k.endsWith('_MODEL')) out.add(v)
     }
-  } else {
+  } else if (appType === 'codex') {
     const catalog = cfg.modelCatalog as { models?: { model?: unknown }[] } | undefined
     for (const m of Array.isArray(catalog?.models) ? catalog.models : []) {
       if (m && typeof m.model === 'string' && m.model) out.add(m.model)
@@ -72,6 +132,28 @@ export function extractModels(appType: AgentKind, cfg: Record<string, unknown>):
     const match = config.match(/^\s*model\s*=\s*(?:"([^"]+)"|'([^']+)')/m)
     const model = match ? match[1] ?? match[2] : null
     if (model) out.add(model)
+  } else if (appType === 'pi') {
+    collectModelIds(cfg.models, out)
+    if (isPlainObject(cfg.providers)) {
+      for (const p of Object.values(cfg.providers)) {
+        if (isPlainObject(p)) collectModelIds(p.models, out)
+      }
+    }
+  } else {
+    // opencode：尽力解析内联配置（JSON 字符串或对象）及 cfg 自身的 provider/models/model
+    const sources: Record<string, unknown>[] = []
+    const embedded = parseConfigRecord(cfg.config)
+    if (embedded) sources.push(embedded)
+    sources.push(cfg)
+    for (const src of sources) {
+      if (isPlainObject(src.provider)) {
+        for (const p of Object.values(src.provider)) {
+          if (isPlainObject(p)) collectModelIds(p.models, out)
+        }
+      }
+      collectModelIds(src.models, out)
+      if (typeof src.model === 'string' && src.model.trim()) out.add(src.model.trim())
+    }
   }
   return [...out]
 }
@@ -89,17 +171,18 @@ export function readProviderSnapshot(ccSwitchDir: string, now = Date.now()): Pro
     } catch {
       settings = {}
     }
-    const configured: Record<AgentKind, string | null> = {
-      claude: typeof settings.currentProviderClaude === 'string' ? settings.currentProviderClaude : null,
-      codex: typeof settings.currentProviderCodex === 'string' ? settings.currentProviderCodex : null
+    const configured = emptyDefaults()
+    for (const app of AGENTS) {
+      const raw = settings[DEFAULT_SETTING_KEYS[app]]
+      configured[app] = typeof raw === 'string' ? raw : null
     }
     const rows = db
-      .prepare("SELECT * FROM providers WHERE app_type IN ('claude','codex')")
+      .prepare("SELECT * FROM providers WHERE app_type IN ('claude','codex','opencode','pi')")
       .all() as ProviderRow[]
     const eps = db.prepare('SELECT provider_id, app_type, url FROM provider_endpoints').all() as EndpointRow[]
     // Only honour a configured default when it still exists for that agent;
     // otherwise fall back to the per-row is_current flag below.
-    const validDefaults: Record<AgentKind, string | null> = { claude: null, codex: null }
+    const validDefaults = emptyDefaults()
     for (const app of AGENTS) {
       const wanted = configured[app]
       if (wanted && rows.some((r) => r.app_type === app && r.id === wanted)) validDefaults[app] = wanted
@@ -123,7 +206,7 @@ export function readProviderSnapshot(ccSwitchDir: string, now = Date.now()): Pro
         models: extractModels(appType, cfg)
       }
     })
-    const defaults: Record<AgentKind, string | null> = { claude: null, codex: null }
+    const defaults = emptyDefaults()
     for (const app of AGENTS) {
       defaults[app] = validDefaults[app] ?? providers.find((p) => p.appType === app && p.isCurrent)?.id ?? null
     }

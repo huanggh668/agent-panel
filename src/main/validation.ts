@@ -1,7 +1,6 @@
-import { DEFAULT_ALERT_RULES, DEFAULT_WEBHOOK } from '../shared/defaults'
+import { AGENT_META, DEFAULT_ALERT_RULES, DEFAULT_WEBHOOK, isAgentKind } from '../shared/defaults'
 import { isThemeId, normalizeTheme } from '../shared/themes'
 import type {
-  AgentKind,
   AlertChannel,
   AlertRuleConfig,
   AlertType,
@@ -10,7 +9,6 @@ import type {
   WebhookConfig
 } from '../shared/types'
 
-const AGENT_KINDS: AgentKind[] = ['claude', 'codex']
 const ALERT_TYPES: AlertType[] = ['interrupted', 'waiting_timeout', 'failed', 'stuck', 'completed']
 const ALERT_CHANNELS: AlertChannel[] = ['toast', 'tray', 'sound', 'webhook']
 const WEBHOOK_TYPES: Array<WebhookConfig['type']> = ['dingtalk', 'feishu', 'wecom', null]
@@ -150,15 +148,19 @@ export function validateTaskInputs(raw: unknown): TaskInputsValidation {
     const workdir = item.workdir.trim()
     if (workdir.length === 0) return fail('workdir 不能为空')
     if (workdir.length > MAX_WORKDIR_LENGTH) return fail(`workdir 长度不能超过 ${MAX_WORKDIR_LENGTH}`)
-    if (typeof item.agent !== 'string' || !AGENT_KINDS.includes(item.agent as AgentKind)) {
-      return fail('agent 必须为 claude 或 codex')
+    if (!isAgentKind(item.agent)) {
+      return fail('agent 必须为 claude、codex、opencode 或 pi')
     }
-    const agent = item.agent as AgentKind
+    const agent = item.agent
     if (typeof item.providerId !== 'string') return fail('providerId 必须为字符串')
     const providerId = item.providerId.trim()
-    if (providerId.length === 0) return fail('providerId 不能为空')
-    if (providerId.length > MAX_PROVIDER_ID_LENGTH) {
-      return fail(`providerId 长度不能超过 ${MAX_PROVIDER_ID_LENGTH}`)
+    if (providerId.length === 0) {
+      if (AGENT_META[agent].supportsDefaultSwitch) return fail('providerId 不能为空')
+    } else {
+      if (providerId.length > MAX_PROVIDER_ID_LENGTH) {
+        return fail(`providerId 长度不能超过 ${MAX_PROVIDER_ID_LENGTH}`)
+      }
+      if (!PROVIDER_ID_RE.test(providerId)) return fail('providerId 含非法字符')
     }
     const titleRes = validateOptionalText(item.title, 'title', MAX_TITLE_LENGTH)
     if (!titleRes.ok) return fail(titleRes.error)

@@ -1,6 +1,6 @@
 import type { ThemeId } from './themes'
 
-export type AgentKind = 'claude' | 'codex'
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'pi'
 
 export type TaskStatus =
   | 'queued'

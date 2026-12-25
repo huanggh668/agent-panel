@@ -4,13 +4,15 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseClaudeLine, summarizeToolUse } from '../../src/main/monitor/claudeParser'
 import { parseCodexLine } from '../../src/main/monitor/codexParser'
+import { parseOmpLine } from '../../src/main/monitor/ompParser'
 import { LogTailer } from '../../src/main/monitor/logTailer'
 import {
   claudeTranscriptPath,
   encodeClaudeProjectDir,
   findNewestJsonl,
   locateClaudeTranscript,
-  locateCodexTranscript
+  locateCodexTranscript,
+  locateOmpTranscript
 } from '../../src/main/monitor/transcriptLocator'
 
 const tmpDirs: string[] = []
@@ -397,6 +399,159 @@ describe('codexParser', () => {
     expect(parseCodexLine(JSON.stringify({ timestamp: ts, type: 'event_msg' }))).toEqual([])
     expect(parseCodexLine(line('event_msg', { type: 'unknown_event' }))).toEqual([])
     expect(parseCodexLine(line('response_item', { type: 'reasoning' }))).toEqual([])
+  })
+})
+
+describe('ompParser', () => {
+  const ts = '2026-12-25T12:00:00.000Z'
+  const tsMs = Date.parse(ts)
+
+  function messageEntry(role: string, message: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+    return JSON.stringify({ type: 'message', id: 'entry-1', timestamp: ts, message: { role, ...message }, ...extra })
+  }
+
+  it('maps user messages to turn_start', () => {
+    expect(parseOmpLine(messageEntry('user', { content: 'hi' }))).toEqual([
+      { kind: 'turn_start', ts: tsMs }
+    ])
+  })
+
+  it('extracts model, usage, toolCall summary and skips terminal event on toolUse', () => {
+    const line = messageEntry('assistant', {
+      model: 'pi-demo/m1',
+      stop: 'toolUse',
+      usage: { input: 120, output: 30, cacheRead: 10, cacheWrite: 5, totalTokens: 165, cost: 0.01 },
+      content: [
+        { type: 'text', text: 'Let me run tests.' },
+        { type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: 'npm test' } }
+      ]
+    })
+    const events = parseOmpLine(line)
+    expect(events).toEqual([
+      { kind: 'model', model: 'pi-demo/m1', ts: tsMs },
+      {
+        kind: 'usage', messageId: 'entry-1', model: 'pi-demo/m1',
+        input: 120, output: 30, cacheRead: 10, cacheWrite: 5, ts: tsMs
+      },
+      { kind: 'tool_use', tool: 'bash', summary: '运行 npm test', ts: tsMs }
+    ])
+  })
+
+  it('uses entry id (not message.id) as usage dedupe key', () => {
+    const line = messageEntry('assistant', {
+      id: 'inner-id',
+      usage: { input: 1, output: 2 },
+      content: []
+    })
+    const usage = parseOmpLine(line).find((e) => e.kind === 'usage')
+    expect(usage).toMatchObject({ messageId: 'entry-1', model: null, input: 1, output: 2, cacheRead: 0, cacheWrite: 0 })
+  })
+
+  it('supports snake_case usage fields and clamps invalid numbers', () => {
+    const snake = messageEntry('assistant', {
+      usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 3, cache_creation_input_tokens: 2 },
+      content: []
+    })
+    expect(parseOmpLine(snake)).toContainEqual({
+      kind: 'usage', messageId: 'entry-1', model: null,
+      input: 10, output: 5, cacheRead: 3, cacheWrite: 2, ts: tsMs
+    })
+    const clamped = messageEntry('assistant', {
+      usage: { input: -5, output: 1e999, cacheRead: 'abc', cacheWrite: 2 },
+      content: []
+    })
+    expect(parseOmpLine(clamped)).toContainEqual({
+      kind: 'usage', messageId: 'entry-1', model: null,
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 2, ts: tsMs
+    })
+    const nonNumeric = messageEntry('assistant', { usage: { input: '10', output: null }, content: [] })
+    expect(parseOmpLine(nonNumeric).some((e) => e.kind === 'usage')).toBe(false)
+  })
+
+  it('omits usage when entry id is missing or empty', () => {
+    const raw = JSON.stringify({
+      type: 'message', timestamp: ts,
+      message: { role: 'assistant', model: 'm', usage: { input: 1, output: 2 }, content: [] }
+    })
+    const events = parseOmpLine(raw)
+    expect(events.some((e) => e.kind === 'usage')).toBe(false)
+    expect(events).toContainEqual({ kind: 'model', model: 'm', ts: tsMs })
+    const emptyId = JSON.stringify({
+      type: 'message', id: '', timestamp: ts,
+      message: { role: 'assistant', usage: { input: 1 }, content: [] }
+    })
+    expect(parseOmpLine(emptyId).some((e) => e.kind === 'usage')).toBe(false)
+  })
+
+  it('maps stop values to assistant_final / turn_aborted and ignores missing stop', () => {
+    const final = messageEntry('assistant', { stop: 'stop', content: [] })
+    expect(parseOmpLine(final)).toEqual([{ kind: 'assistant_final', ts: tsMs }])
+    const aborted = messageEntry('assistant', { stop: 'aborted', content: [] })
+    expect(parseOmpLine(aborted)).toEqual([{ kind: 'turn_aborted', ts: tsMs }])
+    const noStop = messageEntry('assistant', { content: [] })
+    expect(parseOmpLine(noStop)).toEqual([])
+    const emptyStop = messageEntry('assistant', { stop: '', content: [] })
+    expect(parseOmpLine(emptyStop)).toEqual([])
+  })
+
+  it('summarizes omp tool calls and truncates long values', () => {
+    const summaries = [
+      ['read', { path: 'src/a.ts' }, '读取 src/a.ts'],
+      ['read', { file_path: 'src/b.ts' }, '读取 src/b.ts'],
+      ['read', { file: 'src/c.ts' }, '读取 src/c.ts'],
+      ['write', { path: 'src/d.ts' }, '写入 src/d.ts'],
+      ['edit', { path: 'src/e.ts' }, '正在编辑 src/e.ts'],
+      ['grep', { pattern: 'TODO' }, '搜索 TODO'],
+      ['glob', { pattern: '**/*.ts' }, '查找 **/*.ts'],
+      ['bash', { command: 'npm test' }, '运行 npm test'],
+      ['custom_tool', {}, '调用 custom_tool']
+    ] as const
+    for (const [name, args, expected] of summaries) {
+      const events = parseOmpLine(
+        messageEntry('assistant', { content: [{ type: 'toolCall', name, arguments: args }] })
+      )
+      expect(events).toEqual([{ kind: 'tool_use', tool: name, summary: expected, ts: tsMs }])
+    }
+    const longPath = 'a'.repeat(200)
+    const truncated = parseOmpLine(
+      messageEntry('assistant', { content: [{ type: 'toolCall', name: 'READ', arguments: { path: longPath } }] })
+    )
+    expect(truncated).toHaveLength(1)
+    const tool = truncated[0]
+    expect(tool.kind).toBe('tool_use')
+    if (tool.kind === 'tool_use') {
+      expect(tool.tool).toBe('READ')
+      expect(tool.summary.length).toBe(80)
+      expect(tool.summary.endsWith('…')).toBe(true)
+    }
+    const missingName = parseOmpLine(
+      messageEntry('assistant', { content: [{ type: 'toolCall', arguments: {} }] })
+    )
+    expect(missingName).toEqual([{ kind: 'tool_use', tool: 'tool', summary: '调用 tool', ts: tsMs }])
+  })
+
+  it('extracts model from top-level model_change and ignores other entry types', () => {
+    expect(
+      parseOmpLine(JSON.stringify({ type: 'model_change', timestamp: ts, model: 'pi-demo/m2' }))
+    ).toEqual([{ kind: 'model', model: 'pi-demo/m2', ts: tsMs }])
+    expect(parseOmpLine(JSON.stringify({ type: 'model_change', timestamp: ts, model: '  ' }))).toEqual([])
+    expect(parseOmpLine(JSON.stringify({ type: 'model_change', timestamp: ts, model: 5 }))).toEqual([])
+    expect(parseOmpLine(JSON.stringify({ type: 'session', id: 's', timestamp: ts }))).toEqual([])
+    expect(parseOmpLine(JSON.stringify({ type: 'title', title: 't', timestamp: ts }))).toEqual([])
+    expect(parseOmpLine(JSON.stringify({ type: 'model_usage', usage: {}, timestamp: ts }))).toEqual([])
+  })
+
+  it('ignores toolResult and unknown roles', () => {
+    expect(parseOmpLine(messageEntry('toolResult', { content: 'ok' }))).toEqual([])
+    expect(parseOmpLine(messageEntry('system', { content: 'x' }))).toEqual([])
+  })
+
+  it('tolerates malformed lines and non-object JSON', () => {
+    expect(parseOmpLine('not json')).toEqual([])
+    expect(parseOmpLine('null')).toEqual([])
+    expect(parseOmpLine('[]')).toEqual([])
+    expect(parseOmpLine('42')).toEqual([])
+    expect(parseOmpLine(JSON.stringify({ type: 'message', timestamp: ts, message: 'nope' }))).toEqual([])
   })
 })
 
@@ -847,5 +1002,38 @@ describe('transcriptLocator', () => {
   it('codex sessions 目录不存在时返回 null', () => {
     const codexHome = makeTmpDir('codex-')
     expect(locateCodexTranscript({ codexHome, startedAt: Date.now() })).toBeNull()
+  })
+
+  it('locateOmpTranscript 递归匹配 <timestamp>_<uuid>.jsonl 与 <uuid>.jsonl 并取最新', () => {
+    const agentDir = makeTmpDir('omp-')
+    const sessionId = '11111111-2222-3333-4444-555555555555'
+    const dirA = path.join(agentDir, 'sessions', 'C--Projects-demo')
+    const dirB = path.join(agentDir, 'sessions', 'D--Projects-other')
+    const stamped = path.join(dirA, `2026-12-25T10-00-00_${sessionId}.jsonl`)
+    const exact = path.join(dirB, `${sessionId}.jsonl`)
+    const wrong = path.join(dirA, '2026-12-25T10-00-00_other-session.jsonl')
+    writeFile(stamped, '{}\n')
+    writeFile(exact, '{}\n')
+    writeFile(wrong, '{}\n')
+    const now = Date.now()
+    setMtime(exact, now - 2000)
+    setMtime(stamped, now)
+    setMtime(wrong, now + 60_000)
+
+    expect(locateOmpTranscript({ agentDir, sessionId })).toBe(stamped)
+    expect(locateOmpTranscript({ agentDir, sessionId: null })).toBeNull()
+    expect(locateOmpTranscript({ agentDir, sessionId: '' })).toBeNull()
+    expect(locateOmpTranscript({ agentDir, sessionId, excludePaths: new Set([stamped]) })).toBe(exact)
+    expect(locateOmpTranscript({ agentDir, sessionId, excludePaths: new Set([stamped, exact]) })).toBeNull()
+  })
+
+  it('locateOmpTranscript 拒绝不安全 sessionId 且目录缺失时返回 null', () => {
+    const agentDir = makeTmpDir('omp-')
+    writeFile(path.join(agentDir, 'sessions', 'evil.jsonl'), '{}\n')
+    for (const bad of ['../evil', 'a/b', '..', '.', 'a\\b', 'a b']) {
+      expect(locateOmpTranscript({ agentDir, sessionId: bad }), bad).toBeNull()
+    }
+    expect(locateOmpTranscript({ agentDir, sessionId: 'missing-id' })).toBeNull()
+    expect(locateOmpTranscript({ agentDir: makeTmpDir('omp-empty-'), sessionId: 'missing-id' })).toBeNull()
   })
 })

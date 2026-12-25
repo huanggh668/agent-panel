@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { AGENT_KINDS, AGENT_META } from '../../../shared/defaults'
 import type { AgentKind, AppSettings, ProviderSnapshot } from '../../../shared/types'
 import { formatIpcError, isImeComposing } from '../utils'
 
@@ -32,6 +33,7 @@ export function NewTaskDialog({
   const mountedRef = useRef(true)
 
   const list = (providers?.providers ?? []).filter((p) => p.appType === agent)
+  const allowsNoProvider = !AGENT_META[agent].supportsDefaultSwitch
   const recentWorkdirs = settings?.recentWorkdirs ?? []
 
   useEffect(() => {
@@ -43,7 +45,9 @@ export function NewTaskDialog({
 
   useEffect(() => {
     const nextList = (providers?.providers ?? []).filter((p) => p.appType === agent)
-    const fallback = providers?.defaults[agent] ?? nextList[0]?.id ?? ''
+    const fallback = AGENT_META[agent].supportsDefaultSwitch
+      ? providers?.defaults[agent] ?? nextList[0]?.id ?? ''
+      : providers?.defaults[agent] ?? ''
     setProviderId((cur) => (nextList.some((p) => p.id === cur) ? cur : fallback))
   }, [agent, providers])
 
@@ -69,7 +73,11 @@ export function NewTaskDialog({
   const submit = async (): Promise<void> => {
     const prompts = (batch ? prompt.split('\n') : [prompt]).map((s) => s.trim()).filter(Boolean)
     if (!workdir.trim()) return setError('请填写工作目录')
-    if (!providerId || !list.some((p) => p.id === providerId)) return setError('请选择 Provider')
+    if (allowsNoProvider) {
+      if (providerId && !list.some((p) => p.id === providerId)) return setError('请选择 Provider')
+    } else if (!providerId || !list.some((p) => p.id === providerId)) {
+      return setError('请选择 Provider')
+    }
     if (prompts.length === 0) return setError('请填写 prompt')
     if (prompts.length > 100) return setError('一次最多创建 100 条任务')
     for (let i = 0; i < prompts.length; i++) {
@@ -114,7 +122,7 @@ export function NewTaskDialog({
         <div className="field">
           <label>Agent</label>
           <div className="row">
-            {(['claude', 'codex'] as AgentKind[]).map((a) => (
+            {AGENT_KINDS.map((a) => (
               <button
                 key={a}
                 className={`btn ${agent === a ? 'primary' : ''}`}
@@ -125,7 +133,7 @@ export function NewTaskDialog({
                   setError(null)
                 }}
               >
-                {a === 'claude' ? 'Claude Code' : 'Codex'}
+                {AGENT_META[a].label}
               </button>
             ))}
             <button
@@ -159,7 +167,11 @@ export function NewTaskDialog({
               setError(null)
             }}
           >
-            {list.length === 0 && <option value="">（无可用 provider）</option>}
+            {allowsNoProvider ? (
+              <option value="">（使用本机默认配置）</option>
+            ) : (
+              list.length === 0 && <option value="">（无可用 provider）</option>
+            )}
             {list.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
@@ -178,7 +190,9 @@ export function NewTaskDialog({
               setModel(e.target.value)
               setError(null)
             }}
-            placeholder={selected?.models[0] ?? ''}
+            placeholder={
+              selected?.models[0] ?? (allowsNoProvider ? '留空使用默认模型' : '')
+            }
           />
           <datalist id="model-options">
             {(selected?.models ?? []).map((m) => (
