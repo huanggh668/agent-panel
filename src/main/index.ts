@@ -52,7 +52,7 @@ if (!gotLock) {
   app.whenReady()
     .then(async () => {
       try {
-        app.setAppUserModelId('com.agentpanel.app')
+        app.setAppUserModelId('com.oksec.agent-panel')
       } catch (err) {
         console.error('[app] 设置 AppUserModelId 失败:', err)
       }
