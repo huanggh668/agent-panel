@@ -3841,10 +3841,12 @@ export class AlertService {
 }
 ```
 
+> 实现修订（质量审查后）：`sendWebhook` 要求响应体为 JSON 对象且业务码 `errcode ?? code ?? StatusCode` 明确为 0 才判成功（空/非 JSON 响应返回 `响应无法解析`）；错误消息兼容 `errmsg/msg/StatusMessage` 并脱敏（去 URL 查询串）限长；`deps` 支持 `sleep` 与 `requestTimeoutMs`（默认 10s，`AbortSignal.timeout`）；仅网络异常、HTTP 408/429/5xx 重试，4xx 与业务错误码立即失败；非法 `type` 返回 `不支持的 Webhook 类型`。`AlertService.raise` 先 `insertAlert` 成功再写去重键，渠道/webhook 配置缺失回退默认值，异步 webhook 链统一隔离异常并在失败/reject 时也写回 deliveries 与刷新托盘。测试注入 no-op sleep，alerts 用例总耗时 < 1s。
+
 - [ ] **步骤 4：运行测试验证通过**
 
 运行：`npx vitest run tests/unit/alerts.test.ts`
-预期：全部 PASS（`sendWebhook` 重试测试总耗时约 1.5s）。
+预期：全部 PASS（注入 no-op sleep 后应快速完成）。
 
 - [ ] **步骤 5：Commit**
 
