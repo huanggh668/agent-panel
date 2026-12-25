@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getTheme, normalizeTheme, type ThemeId } from '../../shared/themes'
 import { usePanelData } from './usePanelData'
 import { TopBar } from './components/TopBar'
@@ -27,16 +27,57 @@ export default function App(): JSX.Element {
   const [now, setNow] = useState(() => Date.now())
   const settingsTheme = settings?.theme
   const [themeId, setThemeId] = useState<ThemeId>(() => normalizeTheme(settings?.theme))
+  const requestedThemeRef = useRef<ThemeId | null>(null)
+  const lastSentThemeRef = useRef<ThemeId | null>(null)
+  const latestSettingsRef = useRef(settings)
+  latestSettingsRef.current = settings
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
 
-  // 设置从主进程加载/其他窗口保存时同步主题
+  const persistTheme = useCallback((id: ThemeId): void => {
+    const cur = latestSettingsRef.current
+    if (!cur) return
+    lastSentThemeRef.current = id
+    void window.panel
+      .saveSettings({ ...cur, theme: id })
+      .then((saved) => {
+        if (requestedThemeRef.current === id && saved?.theme === id) {
+          requestedThemeRef.current = null
+          lastSentThemeRef.current = null
+          setThemeId(id)
+        }
+      })
+      .catch(() => {
+        if (requestedThemeRef.current === id) {
+          requestedThemeRef.current = null
+          lastSentThemeRef.current = null
+          setThemeId(normalizeTheme(latestSettingsRef.current?.theme))
+        }
+      })
+  }, [])
+
+  // 设置从主进程加载/其他窗口保存时同步主题：
+  // 有未确认的本地意图时忽略旧回调，并在需要时补发该意图；失败已在 persistTheme 中回退。
   useEffect(() => {
-    if (settingsTheme !== undefined) setThemeId(normalizeTheme(settingsTheme))
-  }, [settingsTheme])
+    const cur = latestSettingsRef.current
+    if (!cur) return
+    const t = normalizeTheme(cur.theme)
+    const target = requestedThemeRef.current
+    if (target === null) {
+      setThemeId(t)
+      return
+    }
+    if (t === target) {
+      requestedThemeRef.current = null
+      lastSentThemeRef.current = null
+      setThemeId(t)
+      return
+    }
+    if (lastSentThemeRef.current !== target) persistTheme(target)
+  }, [settingsTheme, persistTheme])
 
   useEffect(() => {
     applyTheme(themeId)
@@ -45,14 +86,11 @@ export default function App(): JSX.Element {
   const themePalette = useMemo(() => getTheme(themeId), [themeId])
   const handleThemeChange = useCallback(
     (id: ThemeId): void => {
+      requestedThemeRef.current = id
       setThemeId(id)
-      if (settings && settings.theme !== id) {
-        void window.panel.saveSettings({ ...settings, theme: id }).catch(() => {
-          // 保存失败时保留本地预览，下次设置同步/重启后回到已持久化主题
-        })
-      }
+      persistTheme(id)
     },
-    [settings]
+    [persistTheme]
   )
 
   const closeNewTask = useCallback(() => setNewTaskOpen(false), [])

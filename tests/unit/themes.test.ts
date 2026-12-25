@@ -195,6 +195,12 @@ describe('terminal 调色板', () => {
     }
   })
 
+  it('终端容器底色与 terminal.background 一致', () => {
+    for (const t of THEMES) {
+      expect(color(t, '--bg-term'), t.id).toBe(t.terminal.background)
+    }
+  })
+
   it('终端底色与主题明暗一致，正文可读', () => {
     for (const t of THEMES) {
       const bgLum = luminance(t.terminal.background)
@@ -217,7 +223,7 @@ describe('可读性（对比度）', () => {
       expect(contrast(color(t, '--text-bright'), panel), `${t.id} text-bright/panel`).toBeGreaterThanOrEqual(7)
       expect(contrast(color(t, '--text-dim'), panel), `${t.id} text-dim/panel`).toBeGreaterThanOrEqual(3)
       expect(contrast(color(t, '--accent'), panel), `${t.id} accent/panel`).toBeGreaterThanOrEqual(3)
-      expect(contrast(color(t, '--primary-text'), color(t, '--primary')), `${t.id} primary`).toBeGreaterThanOrEqual(3)
+      expect(contrast(color(t, '--primary-text'), color(t, '--primary')), `${t.id} primary`).toBeGreaterThanOrEqual(4.5)
       expect(contrast(color(t, '--on-danger'), color(t, '--danger')), `${t.id} on-danger`).toBeGreaterThanOrEqual(3)
     }
   })

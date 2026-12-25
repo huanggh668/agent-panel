@@ -102,6 +102,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   const activeAgentRef = useRef<AgentKind | null>(null)
   const webhookSeqRef = useRef(0)
   const upgradeOutputRef = useRef<HTMLDivElement | null>(null)
+  const themeTouchedRef = useRef(false)
 
   const nodeUnavailable = appInfo !== null && !appInfo.nodeAvailable
   const providerList = providers?.providers ?? []
@@ -115,6 +116,12 @@ export const SettingsDialog = memo(function SettingsDialog({
       mountedRef.current = false
     }
   }, [])
+
+  // 主题下拉未被用户触碰时跟随外部 settings 更新，避免旧 draft 覆盖 TopBar 刚保存但尚未回包的主题
+  useEffect(() => {
+    if (themeTouchedRef.current) return
+    setDraft((d) => (d.theme === settings.theme ? d : { ...d, theme: settings.theme }))
+  }, [settings.theme])
 
   useEffect(
     () =>
@@ -774,7 +781,10 @@ export const SettingsDialog = memo(function SettingsDialog({
                 value={draft.theme}
                 onChange={(e) => {
                   const value = e.target.value
-                  if (isThemeId(value)) setDraft((d) => ({ ...d, theme: value }))
+                  if (isThemeId(value)) {
+                    themeTouchedRef.current = true
+                    setDraft((d) => ({ ...d, theme: value }))
+                  }
                 }}
               >
                 {THEMES.map((t) => (

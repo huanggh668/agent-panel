@@ -23,6 +23,11 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(ref.current)
+    if (!interactive) {
+      // 宫格预览不可交互：隐藏 textarea 不应进入 Tab 焦点序列，否则卡片会成为键盘陷阱
+      const helperTextarea = ref.current.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')
+      if (helperTextarea) helperTextarea.tabIndex = -1
+    }
     const doFit = (): void => {
       try {
         fit.fit()

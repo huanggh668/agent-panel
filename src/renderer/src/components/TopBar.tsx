@@ -97,14 +97,14 @@ export function TopBar(p: TopBarProps): JSX.Element {
           className="btn icon theme-btn"
           onClick={() => setThemeOpen((open) => !open)}
           title={`切换主题（当前：${currentTheme.name}）`}
-          aria-label="切换主题"
-          aria-haspopup="menu"
+          aria-label={`切换主题（当前：${currentTheme.name}）`}
+          aria-haspopup="dialog"
           aria-expanded={themeOpen}
         >
           ✦
         </button>
         {themeOpen && (
-          <div className="theme-menu" role="menu" aria-label="选择主题">
+          <div className="theme-menu" role="dialog" aria-label={`选择主题（当前：${currentTheme.name}）`}>
             <div className="theme-menu-head">
               <span className="theme-menu-title">主题外观</span>
               <span className="theme-menu-sub">{THEMES.length} 套配色</span>
@@ -116,8 +116,7 @@ export function TopBar(p: TopBarProps): JSX.Element {
                   <button
                     key={t.id}
                     type="button"
-                    role="menuitemradio"
-                    aria-checked={active}
+                    aria-pressed={active}
                     className={`theme-option ${active ? 'active' : ''}`}
                     onClick={() => pickTheme(t.id)}
                   >

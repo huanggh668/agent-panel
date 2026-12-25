@@ -31,6 +31,7 @@ export function TaskTile({
         : task.status === 'running'
           ? 'tile-running'
           : ''
+  const ariaLabel = `${task.title}，${meta.label}，${task.agent}${total > 0 ? `，清单 ${done}/${total}` : ''}`
 
   return (
     <div
@@ -38,6 +39,7 @@ export function TaskTile({
       onClick={() => onOpen(task.id)}
       role="button"
       tabIndex={0}
+      aria-label={ariaLabel}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
@@ -67,7 +69,7 @@ export function TaskTile({
           </span>
         )}
       </div>
-      <div className="tile-term">
+      <div className="tile-term" aria-hidden="true">
         <TerminalPane taskId={task.id} interactive={false} />
       </div>
       <div className="tile-foot">

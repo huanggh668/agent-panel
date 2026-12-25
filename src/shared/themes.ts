@@ -501,7 +501,7 @@ const matrixTheme: ThemePalette = {
     '--accent-hover': '#7dff5c',
     '--accent-soft': 'rgba(57,255,20,0.13)',
     '--focus': '#39ff14',
-    '--primary': '#128a2a',
+    '--primary': '#0f7a24',
     '--primary-border': '#39ff14',
     '--primary-text': '#eaffea',
     '--danger': '#ff4d4d',
