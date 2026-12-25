@@ -7555,6 +7555,8 @@ npm run package      # 构建并打包到 release/（NSIS 安装包 + 免安装�
 运行：`npm run package`
 预期：`release/` 下生成安装包与 `win-unpacked/` 目录；启动 `release/win-unpacked/Agent Panel.exe` 能打开面板（无真实 API 调用时也应正常显示空状态）。若打包环境暂时缺少签名/网络，可用 `npx electron-builder --dir` 先验证免安装目录版。
 
+> 实现修订（打包验证后）：`npmRebuild: true` 在本机因缺少 Visual Studio Build Tools（node-gyp 找不到 VS）失败，改为 `npmRebuild: false`：`better-sqlite3@13.2.0` 与 `node-pty` 自带 win32-x64 预编译二进制，经 `asarUnpack` 解包后在 Electron 45.8.2 下以 `ELECTRON_RUN_AS_NODE=1 "release/win-unpacked/Agent Panel.exe"` 从打包 asar 实测 `better-sqlite3` 查询与 `node-pty` spawn 均可用；README 已说明原因与更换 Electron/平台时的复核方式。`src/main/index.ts` 的 `setAppUserModelId` 改为 `com.oksec.agent-panel` 与 `appId` 对齐。`npx electron-builder --dir` 与 `npm run package` 均成功：`release/Agent Panel Setup 0.1.0.exe`（约 130MB，未签名）与 `release/win-unpacked/`（约 407MB）；`resources/` 下四个 extraResources 文件与 `app.asar.unpacked` 两个原生模块的预编译二进制均已核对存在。未启动真实 GUI（窗口/托盘/Toast AUMID/安装流程留待 smoke-checklist 第 16 条真机验收）。`gen-assets.mjs` 以脚本位置定位仓库根并生成三张 PNG；`scripts/gen-assets.mjs`、图标、`pricing-fallback.json`、`electron-builder.yml`（含注释）、README 已提交。已知非阻塞优化（未做）：裁剪 asarUnpack 中非 win32-x64 平台二进制/源码与多余 Electron locales 可减小约 30MB+ 解包体积；托盘 16×16 图标在高 DPI 下可补 `@2x` 变体。
+
 - [ ] **步骤 4：最终检查与提交**
 
 运行：`npm test && npm run typecheck && npm run build`
