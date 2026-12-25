@@ -95,13 +95,16 @@ export const AlertCenter = memo(function AlertCenter({
             {markingAll ? '处理中…' : '全部标为已读'}
           </button>
         </div>
-        {error && <div style={{ color: '#f85149', fontSize: 12, marginBottom: 8 }}>{error}</div>}
+        {error && <div style={{ color: 'var(--danger-text)', fontSize: 12, marginBottom: 8 }}>{error}</div>}
         {alerts.length === 0 && <div className="dim">暂无告警</div>}
         {alerts.map((a) => (
           <div key={a.id} className={`alert-row ${a.read ? '' : 'unread'}`}>
             <span
               className="dot"
-              style={{ background: a.level === 'strong' ? '#f85149' : '#d29922', marginTop: 4 }}
+              style={{
+                background: a.level === 'strong' ? 'var(--danger)' : 'var(--warning)',
+                marginTop: 4
+              }}
             />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div>

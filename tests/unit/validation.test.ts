@@ -9,6 +9,7 @@ import {
   validateTaskInputs
 } from '../../src/main/validation'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
+import { THEME_IDS } from '../../src/shared/themes'
 import type { AppSettings } from '../../src/shared/types'
 
 const baseSettings = (): AppSettings => ({
@@ -108,6 +109,19 @@ describe('sanitizeSettings', () => {
     expect(ok.soundEnabled).toBe(false)
     expect(ok.theme).toBe('light')
     expect(ok.claudeHooksMode).toBe('global')
+  })
+
+  it('accepts every supported theme and falls back invalid themes to prev', () => {
+    const prev = baseSettings()
+    for (const id of THEME_IDS) {
+      expect(sanitizeSettings({ theme: id }, prev).theme).toBe(id)
+    }
+    const prevLight = { ...baseSettings(), theme: 'light' as const }
+    expect(sanitizeSettings({ theme: 'blue' }, prevLight).theme).toBe('light')
+    expect(sanitizeSettings({ theme: '' }, prevLight).theme).toBe('light')
+    expect(sanitizeSettings({ theme: 42 }, prevLight).theme).toBe('light')
+    expect(sanitizeSettings({ theme: null }, prevLight).theme).toBe('light')
+    expect(sanitizeSettings({}, prevLight).theme).toBe('light')
   })
 
   it('sanitizes alertRules numbers and merges channels per type/channel', () => {

@@ -158,13 +158,13 @@ export function QueueDrawer({
             排队 {display.length} 个
           </span>
         </div>
-        {error && <div style={{ color: '#f85149', fontSize: 12, marginBottom: 8 }}>{error}</div>}
+        {error && <div style={{ color: 'var(--danger-text)', fontSize: 12, marginBottom: 8 }}>{error}</div>}
         {display.length === 0 && <div className="dim">队列为空</div>}
         {display.map((v, idx) => (
           <div
             key={v.task.id}
             className="row"
-            style={{ padding: '5px 0', borderBottom: '1px solid #21262d' }}
+            style={{ padding: '5px 0', borderBottom: '1px solid var(--border)' }}
           >
             <span className="dim">{idx + 1}.</span>
             <span className={`badge badge-${v.task.agent}`}>{v.task.agent}</span>

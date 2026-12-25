@@ -145,7 +145,6 @@ export function SessionView({
         <button className="btn" onClick={onBack}>
           ← 宫格
         </button>
-        <span className="dot" style={{ background: meta.color }} />
         {editing ? (
           <input
             className="input"
@@ -172,7 +171,10 @@ export function SessionView({
           </b>
         )}
         <span className={`badge badge-${task.agent}`}>{task.agent}</span>
-        <span style={{ color: meta.color }}>{meta.label}</span>
+        <span className="status-pill">
+          <span className="status-dot" style={{ background: meta.color }} />
+          {meta.label}
+        </span>
         {active && (
           <button
             className="btn danger"
@@ -200,7 +202,10 @@ export function SessionView({
           <div className="section-title">任务信息</div>
           <div className="kv">
             <span>状态</span>
-            <span style={{ color: meta.color }}>{meta.label}</span>
+            <span className="status-pill">
+              <span className="status-dot" style={{ background: meta.color }} />
+              {meta.label}
+            </span>
           </div>
           <div className="kv">
             <span>开始时间</span>
@@ -231,7 +236,7 @@ export function SessionView({
           {task.errorMessage && (
             <div className="kv">
               <span>错误</span>
-              <span style={{ color: '#f85149' }}>{task.errorMessage}</span>
+              <span style={{ color: 'var(--danger-text)' }}>{task.errorMessage}</span>
             </div>
           )}
 
@@ -279,7 +284,7 @@ export function SessionView({
             <span>{fmtCost(usage?.costUsd ?? null, usage?.costUnknown ?? true)}</span>
           </div>
 
-          {actionError && <div style={{ color: '#f85149', fontSize: 12, marginTop: 8 }}>{actionError}</div>}
+          {actionError && <div className="form-error">{actionError}</div>}
           <div className="section-title">操作</div>
           {canResume && (
             <div className="field">

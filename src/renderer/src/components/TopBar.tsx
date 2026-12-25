@@ -1,5 +1,7 @@
+import { useEffect, useRef, useState } from 'react'
+import { getTheme, THEMES, type ThemeId } from '../../../shared/themes'
 import type { DailyTotals } from '../../../shared/types'
-import { STATUS_META, fmtCost, fmtTokens } from '../utils'
+import { STATUS_META, fmtCost, fmtTokens, isImeComposing } from '../utils'
 
 export interface TopBarProps {
   running: number
@@ -16,17 +18,58 @@ export interface TopBarProps {
   unreadAlerts: number
   updateAvailable: boolean
   onToggleSidebar: () => void
+  theme: ThemeId
+  onThemeChange: (theme: ThemeId) => void
 }
 
 export function TopBar(p: TopBarProps): JSX.Element {
+  const [themeOpen, setThemeOpen] = useState(false)
+  const pickerRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const currentTheme = getTheme(p.theme)
+
+  useEffect(() => {
+    if (!themeOpen) return
+    const close = (): void => setThemeOpen(false)
+    const onMouseDown = (e: MouseEvent): void => {
+      if (pickerRef.current && e.target instanceof Node && pickerRef.current.contains(e.target)) return
+      close()
+    }
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      if (isImeComposing({ isComposing: e.isComposing, keyCode: e.keyCode })) return
+      e.stopPropagation()
+      close()
+      triggerRef.current?.focus()
+    }
+    window.addEventListener('mousedown', onMouseDown, true)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown, true)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', close)
+    }
+  }, [themeOpen])
+
+  const pickTheme = (id: ThemeId): void => {
+    p.onThemeChange(id)
+    setThemeOpen(false)
+    triggerRef.current?.focus()
+  }
+
   return (
     <header className="topbar">
       <button className="btn icon" onClick={p.onToggleSidebar} title="折叠/展开侧栏">
         ☰
       </button>
       <b className="brand">Agent Panel</b>
-      <span className="chip">运行中 {p.running}</span>
-      <span className="chip" style={{ color: STATUS_META.waiting_permission.color }}>
+      <span className="chip">
+        <span className="chip-dot" style={{ background: STATUS_META.running.color }} />
+        运行中 {p.running}
+      </span>
+      <span className="chip">
+        <span className="chip-dot" style={{ background: STATUS_META.waiting_permission.color }} />
         待确认 {p.waiting}
       </span>
       <button className="chip chip-btn" onClick={p.onOpenQueue}>{`并发 ${p.running + p.waiting}/${p.maxConcurrent} · 排队 ${p.queued}`}</button>
@@ -47,6 +90,68 @@ export function TopBar(p: TopBarProps): JSX.Element {
       <button className="btn icon" onClick={p.onOpenAlerts} title="告警中心">
         🔔{p.unreadAlerts > 0 ? <span className="count">{p.unreadAlerts}</span> : null}
       </button>
+      <div className="theme-picker" ref={pickerRef}>
+        <button
+          ref={triggerRef}
+          type="button"
+          className="btn icon theme-btn"
+          onClick={() => setThemeOpen((open) => !open)}
+          title={`切换主题（当前：${currentTheme.name}）`}
+          aria-label="切换主题"
+          aria-haspopup="menu"
+          aria-expanded={themeOpen}
+        >
+          ✦
+        </button>
+        {themeOpen && (
+          <div className="theme-menu" role="menu" aria-label="选择主题">
+            <div className="theme-menu-head">
+              <span className="theme-menu-title">主题外观</span>
+              <span className="theme-menu-sub">{THEMES.length} 套配色</span>
+            </div>
+            <div className="theme-grid">
+              {THEMES.map((t) => {
+                const active = t.id === p.theme
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    className={`theme-option ${active ? 'active' : ''}`}
+                    onClick={() => pickTheme(t.id)}
+                  >
+                    <span className="theme-preview" style={{ background: t.colors['--app-bg'] }}>
+                      <span
+                        className="theme-preview-top"
+                        style={{ background: t.colors['--bg-topbar'], borderColor: t.colors['--border'] }}
+                      />
+                      <span
+                        className="theme-preview-panel"
+                        style={{ background: t.colors['--bg-panel'], borderColor: t.colors['--border'] }}
+                      >
+                        <span className="theme-swatch" style={{ background: t.colors['--accent'] }} />
+                        <span className="theme-swatch" style={{ background: t.colors['--accent-2'] }} />
+                        <span className="theme-swatch" style={{ background: t.terminal.background }} />
+                        <span className="theme-swatch" style={{ background: t.terminal.foreground }} />
+                      </span>
+                    </span>
+                    <span className="theme-option-top">
+                      <span className="theme-name">{t.name}</span>
+                      {active && (
+                        <span className="theme-check" aria-hidden="true">
+                          ✓
+                        </span>
+                      )}
+                    </span>
+                    <span className="theme-desc">{t.description}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+      </div>
       <button className="btn icon" onClick={p.onOpenSettings} title="设置">
         ⚙{p.updateAvailable ? <span className="count">新</span> : null}
       </button>

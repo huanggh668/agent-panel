@@ -1,3 +1,5 @@
+import type { ThemeId } from './themes'
+
 export type AgentKind = 'claude' | 'codex'
 
 export type TaskStatus =
@@ -110,7 +112,7 @@ export interface AppSettings {
   closeToTray: boolean
   launchOnStartup: boolean
   soundEnabled: boolean
-  theme: 'dark' | 'light'
+  theme: ThemeId
   claudeHooksMode: 'flag' | 'global'
   recentWorkdirs: string[]
   alertRules: AlertRuleConfig

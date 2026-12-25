@@ -259,7 +259,7 @@ export function NewTaskDialog({
         <label className="row dim">
           <input type="checkbox" checked={runNow} onChange={(e) => setRunNow(e.target.checked)} /> 立即运行（插到队首并立即尝试调度）
         </label>
-        {error && <div style={{ color: '#f85149', marginTop: 8 }}>{error}</div>}
+        {error && <div style={{ color: 'var(--danger-text)', marginTop: 8 }}>{error}</div>}
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 14 }}>
           <button className="btn" disabled={busy} onClick={onClose}>
             取消

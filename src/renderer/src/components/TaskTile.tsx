@@ -15,38 +15,91 @@ export function TaskTile({
   const meta = STATUS_META[task.status]
   const done = progress?.todos.filter((t) => t.status === 'completed').length ?? 0
   const total = progress?.todos.length ?? 0
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
   const elapsed = elapsedLabel(view, now)
+  const provider = task.providerName ?? '—'
+  const model = task.model ?? ''
+  const action = progress?.currentAction ?? task.errorMessage ?? ''
+  const usageText = usage
+    ? `${fmtTokens(totalTokens(usage))} tok · ${fmtCost(usage.costUsd, usage.costUnknown)}`
+    : '0 tok'
+  const stateClass =
+    task.status === 'waiting_permission'
+      ? 'tile-wait'
+      : task.status === 'failed' || task.status === 'interrupted'
+        ? 'tile-err'
+        : task.status === 'running'
+          ? 'tile-running'
+          : ''
+
   return (
     <div
-      className={`tile ${task.status === 'waiting_permission' ? 'tile-wait' : ''} ${task.status === 'failed' || task.status === 'interrupted' ? 'tile-err' : ''}`}
+      className={`tile ${stateClass}`}
       onClick={() => onOpen(task.id)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onOpen(task.id)
+        }
+      }}
     >
       <div className="tile-head">
-        <span className="dot" style={{ background: meta.color }} />
-        <span className="tile-title">{task.title}</span>
-        <span className={`badge badge-${task.agent}`}>{task.agent}</span>
-        <span className="dim">
-          {task.providerName ?? '—'}
-          {task.model ? ` / ${task.model}` : ''}
+        <span className="tile-dot" style={{ background: meta.color }} aria-hidden="true" />
+        <span className="tile-title" title={task.title}>
+          {task.title}
         </span>
-        <span className="dim" style={{ marginLeft: 'auto' }}>
+        <span className={`badge badge-${task.agent}`}>{task.agent}</span>
+        <span className="tile-elapsed" title="耗时">
           {elapsed}
         </span>
+      </div>
+      <div className="tile-meta">
+        <span className="tile-pill" title={`Provider：${provider}`}>
+          <span className="tile-pill-label">provider</span>
+          <span className="tile-pill-value">{provider}</span>
+        </span>
+        {model && (
+          <span className="tile-pill tile-pill-model" title={`模型：${model}`}>
+            <span className="tile-pill-label">model</span>
+            <span className="tile-pill-value">{model}</span>
+          </span>
+        )}
       </div>
       <div className="tile-term">
         <TerminalPane taskId={task.id} interactive={false} />
       </div>
       <div className="tile-foot">
-        <span style={{ color: meta.color }}>{meta.label}</span>
-        <span className="tile-action">{progress?.currentAction ?? task.errorMessage ?? ''}</span>
-        {total > 0 && (
-          <span className="dim">
-            清单 {done}/{total}
+        <div className="tile-foot-row">
+          <span className="tile-status">
+            <span className="tile-status-dot" style={{ background: meta.color }} />
+            {meta.label}
           </span>
+          <span className="tile-action" title={action || undefined}>
+            {action}
+          </span>
+          <span className="tile-usage" title={usageText}>
+            {usageText}
+          </span>
+        </div>
+        {total > 0 && (
+          <div className="tile-progress-row">
+            <div
+              className="tile-progress-track"
+              role="progressbar"
+              aria-label="任务清单进度"
+              aria-valuemin={0}
+              aria-valuemax={total}
+              aria-valuenow={done}
+            >
+              <span className="tile-progress-fill" style={{ width: `${pct}%` }} />
+            </div>
+            <span className="tile-progress-text">
+              清单 {done}/{total}
+            </span>
+          </div>
         )}
-        <span className="dim" style={{ marginLeft: 'auto' }}>
-          {usage ? `${fmtTokens(totalTokens(usage))} tok · ${fmtCost(usage.costUsd, usage.costUnknown)}` : '0 tok'}
-        </span>
       </div>
     </div>
   )

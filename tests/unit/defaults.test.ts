@@ -21,4 +21,8 @@ describe('defaults', () => {
     expect(DEFAULT_ALERT_RULES.stuckMinutes).toBe(5)
     expect(DEFAULT_ALERT_RULES.dedupeMinutes).toBe(10)
   })
+
+  it('defaults theme to dark', () => {
+    expect(DEFAULT_SETTINGS.theme).toBe('dark')
+  })
 })

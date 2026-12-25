@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import { getTheme, isThemeId, THEMES } from '../../../shared/themes'
 import type {
   AgentKind,
   AlertChannel,
@@ -104,6 +105,7 @@ export const SettingsDialog = memo(function SettingsDialog({
 
   const nodeUnavailable = appInfo !== null && !appInfo.nodeAvailable
   const providerList = providers?.providers ?? []
+  const draftPalette = getTheme(draft.theme)
   const busyBlockClose =
     saving || upgrading !== null || defaultBusy !== null || refreshingProviders || checking || testingWebhook
 
@@ -503,7 +505,7 @@ export const SettingsDialog = memo(function SettingsDialog({
                 style={{
                   marginTop: 6,
                   fontSize: 12,
-                  color: testResult.ok ? '#3fb950' : '#f85149'
+                  color: testResult.ok ? 'var(--success)' : 'var(--danger-text)'
                 }}
               >
                 {testResult.text}
@@ -583,7 +585,7 @@ export const SettingsDialog = memo(function SettingsDialog({
               )
             })}
             {modelMsg && (
-              <div style={{ marginTop: 6, color: modelMsg.ok ? '#3fb950' : '#f85149' }}>{modelMsg.text}</div>
+              <div style={{ marginTop: 6, color: modelMsg.ok ? 'var(--success)' : 'var(--danger-text)' }}>{modelMsg.text}</div>
             )}
           </div>
         )}
@@ -609,7 +611,7 @@ export const SettingsDialog = memo(function SettingsDialog({
               </button>
             </div>
             {nodeUnavailable && (
-              <div style={{ color: '#d29922', fontSize: 12, marginBottom: 8 }}>
+              <div style={{ color: 'var(--warning-text)', fontSize: 12, marginBottom: 8 }}>
                 未检测到可用的 Node.js / npm，无法检查更新或升级。
               </div>
             )}
@@ -623,8 +625,8 @@ export const SettingsDialog = memo(function SettingsDialog({
                   </div>
                   <div className="dim">
                     本地 {v.localVersion ?? '未知'} · 最新 {v.latestVersion ?? '未知'}
-                    {v.updateAvailable && <span style={{ color: '#d29922' }}> · 有新版本</span>}
-                    {v.error && <span style={{ color: '#f85149' }}> · 检查失败：{v.error}</span>}
+                    {v.updateAvailable && <span style={{ color: 'var(--warning-text)' }}> · 有新版本</span>}
+                    {v.error && <span style={{ color: 'var(--danger-text)' }}> · 检查失败：{v.error}</span>}
                   </div>
                 </div>
                 <button
@@ -648,11 +650,11 @@ export const SettingsDialog = memo(function SettingsDialog({
               </div>
             ))}
             {versionMsg && (
-              <div style={{ color: versionMsg.ok ? '#3fb950' : '#f85149', marginTop: 6 }}>
+              <div style={{ color: versionMsg.ok ? 'var(--success)' : 'var(--danger-text)', marginTop: 6 }}>
                 {versionMsg.text}
               </div>
             )}
-            {upgradeError && <div style={{ color: '#f85149', marginTop: 6 }}>{upgradeError}</div>}
+            {upgradeError && <div style={{ color: 'var(--danger-text)', marginTop: 6 }}>{upgradeError}</div>}
             {upgradeOutput && (
               <div className="pre" ref={upgradeOutputRef} style={{ marginTop: 8 }}>
                 {upgradeOutput}
@@ -709,7 +711,11 @@ export const SettingsDialog = memo(function SettingsDialog({
             </div>
             <div className="kv">
               <span>Node.js</span>
-              <span style={{ color: appInfo ? (appInfo.nodeAvailable ? '#3fb950' : '#d29922') : undefined }}>
+              <span
+                style={{
+                  color: appInfo ? (appInfo.nodeAvailable ? 'var(--success)' : 'var(--warning-text)') : undefined
+                }}
+              >
                 {appInfo ? (appInfo.nodeAvailable ? '可用' : '未检测到') : '—'}
               </span>
             </div>
@@ -718,7 +724,7 @@ export const SettingsDialog = memo(function SettingsDialog({
               <span>{appInfo?.paths.appData ?? '—'}</span>
             </div>
             {appInfo && !appInfo.nodeAvailable && (
-              <div style={{ color: '#d29922', fontSize: 12, marginTop: 8 }}>
+              <div style={{ color: 'var(--warning-text)', fontSize: 12, marginTop: 8 }}>
                 未检测到可用的 Node.js / npm：版本检查与一键升级不可用，请确认已安装 Node.js 并加入 PATH。
               </div>
             )}
@@ -726,7 +732,7 @@ export const SettingsDialog = memo(function SettingsDialog({
               {appInfo ? JSON.stringify(appInfo.paths, null, 2) : '—'}
             </div>
             {revealError && (
-              <div style={{ color: '#f85149', fontSize: 12, marginTop: 6 }}>{revealError}</div>
+              <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 6 }}>{revealError}</div>
             )}
             <button className="btn" style={{ marginTop: 8 }} disabled={!appInfo} onClick={() => void revealAppData()}>
               打开数据目录
@@ -764,20 +770,32 @@ export const SettingsDialog = memo(function SettingsDialog({
               主题
               <select
                 className="input"
+                aria-label="主题"
                 value={draft.theme}
-                onChange={(e) =>
-                  setDraft((d) => ({ ...d, theme: e.target.value === 'light' ? 'light' : 'dark' }))
-                }
+                onChange={(e) => {
+                  const value = e.target.value
+                  if (isThemeId(value)) setDraft((d) => ({ ...d, theme: value }))
+                }}
               >
-                <option value="dark">深色</option>
-                <option value="light">浅色（预留）</option>
+                {THEMES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} · {t.description}
+                  </option>
+                ))}
               </select>
+              <span className="theme-swatches" aria-hidden="true">
+                <span className="theme-swatch" style={{ background: draftPalette.colors['--accent'] }} />
+                <span className="theme-swatch" style={{ background: draftPalette.colors['--accent-2'] }} />
+                <span className="theme-swatch" style={{ background: draftPalette.colors['--bg-panel'] }} />
+                <span className="theme-swatch" style={{ background: draftPalette.terminal.background }} />
+              </span>
+              <span className="dim">{draftPalette.description}</span>
             </label>
           </div>
         )}
 
         {saveError && (
-          <div style={{ color: '#f85149', fontSize: 12, marginTop: 12 }}>{saveError}</div>
+          <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 12 }}>{saveError}</div>
         )}
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 14 }}>
           <button className="btn" disabled={busyBlockClose} onClick={onClose}>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { getTheme, normalizeTheme, type ThemeId } from '../../shared/themes'
 import { usePanelData } from './usePanelData'
 import { TopBar } from './components/TopBar'
 import { Sidebar } from './components/Sidebar'
@@ -9,6 +10,7 @@ import { QueueDrawer } from './components/QueueDrawer'
 import { SettingsDialog } from './components/SettingsDialog'
 import { AlertCenter } from './components/AlertCenter'
 import { playBeep } from './utils'
+import { applyTheme, ThemeContext } from './theme'
 
 type View = { type: 'grid' } | { type: 'session'; taskId: string }
 
@@ -23,11 +25,35 @@ export default function App(): JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [alertsOpen, setAlertsOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
+  const settingsTheme = settings?.theme
+  const [themeId, setThemeId] = useState<ThemeId>(() => normalizeTheme(settings?.theme))
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
+
+  // 设置从主进程加载/其他窗口保存时同步主题
+  useEffect(() => {
+    if (settingsTheme !== undefined) setThemeId(normalizeTheme(settingsTheme))
+  }, [settingsTheme])
+
+  useEffect(() => {
+    applyTheme(themeId)
+  }, [themeId])
+
+  const themePalette = useMemo(() => getTheme(themeId), [themeId])
+  const handleThemeChange = useCallback(
+    (id: ThemeId): void => {
+      setThemeId(id)
+      if (settings && settings.theme !== id) {
+        void window.panel.saveSettings({ ...settings, theme: id }).catch(() => {
+          // 保存失败时保留本地预览，下次设置同步/重启后回到已持久化主题
+        })
+      }
+    },
+    [settings]
+  )
 
   const closeNewTask = useCallback(() => setNewTaskOpen(false), [])
   const closeQueue = useCallback(() => setQueueOpen(false), [])
@@ -94,76 +120,83 @@ export default function App(): JSX.Element {
   const active = view.type === 'session' ? tasks.find((v) => v.task.id === view.taskId) : undefined
 
   return (
-    <div className="app">
-      <TopBar
-        running={counts.running}
-        waiting={counts.waiting}
-        queued={counts.queued}
-        maxConcurrent={settings?.maxConcurrent ?? 3}
-        daily={daily}
-        search={search}
-        onSearch={setSearch}
-        onNewTask={openNewTask}
-        onOpenQueue={openQueue}
-        onOpenSettings={openSettings}
-        onOpenAlerts={openAlerts}
-        unreadAlerts={alerts.filter((a) => !a.read).length}
-        updateAvailable={versions.some((v) => v.updateAvailable)}
-        onToggleSidebar={toggleSidebar}
-      />
-      <div className="body">
-        {sidebarOpen && (
-          <Sidebar
-            tasks={tasks}
-            activeTaskId={view.type === 'session' ? view.taskId : null}
-            search={search}
-            onSelect={openTask}
-          />
-        )}
-        <main className="main">
-          {view.type === 'session' ? (
-            active ? (
-              <SessionView
-                key={active.task.id}
-                view={active}
-                now={now}
-                onBack={backToGrid}
-                onOpen={openTask}
-              />
-            ) : (
-              <div className="empty">
-                <div>任务加载中或已不存在</div>
-                <button className="btn" onClick={backToGrid}>
-                  ← 返回宫格
-                </button>
-              </div>
-            )
-          ) : (
-            <TileGrid
+    <ThemeContext.Provider value={themePalette}>
+      <div className="app">
+        <TopBar
+          running={counts.running}
+          waiting={counts.waiting}
+          queued={counts.queued}
+          maxConcurrent={settings?.maxConcurrent ?? 3}
+          daily={daily}
+          search={search}
+          onSearch={setSearch}
+          onNewTask={openNewTask}
+          onOpenQueue={openQueue}
+          onOpenSettings={openSettings}
+          onOpenAlerts={openAlerts}
+          unreadAlerts={alerts.filter((a) => !a.read).length}
+          updateAvailable={versions.some((v) => v.updateAvailable)}
+          onToggleSidebar={toggleSidebar}
+          theme={themeId}
+          onThemeChange={handleThemeChange}
+        />
+        <div className="body">
+          {sidebarOpen && (
+            <Sidebar
               tasks={tasks}
+              activeTaskId={view.type === 'session' ? view.taskId : null}
               search={search}
-              now={now}
-              onOpen={openTask}
-              onNewTask={openNewTask}
+              onSelect={openTask}
             />
           )}
-        </main>
+          <main className="main">
+            {view.type === 'session' ? (
+              active ? (
+                <SessionView
+                  key={active.task.id}
+                  view={active}
+                  now={now}
+                  onBack={backToGrid}
+                  onOpen={openTask}
+                />
+              ) : (
+                <div className="empty">
+                  <div className="empty-icon" aria-hidden="true">
+                    🛰
+                  </div>
+                  <div className="empty-title">任务加载中或已不存在</div>
+                  <button className="btn" onClick={backToGrid}>
+                    ← 返回宫格
+                  </button>
+                </div>
+              )
+            ) : (
+              <TileGrid
+                tasks={tasks}
+                search={search}
+                now={now}
+                onOpen={openTask}
+                onNewTask={openNewTask}
+              />
+            )}
+          </main>
+        </div>
+        {newTaskOpen && (
+          <NewTaskDialog providers={providers} settings={settings} onClose={closeNewTask} onCreated={handleCreated} />
+        )}
+        {queueOpen && <QueueDrawer tasks={tasks} settings={settings} onClose={closeQueue} />}
+        {settingsOpen && settings && (
+          <SettingsDialog
+            settings={settings}
+            providers={providers}
+            versions={versions}
+            appInfo={appInfo}
+            onClose={closeSettings}
+            onSaved={handleSettingsSaved}
+          />
+        )}
+        {alertsOpen && <AlertCenter alerts={alerts} onClose={closeAlerts} onOpenTask={openTask} />}
       </div>
-      {newTaskOpen && (
-        <NewTaskDialog providers={providers} settings={settings} onClose={closeNewTask} onCreated={handleCreated} />
-      )}
-      {queueOpen && <QueueDrawer tasks={tasks} settings={settings} onClose={closeQueue} />}
-      {settingsOpen && settings && (
-        <SettingsDialog
-          settings={settings}
-          providers={providers}
-          versions={versions}
-          appInfo={appInfo}
-          onClose={closeSettings}
-          onSaved={handleSettingsSaved}
-        />
-      )}
-      {alertsOpen && <AlertCenter alerts={alerts} onClose={closeAlerts} onOpenTask={openTask} />}
-    </div>
+    </ThemeContext.Provider>
   )
 }

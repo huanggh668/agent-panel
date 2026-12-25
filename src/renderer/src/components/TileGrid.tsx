@@ -27,7 +27,13 @@ export function TileGrid({
   if (visible.length === 0) {
     return (
       <div className="empty">
-        <div>{q ? '没有匹配的任务' : '还没有任务'}</div>
+        <div className="empty-icon" aria-hidden="true">
+          {q ? '🔍' : '✦'}
+        </div>
+        <div className="empty-title">{q ? '没有匹配的任务' : '还没有任务'}</div>
+        <div className="empty-desc">
+          {q ? '换个关键词试试，或清空搜索框' : '创建一个任务，让 Claude Code / Codex 开始工作'}
+        </div>
         <button className="btn primary" onClick={onNewTask}>
           ＋ 新建任务
         </button>

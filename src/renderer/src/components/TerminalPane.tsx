@@ -2,20 +2,24 @@ import { useEffect, useRef } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
+import { useThemePalette } from '../theme'
 
 export function TerminalPane({ taskId, interactive }: { taskId: string; interactive: boolean }): JSX.Element {
   const ref = useRef<HTMLDivElement>(null)
+  const termRef = useRef<Terminal | null>(null)
+  const palette = useThemePalette()
 
   useEffect(() => {
     if (!ref.current) return
     const term = new Terminal({
       fontSize: 12,
       fontFamily: 'Consolas, "Cascadia Mono", "Courier New", monospace',
-      theme: { background: '#0d1117', foreground: '#c9d1d9' },
+      theme: palette.terminal,
       disableStdin: !interactive,
       scrollback: interactive ? 3000 : 500,
       convertEol: !interactive
     })
+    termRef.current = term
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(ref.current)
@@ -86,9 +90,16 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
       off()
       inputSub?.dispose()
       ro.disconnect()
+      if (termRef.current === term) termRef.current = null
       term.dispose()
     }
+    // 主题变化仅通过下面的 effect 更新 term.options.theme，不重建终端/重放历史
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskId, interactive])
 
-  return <div ref={ref} style={{ width: '100%', height: '100%', overflow: 'hidden' }} />
+  useEffect(() => {
+    if (termRef.current) termRef.current.options.theme = palette.terminal
+  }, [palette])
+
+  return <div ref={ref} className="term-host" />
 }

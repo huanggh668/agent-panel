@@ -1,4 +1,5 @@
 import { DEFAULT_ALERT_RULES, DEFAULT_WEBHOOK } from '../shared/defaults'
+import { isThemeId, normalizeTheme } from '../shared/themes'
 import type {
   AgentKind,
   AlertChannel,
@@ -102,7 +103,7 @@ export function sanitizeSettings(input: unknown, prev: AppSettings): AppSettings
     closeToTray: boolOr(input.closeToTray, prev.closeToTray),
     launchOnStartup: boolOr(input.launchOnStartup, prev.launchOnStartup),
     soundEnabled: boolOr(input.soundEnabled, prev.soundEnabled),
-    theme: input.theme === 'dark' || input.theme === 'light' ? input.theme : prev.theme,
+    theme: isThemeId(input.theme) ? input.theme : normalizeTheme(prev.theme),
     claudeHooksMode:
       input.claudeHooksMode === 'flag' || input.claudeHooksMode === 'global'
         ? input.claudeHooksMode
