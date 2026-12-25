@@ -1,6 +1,6 @@
 # Agent Panel 真机验收清单
 
-在安装了真实 `claude`、`codex` 的 Windows 机器上执行。常规流程使用 `npm run dev`；第 14 条（Node PATH 降级）不能直接用 `npm run dev`，需改用构建产物单独执行，见该条说明。验收时不要改动或提交测试机上的真实凭证；涉及全局配置的检查（如 `~/.claude/settings.json`、`~/.codex/config.toml`、`~/.cc-switch/`）先记录原始文件哈希与备份位置，并仅在测试机执行。
+在安装了真实 `claude`、`codex`（以及可选的 `opencode`、`omp`）的 Windows 机器上执行。常规流程使用 `npm run dev`；第 14 条（Node PATH 降级）不能直接用 `npm run dev`，需改用构建产物单独执行，见该条说明。验收时不要改动或提交测试机上的真实凭证；涉及全局配置的检查（如 `~/.claude/settings.json`、`~/.codex/config.toml`、`~/.cc-switch/`）先记录原始文件哈希与备份位置，并仅在测试机执行。
 
 1. [ ] 新建单个 Claude 任务（选 cc-switch 里的 provider）→ 终端自动打开并收到 prompt → 宫格卡片出现当前动作/Todo/token 实时更新 → 回合结束弹出完成通知。
    - 说明：当前实测 Claude 日志中未出现 `TodoWrite` 工具（见 `docs/superpowers/verification-notes.md`），清单区域可能为空；重点确认当前动作、工具调用次数与 token 实时更新。
@@ -10,8 +10,8 @@
 5. [ ] 在任务管理器中杀掉某个正在运行的终端进程 → 触发强告警（任务失败/异常中断，视退出码；Windows 上被杀进程通常以非零退出码结束），目标状态对应 `failed` 或 `interrupted`。
 6. [ ] 关闭并重开面板 → 历史任务、终端日志、token 统计保留；对已完成的 Claude 与 Codex 任务点“恢复”→ 能接回原会话上下文；恢复期间面板崩溃/退出后对应任务显示已中断。
 7. [ ] 四个告警渠道逐一验证：系统通知点击跳转任务（开发模式没有带 AUMID 的开始菜单快捷方式，Toast 归属/展示以安装版验收结果为准，可分别记录 dev 与安装版差异）；托盘 tooltip 计数正确；提示音强/普通不同；钉钉/飞书/企微 Webhook 用“发送测试”与真实告警各发一次。
-8. [ ] 设置 → 版本管理：检查更新显示本地/最新版本；一键升级成功；故意断网后点升级显示 npm 错误且旧版本仍可用；升级时已有会话不受影响。
-9. [ ] 设置 → 模型配置：需先退出 cc-switch（运行中会被拒绝）、先记录备份/哈希；仅在测试机执行，会修改真实全局配置。在 cc-switch 新增一个 provider 后点刷新可见；“设为默认”生效（cc-switch 与全局配置被更新，`backups/` 备份目录生成），确认 cc-switch 数据库 `is_current` 与全局文件一致，重启 cc-switch 后显示一致。（原第 16 条 cc-switch 写回真实切换验收已并入本条。）
+8. [ ] 设置 → 版本管理：检查更新显示本地/最新版本（Claude、Codex、OpenCode、Pi 四行；Pi 执行 `omp --version`；本机 opencode postinstall 未完成时显示本地未知属预期）；一键升级成功；故意断网后点升级显示 npm 错误且旧版本仍可用；升级时已有会话不受影响。
+9. [ ] 设置 → 模型配置：需先退出 cc-switch（运行中会被拒绝）、先记录备份/哈希；仅在测试机执行，会修改真实全局配置。在 cc-switch 新增一个 provider 后点刷新可见；Claude/Codex 的“设为默认”生效（cc-switch 与全局配置被更新，`backups/` 备份目录生成），确认 cc-switch 数据库 `is_current` 与全局文件一致，重启 cc-switch 后显示一致；OpenCode/Pi 的“设为默认”按钮应为禁用并提示在 cc-switch 中切换（直接调用主进程 set-default 返回“暂不支持”）。（原第 16 条 cc-switch 写回真实切换验收已并入本条。）
 10. [ ] 新建任务弹窗的批量模式、立即运行、模型候选；搜索框过滤侧栏与宫格；关闭窗口最小化到托盘，托盘菜单显示面板/新建任务/退出；开机自启开关生效。
 
 ## 真机待确认项（来自实现前验证笔记）
@@ -30,3 +30,15 @@
     - 数据库与 PTY 正常（新建任务、终端交互、重启后数据保留）；
     - 覆盖安装/升级后数据保留；卸载前若启用过 global 模式，先切回 flag 或检查 `~/.claude/settings.json` 中无残留的 `hook-reporter.cjs` 条目；
     - 注意开发模式与安装版共用 `%APPDATA%\agent-panel` 且单实例互斥，验收前确认未同时运行 dev 实例。
+
+## 新增功能（主题 / 四 Agent / Skills）
+
+17. [ ] **主题切换与宫格展示**：顶栏 `✦` 与「设置 → 通用 → 主题」均可在 dark / cyberpunk / aurora / sunset / matrix / midnight / light 间切换；切换时宫格、侧栏、弹窗与终端调色板即时生效（不重建会话），重启面板后保持；快速连点多个主题最终停在最后一次选择（无回弹闪烁）；点击当前已选主题不产生多余保存。浅色主题（light）下文字与主按钮可读；键盘 Tab 在宫格中只在任务卡片间移动，不进入终端预览的隐藏 textarea（Enter/Space 打开卡片）；等待确认/失败卡片有对应高亮，卡片 aria-label 包含标题、状态、Agent、provider/model、耗时、动作/错误、用量与 todo 进度。
+18. [ ] **四类 Agent 真机验收**：
+    - 回归：Claude（hooks/日志、恢复）与 Codex（隔离 `codex-homes`、notify、恢复）流程同第 1–6 条；Codex 启动后隔离 home 的 `skills/` 应包含 `~/.codex/skills` 的副本，任务内 `$skill` 可用；多个恢复子任务共享 home 时不会互相清空技能目录。
+    - Pi（omp）：A) provider 选「使用本机默认配置」新建任务 → 使用 `~/.omp/agent`（若设置了 `PI_CODING_AGENT_DIR` 环境变量则为其目录），任务完成时状态转 idle 并弹完成通知，宫格显示工具动作、用量与 todo 进度（来自 `todo` 工具结果 `details.phases`）；点恢复用 `--resume <id>` 接回会话；执行期间若出现 `stopReason:error` 且 60 秒内无重试会静默转 idle，之后迟到的重试会恢复 running 并在最终 `stop` 时完成。B) 选用 cc-switch 中的 Pi provider → 任务独立目录 `%APPDATA%\agent-panel\omp-homes\<taskId>` 生成 `models.json`（key 与 `--model provider/model` 一致）与 `config.yml`（`skills.enableClaudeUser: true`），并同步本机 `<ompAgentDir>/skills` 到 `skills/`；删除任务后该托管目录清理。C) 设置→版本管理显示 `omp --version` 的本地版本；如由独立安装器提供，注意 npm 升级后的 PATH 优先级（见 README）。
+    - OpenCode：先确认 `opencode --version` 可用（若提示 postinstall 未执行，先 `npm i -g opencode-ai@latest` 重装，不要用未验证二进制）；A) provider 选「（使用本机默认配置）」新建任务 → 终端执行 `opencode run "<prompt>"`，会话空闲后进程退出码 0 → 任务转 closed、弹出完成通知并释放并发槽启动排队任务；B) 若 cc-switch 有 opencode provider，确认注入 `OPENCODE_CONFIG_CONTENT` 且模型下拉为 `provider/model` 限定形式；C) 注意非交互模式权限请求默认自动拒绝，不自动加 `--auto`；OpenCode 暂无用量统计与恢复按钮（符合当前限制）。
+19. [ ] **Skills 自动补全**：
+    - Claude 任务输入 `/` → 弹出 `~/.claude/skills`（与项目 `.claude/skills`）的列表并可按前缀过滤；`↑/↓` 循环、`Enter`/`Tab` 插入 `/name `、`Escape` 只关补全层不关新建弹窗；点击 `⚡ Skills (n)` 打开全部列表后继续输入不会自动关闭，选中会替换当前光标处的触发 token；输入法组合期间方向键/回车不误选。
+    - 切换 Agent 后提示语与触发符正确：Codex `$`（并包含 `~/.codex/skills` 与 `~/.agents/skills`）、OpenCode `/`（包含 `~/.config/opencode/skills`、`~/.claude/skills`、`~/.agents/skills`，根级 `*.md` 生效）、Pi `/skill:`（包含 `<ompAgentDir>/skills`、`~/.claude/skills`、`~/.agent/skills`、`~/.agents/skills`），插入结果分别为 `/name `、`$name `、`/name `、`/skill:name `。
+    - 修改工作目录（含仓库子目录）后防抖重载技能列表：项目层向上扫描到最近 `.git` 为止（无 `.git` 只扫工作目录）；同名技能项目覆盖用户并标注「项目/用户」；`node_modules`/隐藏目录被忽略，符号链接/junction 技能目录被跟随；`/my-skill` 光标在中间选择后不会残留后缀；`Shift+Enter` 仍换行；切换 Agent 时旧列表立即清空，不显示上一 Agent 的技能。

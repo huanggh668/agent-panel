@@ -137,3 +137,23 @@ model-pricing top keys: version,modelsDevSync,models,deletedModelIds; models[0] 
 - Electron 45.8.2（内嵌 Node 24.24.0，NODE_MODULE_VERSION 150）。
 - 本次在 Electron 运行时下复核（`ELECTRON_RUN_AS_NODE=1 electron load-native.cjs`）：`better-sqlite3`（`:memory:` `select 1` 成功）与 `node-pty`（`spawn` 为 function，且实际 `pty.spawn` 跑通 claude/codex `--version`）均加载成功。
 - 任务 1 已实测 Electron 45.8.2 下两模块可加载；本次结果一致。系统 Node 24.22.0 下 `better-sqlite3` 也可直接 require（探针读取 cc-switch.db 成功）。
+
+## 7. 主题 / 四 Agent / Skills 阶段核实（2026-12-25，只读；未运行真实 Agent 会话/未打印凭证）
+
+### 本机 Agent 与 cc-switch 配置（只读，不记录值）
+- cc-switch `providers` 表 app_type：claude(2)、codex(2)、opencode(0)、pi(1)；`visibleApps` 为 claude/codex/opencode/pi；settings 仅有 `currentProviderClaude`/`currentProviderCodex`，`currentProviderOpenCode`/`currentProviderPi` 缺省时回退 `is_current`；`piConfigDir` 指向 `~/.omp/agent`。
+- 已安装 CLI：`claude` 2.1.358、`codex` 0.179.0、`opencode-ai` 1.19.0（`opencode --version` 报 postinstall 未运行；`%APPDATA%\npm\node_modules\opencode-ai\bin\opencode.exe` 为 479 字节占位 stub）、`omp` 19.4.9（`%LOCALAPPDATA%\omp\omp.exe`，不在 npm 全局；npm 包 `@oh-my-pi/pi-coding-agent` 的 bin 名 `omp`，npm 全局前缀 PATH 位于独立安装目录之前）。
+- `omp --help` 关键参数：`--model=<value>`（`provider/model` 精确引用）、`--session-id=<value>`（小写 UUID，可在该 ID 下启动会话）、`-r, --resume=<value>`、`--session-dir=<value>`、`--cwd`、`--no-skills`、`--skill`、`--skills`、`--profile`、`--no-title`；交互式初始 prompt 为位置参数（示例 `omp "..."`、`omp --continue "..."`）；`--help` 未声明 `--` 终止符，启动参数对以 `-` 开头的 prompt 采用前置空格规避。环境变量 `PI_CODING_AGENT_DIR` 可指定 agent 目录（已验证 `omp models list` 读取该目录下 `models.json`：`{providers:{<key>:{name,baseUrl,api,apiKey,models:[...]}}}`）。
+- omp skills 目录（官方文档 oh-my-pi：`~/.omp/agent/skills`、`.omp/skills` 向上至 repo 根、`~/.agents/skills`/`.agents/skills`、`~/.agent/skills`/`.agent/skills`、`~/.claude/skills`/`.claude/skills`（`skills.enableClaudeUser`，源码默认 false，隔离 home 的 `config.yml` 显式开启）、`~/.codex/skills`、`~/.config/opencode/skills`/`.opencode/skills`、`.github/skills`；符号链接技能目录会被跟随；会话启动时发现技能）。
+- 本机技能目录（仅目录名核对，未读取内容以外的字段）：`~/.claude/skills` 30+、`~/.codex/skills` 3（browser-harness、license-menu-sync、officecli；SKILL.md 含 UTF-8 BOM）、`~/.agents/skills` 2（officecli、reverse-engineer-anything）、`~/.omp/agent/skills` 与 `~/.config/opencode/skills` 为空。
+
+### omp 会话 JSONL 真实结构（315 个会话聚合，未记录内容）
+- 路径 `<agentDir>/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl`；顶层类型 `session / message / model_change / model_usage / title / title_change / custom / branch_summary / thinking_level_change / compaction`。
+- `message.role`：`user`（存在 `synthetic: true` 变体）、`assistant`、`toolResult`（含 `toolName`、`isError`、`details`）。
+- assistant 终止字段为 `message.stopReason`：`toolUse`(32371)/`stop`(337)/`aborted`(40)/`error`(52)/`length`(12)；无 `message.stop`。`error` 样本全部后跟重试（包括 489 秒间隔的迟到重试）；`length` 样本带 toolCall 并继续。usage 字段 `{input,output,cacheRead,cacheWrite,totalTokens,cost}`。
+- `model_usage` 条目（judge/auto-thinking/job-widget 等辅助调用）字段 `{id,model,purpose,stopReason,usage}`，与 assistant usage 的 entry id 不重复。
+- toolCall 真实参数：`bash {command,...}`、`read {path}`、`write {path,content}`、`edit` 两种（新 `{i,input:"[path#hash]\n..."}`、旧 `{path,old_string,new_string}`）、`grep {pattern,path,...}`、`glob` 多数为 `{path}`（path 即模式）或 `{path,pattern}`、`todo {op:'init'|'done'|'view', items|list|task}`；本地日志 todo op 仅见 init/done/view。
+- `todo` toolResult 成功时 `details.phases: [{name, tasks:[{content,status}]}]`，task 状态实测仅 `pending/in_progress/completed`；`isError=true` 的结果不应用；空 phases 用于清空。解析器以此为准。
+
+### OpenCode
+- 官方 CLI 文档：`opencode` 无参进入 TUI；`opencode run [message..]` 为非交互模式，在 `session.status` 变为 idle 时退出（支持 `-m/--model provider/model`、`-s/--session`、`-c/--continue`、`--format json` 等）；非交互模式权限请求默认自动拒绝（除非传 `--auto`/放宽配置），面板不自动加该参数。本机 `~/.local/share/opencode` 为空（未成功运行过）。`OPENCODE_CONFIG_CONTENT` 为内联配置（V1 采用 `provider.<id>.{npm,options:{baseURL,apiKey},models}`），模型 `-m` 需 `provider/model` 形式。

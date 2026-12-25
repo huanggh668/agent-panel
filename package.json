@@ -1,7 +1,7 @@
 {
   "name": "agent-panel",
   "version": "0.1.0",
-  "description": "Windows 桌面端 Claude Code / Codex 会话管理面板",
+  "description": "Windows 桌面端 Claude Code / Codex / OpenCode / Pi 会话管理面板",
   "main": "./out/main/index.js",
   "private": true,
   "scripts": {
