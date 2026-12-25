@@ -1,17 +1,17 @@
 import type { DB } from '../db/db'
 import { insertAlert, setAlertDelivery } from '../db/alertRepo'
-import { ALERT_STRONG_TYPES } from '../../shared/defaults'
+import { ALERT_STRONG_TYPES, DEFAULT_SETTINGS } from '../../shared/defaults'
 import type { Alert, AlertLevel, AlertType, AppSettings, DeliveryMap, Task, WebhookConfig } from '../../shared/types'
 import { evaluatePeriodicAlerts } from './alertRules'
+import type { WebhookMessage, WebhookResult } from './webhook'
+
+export type { WebhookMessage, WebhookResult }
 
 export interface NotifierHooks {
   toast(alert: Alert, task: Task): void
   trayUpdate(): void
   sound(level: AlertLevel): void
-  webhook(
-    cfg: WebhookConfig,
-    msg: { title: string; body: string; level: AlertLevel }
-  ): Promise<{ ok: boolean; error?: string }>
+  webhook(cfg: WebhookConfig, msg: WebhookMessage): Promise<WebhookResult>
 }
 
 export const ALERT_TITLES: Record<AlertType, string> = {
@@ -43,14 +43,15 @@ export class AlertService {
   raise(task: Task, type: AlertType, message: string): Alert | null {
     const now = this.clock()
     const settings = this.deps.getSettings()
+    const rules = settings.alertRules ?? DEFAULT_SETTINGS.alertRules
     const key = `${task.id}:${type}`
     const last = this.lastSent.get(key)
-    if (last !== undefined && now - last < settings.alertRules.dedupeMinutes * 60_000) return null
-    this.lastSent.set(key, now)
+    if (last !== undefined && now - last < rules.dedupeMinutes * 60_000) return null
 
     const level: AlertLevel = ALERT_STRONG_TYPES.includes(type) ? 'strong' : 'normal'
-    const channels = settings.alertRules.channels[type]
+    const channels = rules.channels?.[type] ?? DEFAULT_SETTINGS.alertRules.channels[type]
     const alert = insertAlert(this.deps.db, { taskId: task.id, type, level, message, ts: now })
+    this.lastSent.set(key, now)
     const deliveries: DeliveryMap = {}
     if (channels.toast) {
       this.deps.notifier.toast(alert, task)
@@ -65,20 +66,36 @@ export class AlertService {
       deliveries.sound = { ok: true }
     }
     setAlertDelivery(this.deps.db, alert.id, deliveries)
-    if (channels.webhook && settings.webhook.type && settings.webhook.url) {
-      const cfg = settings.webhook
-      const msg = { title: `[${ALERT_TITLES[type]}] ${task.title}`, body: message, level }
-      void this.deps.notifier
-        .webhook(cfg, msg)
-        .then((r) => {
-          deliveries.webhook = r
-          setAlertDelivery(this.deps.db, alert.id, deliveries)
-          this.deps.notifier.trayUpdate()
+    const webhook = settings.webhook
+    if (channels.webhook && webhook?.type && webhook?.url) {
+      const cfg = webhook
+      const msg: WebhookMessage = { title: `[${ALERT_TITLES[type]}] ${task.title}`, body: message, level }
+      const send = Promise.resolve()
+        .then(() => this.deps.notifier.webhook(cfg, msg))
+        .then(
+          (r) => {
+            deliveries.webhook = r
+          },
+          (e) => {
+            deliveries.webhook = { ok: false, error: e instanceof Error ? e.message : String(e) }
+          }
+        )
+        .then(() => {
+          try {
+            setAlertDelivery(this.deps.db, alert.id, deliveries)
+          } catch {
+            /* ignore */
+          }
+          try {
+            this.deps.notifier.trayUpdate()
+          } catch {
+            /* ignore */
+          }
         })
-        .catch((e) => {
-          deliveries.webhook = { ok: false, error: e instanceof Error ? e.message : String(e) }
-          setAlertDelivery(this.deps.db, alert.id, deliveries)
+        .catch(() => {
+          /* 链尾兜底，避免未处理拒绝 */
         })
+      void send
     }
     alert.deliveries = deliveries
     return alert
@@ -91,13 +108,14 @@ export class AlertService {
   ): void {
     const now = this.clock()
     const settings = this.deps.getSettings()
+    const rules = settings.alertRules ?? DEFAULT_SETTINGS.alertRules
     for (const task of tasks) {
       const candidates = evaluatePeriodicAlerts({
         task,
         statusSince: statusSince.get(task.id) ?? now,
         lastActivityAt: lastActivityAt(task.id),
         now,
-        rules: settings.alertRules
+        rules
       })
       for (const c of candidates) this.raise(task, c.type, c.message)
     }
