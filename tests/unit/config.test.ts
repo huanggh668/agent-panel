@@ -2,35 +2,73 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { afterEach, describe, expect, it } from 'vitest'
-import { extractModels, loadProviderSnapshot, readProviderSnapshot } from '../../src/main/config/ccSwitch'
-import { computeCost, parsePricing } from '../../src/main/config/pricing'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  extractModels,
+  loadProviderSnapshot,
+  readProviderSnapshot,
+  redactSnapshot
+} from '../../src/main/config/ccSwitch'
+import { computeCost, findPrice, loadPricing, parsePricing } from '../../src/main/config/pricing'
 import { openDb } from '../../src/main/db/db'
+import type { DB } from '../../src/main/db/db'
 import { SETTINGS_KEY_CCSWITCH } from '../../src/shared/defaults'
 
 const tmpDirs: string[] = []
-function makeCcSwitchDir(): string {
+
+interface DirOptions {
+  /** undefined = default settings.json; null = no settings.json; string = raw content */
+  settings?: unknown
+  setup?: (db: Database.Database) => void
+}
+
+function makeCcsDir(opts: DirOptions = {}): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccswitch-'))
   tmpDirs.push(dir)
   const db = new Database(path.join(dir, 'cc-switch.db'))
-  db.exec(`CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, website_url TEXT, category TEXT, notes TEXT, cost_multiplier TEXT, is_current INTEGER);
-           CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)`)
-  db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-    'c1', 'claude', 'oksec',
-    JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
-    'https://oksec.com', 'custom', '备注', '1.5', 1
-  )
-  db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-    'x1', 'codex', 'oksec-codex',
-    JSON.stringify({ auth: { OPENAI_API_KEY: 'sk-x' }, config: 'model = "deepseek-flash"\nmodel_provider = "custom"', modelCatalog: { models: [{ model: 'deepseek-flash' }, { model: 'gpt-5' }] } }),
-    null, null, null, 1.0, 1
-  )
-  db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('g1', 'gemini', 'ignored', '{}', null, null, null, '1', 1)
-  db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.oksec.com')
-  db.close()
-  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ currentProviderClaude: 'c1', currentProviderCodex: 'x1' }))
+  try {
+    db.exec(`CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, website_url TEXT, category TEXT, notes TEXT, cost_multiplier TEXT, is_current INTEGER);
+             CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)`)
+    db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+      'c1', 'claude', 'oksec',
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.oksec.com', ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4-flash[1M]', ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'deepseek-v4-flash' } }),
+      'https://oksec.com', 'custom', '备注', '1.5', 1
+    )
+    db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
+      'x1', 'codex', 'oksec-codex',
+      JSON.stringify({ auth: { OPENAI_API_KEY: 'sk-x' }, config: 'model = "deepseek-flash"\nmodel_provider = "custom"', modelCatalog: { models: [{ model: 'deepseek-flash' }, { model: 'gpt-5' }] } }),
+      null, null, null, 1.0, 1
+    )
+    db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('g1', 'gemini', 'ignored', '{}', null, null, null, '1', 1)
+    db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://ai.oksec.com')
+    opts.setup?.(db)
+  } finally {
+    db.close()
+  }
+  const settingsPath = path.join(dir, 'settings.json')
+  if (opts.settings === undefined) {
+    fs.writeFileSync(settingsPath, JSON.stringify({ currentProviderClaude: 'c1', currentProviderCodex: 'x1' }))
+  } else if (typeof opts.settings === 'string') {
+    fs.writeFileSync(settingsPath, opts.settings)
+  } else if (opts.settings !== null) {
+    fs.writeFileSync(settingsPath, JSON.stringify(opts.settings))
+  }
   return dir
 }
+
+function makeCcSwitchDir(): string {
+  return makeCcsDir()
+}
+
+function putCache(db: DB, raw: string): void {
+  db.prepare('INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)').run(SETTINGS_KEY_CCSWITCH, raw)
+}
+
+function missingDir(): string {
+  return path.join(os.tmpdir(), `ccswitch-missing-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+}
+
+const EMPTY_SNAPSHOT = { fetchedAt: 0, fromCache: true, providers: [], defaults: { claude: null, codex: null } }
 
 afterEach(() => {
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true })
@@ -66,6 +104,156 @@ describe('ccSwitch', () => {
   it('extracts models from config strings', () => {
     expect(extractModels('codex', { config: 'model = "gpt-5"\n' })).toEqual(['gpt-5'])
   })
+
+  it('extracts models from claude env, codex catalog and TOML config variants', () => {
+    expect(extractModels('codex', { config: "model = 'gpt-5-toml'\n" })).toEqual(['gpt-5-toml'])
+    expect(extractModels('codex', { config: 'model_provider = "custom"\nmodel="a"' })).toEqual(['a'])
+    expect(extractModels('codex', { config: 'x = 1' })).toEqual([])
+    expect(extractModels('codex', { modelCatalog: { models: [{ model: 'a' }, { model: 1 }, null, {}, { model: 'b' }] } })).toEqual(['a', 'b'])
+    expect(
+      extractModels('claude', {
+        env: {
+          ANTHROPIC_MODEL: 'm1',
+          ANTHROPIC_DEFAULT_SONNET_MODEL: 'm2',
+          ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'display-name',
+          ANTHROPIC_BASE_URL: 'https://example.com',
+          EMPTY_MODEL: ''
+        }
+      })
+    ).toEqual(['m1', 'm2'])
+    expect(extractModels('claude', { env: 'nope' })).toEqual([])
+  })
+
+  it('filters provider_endpoints by app_type', () => {
+    const dir = makeCcsDir({
+      setup(db) {
+        db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'codex', 'https://wrong.example')
+        db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'gemini', 'https://wrong2.example')
+        db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('c1', 'claude', 'https://second.example')
+        db.prepare('INSERT INTO provider_endpoints VALUES (?,?,?)').run('x1', 'claude', 'https://wrong3.example')
+      }
+    })
+    const snap = readProviderSnapshot(dir, 1)
+    expect(snap.providers.find((p) => p.id === 'c1')!.endpoints).toEqual(['https://ai.oksec.com', 'https://second.example'])
+    expect(snap.providers.find((p) => p.id === 'x1')!.endpoints).toEqual([])
+  })
+
+  it('falls back to is_current when settings.json default no longer exists', () => {
+    const dir = makeCcsDir({
+      settings: { currentProviderClaude: 'ghost', currentProviderCodex: 'ghost2' },
+      setup(db) {
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('c2', 'claude', 'other', '{}', null, null, null, '1', 0)
+        db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run('x2', 'codex', 'other-codex', '{}', null, null, null, '1', 0)
+      }
+    })
+    const snap = readProviderSnapshot(dir, 1)
+    expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
+    expect(snap.providers.find((p) => p.id === 'c1')!.isCurrent).toBe(true)
+    expect(snap.providers.find((p) => p.id === 'c2')!.isCurrent).toBe(false)
+    expect(snap.providers.find((p) => p.id === 'x1')!.isCurrent).toBe(true)
+    expect(snap.providers.find((p) => p.id === 'x2')!.isCurrent).toBe(false)
+  })
+
+  it('defaults to null when neither settings default nor is_current resolves', () => {
+    const dir = makeCcsDir({
+      settings: { currentProviderClaude: 'ghost' },
+      setup(db) {
+        db.prepare('UPDATE providers SET is_current = 0').run()
+      }
+    })
+    const snap = readProviderSnapshot(dir, 1)
+    expect(snap.defaults).toEqual({ claude: null, codex: null })
+    expect(snap.providers.every((p) => !p.isCurrent)).toBe(true)
+  })
+
+  it('falls back to is_current when settings.json is missing or corrupt', () => {
+    for (const settings of ['{not json', null]) {
+      const dir = makeCcsDir({ settings })
+      const snap = readProviderSnapshot(dir, 1)
+      expect(snap.defaults).toEqual({ claude: 'c1', codex: 'x1' })
+      expect(snap.providers.find((p) => p.id === 'c1')!.isCurrent).toBe(true)
+      expect(snap.providers.find((p) => p.id === 'x1')!.isCurrent).toBe(true)
+    }
+  })
+
+  it('rejects malformed cached snapshots and returns an empty snapshot', () => {
+    const db = openDb(':memory:')
+    const invalid = [
+      'null',
+      '[]',
+      '"str"',
+      '42',
+      '{bad json',
+      JSON.stringify({ fetchedAt: 'x', providers: [], defaults: { claude: null, codex: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: 'nope', defaults: { claude: null, codex: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: [] }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: { claude: 1, codex: null } }),
+      JSON.stringify({ fetchedAt: 1, providers: [], defaults: [] })
+    ]
+    for (const raw of invalid) {
+      putCache(db, raw)
+      expect(loadProviderSnapshot(db, missingDir()), raw).toEqual(EMPTY_SNAPSHOT)
+    }
+  })
+
+  it('accepts a well-formed cached snapshot', () => {
+    const db = openDb(':memory:')
+    const valid = { fetchedAt: 42, fromCache: false, providers: [], defaults: { claude: null, codex: 'x1' } }
+    putCache(db, JSON.stringify(valid))
+    expect(loadProviderSnapshot(db, missingDir())).toEqual({ ...valid, fromCache: true })
+  })
+
+  it('keeps the live snapshot when persisting the cache fails', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const fakeDb = {
+        prepare(sql: string) {
+          if (sql.startsWith('INSERT')) throw new Error('disk full')
+          return { get: () => undefined }
+        }
+      } as unknown as DB
+      const snap = loadProviderSnapshot(fakeDb, makeCcSwitchDir(), 999)
+      expect(snap.fromCache).toBe(false)
+      expect(snap.fetchedAt).toBe(999)
+      expect(snap.providers.map((p) => p.id).sort()).toEqual(['c1', 'x1'])
+      expect(warn).toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('redacts credentials without mutating the original snapshot', () => {
+    const snap = readProviderSnapshot(makeCcSwitchDir(), 7)
+    const redacted = redactSnapshot(snap)
+    expect(redacted).not.toBe(snap)
+    expect(redacted.providers).not.toBe(snap.providers)
+    expect(redacted.defaults).not.toBe(snap.defaults)
+    expect(redacted.providers.every((p) => Object.keys(p.settingsConfig).length === 0)).toBe(true)
+
+    const r = redacted.providers.find((p) => p.id === 'c1')!
+    expect(r.name).toBe('oksec')
+    expect(r.appType).toBe('claude')
+    expect(r.endpoints).toEqual(['https://ai.oksec.com'])
+    expect(r.models).toEqual(['deepseek-v4-flash[1M]'])
+    expect(r.costMultiplier).toBe(1.5)
+    expect(r.isCurrent).toBe(true)
+    expect(redacted.defaults).toEqual({ claude: 'c1', codex: 'x1' })
+
+    const text = JSON.stringify(redacted)
+    expect(text).not.toContain('sk-test')
+    expect(text).not.toContain('sk-x')
+    expect(text).not.toContain('ANTHROPIC_AUTH_TOKEN')
+    expect(text).not.toContain('OPENAI_API_KEY')
+
+    // the original snapshot still carries the credentials for offline spawn
+    expect(snap.providers.find((p) => p.id === 'c1')!.settingsConfig).toMatchObject({ env: { ANTHROPIC_AUTH_TOKEN: 'sk-test' } })
+    expect(snap.providers.find((p) => p.id === 'x1')!.settingsConfig).toMatchObject({ auth: { OPENAI_API_KEY: 'sk-x' } })
+
+    r.name = 'changed'
+    expect(redacted.providers.find((p) => p.id === 'c1')!.settingsConfig).toEqual({})
+    expect(snap.providers.find((p) => p.id === 'c1')!.name).toBe('oksec')
+  })
 })
 
 describe('pricing', () => {
@@ -85,5 +273,108 @@ describe('pricing', () => {
   it('marks unknown models', () => {
     expect(computeCost({ input: 10, output: 10, cacheRead: 0, cacheWrite: 0 }, 'nope', prices, 1)).toEqual({ costUsd: null, costUnknown: true })
     expect(computeCost({ input: 10, output: 10, cacheRead: 0, cacheWrite: 0 }, null, prices, 1).costUnknown).toBe(true)
+  })
+
+  it('falls back to multiplier 1 for non-positive or non-finite multipliers', () => {
+    const base = computeCost({ input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }, 'deepseek-v4-flash', prices, 1).costUsd!
+    expect(base).toBeCloseTo(1, 5)
+    for (const m of [0, -2, NaN, Infinity, -Infinity]) {
+      const r = computeCost({ input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }, 'deepseek-v4-flash', prices, m)
+      expect(r.costUnknown).toBe(false)
+      expect(r.costUsd).toBeCloseTo(base, 5)
+    }
+  })
+
+  it('matches prices case-insensitively, strips suffixes and prefers the longest forward prefix', () => {
+    const p = parsePricing({
+      models: [
+        { modelId: 'DeepSeek-V4-Flash', inputCostPerMillion: 1, outputCostPerMillion: 2 },
+        { modelId: 'gpt-5', inputCostPerMillion: 1.25, outputCostPerMillion: 10 },
+        { modelId: 'gpt-5-mini', inputCostPerMillion: 0.25, outputCostPerMillion: 2 }
+      ]
+    })
+    expect(findPrice(p, 'deepseek-v4-flash[1M]')?.inputPerMillion).toBe(1)
+    expect(findPrice(p, 'DEEPSEEK-V4-FLASH')?.inputPerMillion).toBe(1)
+    expect(findPrice(p, 'gpt-5-mini-2026')?.inputPerMillion).toBe(0.25)
+    expect(findPrice(p, 'gpt-5-2026')?.inputPerMillion).toBe(1.25)
+    expect(findPrice(p, 'nope')).toBeNull()
+    expect(findPrice(p, '')).toBeNull()
+    expect(findPrice(p, null)).toBeNull()
+  })
+
+  it('uses reverse prefix only when the candidate is unique', () => {
+    const unique = parsePricing({
+      models: [{ modelId: 'claude-sonnet-4-20250514', inputCostPerMillion: 3, outputCostPerMillion: 15 }]
+    })
+    expect(findPrice(unique, 'claude-sonnet-4')?.inputPerMillion).toBe(3)
+
+    const ambiguous = parsePricing({
+      models: [
+        { modelId: 'gpt-5-mini', inputCostPerMillion: 0.25, outputCostPerMillion: 2 },
+        { modelId: 'gpt-5-luna', inputCostPerMillion: 0.5, outputCostPerMillion: 4 }
+      ]
+    })
+    expect(findPrice(ambiguous, 'gpt-5')).toBeNull()
+  })
+
+  it('validates price entries and fields', () => {
+    const p = parsePricing({
+      models: [
+        { modelId: 'valid-num', inputCostPerMillion: 1, outputCostPerMillion: 2, cacheReadCostPerMillion: 0.5, cacheCreationCostPerMillion: 3 },
+        { modelId: 'valid-str', inputCostPerMillion: '1.5', outputCostPerMillion: ' 2 ', cacheReadCostPerMillion: 'bad', cacheCreationCostPerMillion: -1 },
+        { modelId: 'missing-output', inputCostPerMillion: 1 },
+        { modelId: 'bad-input', inputCostPerMillion: 'abc', outputCostPerMillion: 2 },
+        { modelId: 'neg-input', inputCostPerMillion: -1, outputCostPerMillion: 2 },
+        { modelId: 'bool-input', inputCostPerMillion: true, outputCostPerMillion: 2 },
+        { modelId: 'null-input', inputCostPerMillion: null, outputCostPerMillion: 2 },
+        { modelId: 'empty-input', inputCostPerMillion: '', outputCostPerMillion: 2 },
+        { modelId: 'nan-input', inputCostPerMillion: 'NaN', outputCostPerMillion: 2 },
+        { modelId: '', inputCostPerMillion: 1, outputCostPerMillion: 2 },
+        { inputCostPerMillion: 1, outputCostPerMillion: 2 },
+        null,
+        'string-entry'
+      ]
+    })
+    expect([...p.keys()].sort()).toEqual(['valid-num', 'valid-str'])
+    expect(p.get('valid-num')).toEqual({ inputPerMillion: 1, outputPerMillion: 2, cacheReadPerMillion: 0.5, cacheCreationPerMillion: 3 })
+    expect(p.get('valid-str')).toEqual({ inputPerMillion: 1.5, outputPerMillion: 2, cacheReadPerMillion: 0, cacheCreationPerMillion: 0 })
+    expect(parsePricing(null).size).toBe(0)
+    expect(parsePricing({ models: 'x' }).size).toBe(0)
+    expect(parsePricing({}).size).toBe(0)
+  })
+
+  it('loads pricing from cc-switch first, then falls back when missing, empty or invalid', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pricing-'))
+    tmpDirs.push(root)
+    const ccDir = path.join(root, 'cc')
+    const fallback = path.join(root, 'fallback.json')
+    fs.mkdirSync(ccDir)
+    const primary = path.join(ccDir, 'model-pricing.json')
+    const writeFallback = (content: string) => fs.writeFileSync(fallback, content)
+    writeFallback(JSON.stringify({ models: [{ modelId: 'fallback-model', inputCostPerMillion: 2, outputCostPerMillion: 4 }] }))
+
+    // primary missing -> fallback
+    expect(loadPricing(ccDir, fallback).get('fallback-model')?.inputPerMillion).toBe(2)
+    // primary present but empty object -> fallback
+    fs.writeFileSync(primary, '{}')
+    expect(loadPricing(ccDir, fallback).get('fallback-model')?.inputPerMillion).toBe(2)
+    // primary present with empty models array -> fallback
+    fs.writeFileSync(primary, JSON.stringify({ models: [] }))
+    expect(loadPricing(ccDir, fallback).get('fallback-model')?.inputPerMillion).toBe(2)
+    // primary present but only invalid entries -> fallback
+    fs.writeFileSync(primary, JSON.stringify({ models: [{ modelId: 'bad', inputCostPerMillion: 'x', outputCostPerMillion: 1 }] }))
+    expect(loadPricing(ccDir, fallback).get('fallback-model')?.inputPerMillion).toBe(2)
+    // primary present but malformed JSON -> fallback
+    fs.writeFileSync(primary, '{not json')
+    expect(loadPricing(ccDir, fallback).get('fallback-model')?.inputPerMillion).toBe(2)
+    // valid non-empty primary wins
+    fs.writeFileSync(primary, JSON.stringify({ models: [{ modelId: 'primary-model', inputCostPerMillion: '3', outputCostPerMillion: '6' }] }))
+    const p = loadPricing(ccDir, fallback)
+    expect(p.get('primary-model')?.inputPerMillion).toBe(3)
+    expect(p.has('fallback-model')).toBe(false)
+    // both empty -> empty map
+    fs.writeFileSync(primary, '{}')
+    writeFallback('{}')
+    expect(loadPricing(ccDir, fallback).size).toBe(0)
   })
 })
