@@ -7171,6 +7171,8 @@ export default function App(): JSX.Element {
 运行：`npm run typecheck && npm run build`
 预期：通过。
 
+> 实现修订（审查后）：AlertCenter 与 SettingsDialog 采用 overlay `onMouseDown` 目标判定 + Escape（IME 防护）+ 统一 `busyBlockClose`（saving/upgrading/设为默认/刷新/检查/Webhook 测试）约束关闭与保存；全部异步 IPC 失败用 `formatIpcError` 行内反馈并加 `mountedRef` 防卸载后回调/状态更新；SettingsDialog 升级状态机用 `activeAgentRef` 过滤事件并按 agent 匹配，`upgrading` 仅在 `await upgradeAgent`（主进程完成 checkAll 后）的 `finally` 清除，检查与升级互斥、输出自动滚动；告警/队列数值改为字符串输入态，失焦/保存时用共享 `parseClampedInt` 解析夹紧（空/非法行内报错，不静默改值）；Webhook 测试用序号守卫丢弃过期结果，URL 校验抽到共享 `isValidWebhookUrl`（前缀 + new URL + 无空白/控制字符 + 2048 与主进程对齐），secret 输入为 password；cc-switch 来自缓存时禁用“设为默认”，确认文案按 agent 精确到全局文件并展示备份目录，升级确认含包名；集成状态显示 Node.js 可用性并在 `nodeAvailable=false` 时黄色告警且禁用检查/升级；两弹窗 `memo` 防每秒 tick 重渲染；AlertCenter “查看”仅调 `onOpenTask`、已读操作加同步防重。单测 15 文件 / 333 用例。已知限制：App 事件（new-task/open-task）仍可在升级中强制关闭设置弹窗（主进程升级继续，完成后 versions-changed 刷新；残留输出被忽略）；主进程 Webhook URL 校验仍仅前缀正则+长度（渲染层更严格，方向安全）。
+
 - [ ] **步骤 5：Commit**
 
 ```bash
