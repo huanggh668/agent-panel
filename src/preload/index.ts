@@ -9,6 +9,7 @@ import type {
   DailyTotals,
   NewTaskInput,
   ProviderSnapshot,
+  SkillInfo,
   Task,
   TaskView,
   VersionInfo,
@@ -78,6 +79,10 @@ const api = {
   checkVersions: (): Promise<VersionInfo[]> => invoke(IPC.versionsCheck),
   upgradeAgent: (agent: AgentKind): Promise<{ ok: boolean; error?: string }> =>
     invoke(IPC.versionsUpgrade, agent),
+
+  // skills
+  listSkills: (agent: AgentKind, workdir: string): Promise<SkillInfo[]> =>
+    invoke(IPC.skillsList, agent, workdir),
 
   // app
   appInfo: (): Promise<AppInfo> => invoke(IPC.appInfo),

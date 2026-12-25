@@ -4,13 +4,14 @@ import path from 'node:path'
 import { app, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import { IPC } from '../shared/ipc'
 import { isAgentKind } from '../shared/defaults'
-import type { AppInfo, AppSettings } from '../shared/types'
+import type { AppInfo, AppSettings, SkillInfo } from '../shared/types'
 import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
 import { getDailyTotals, dayKey } from './db/usageRepo'
 import { sendWebhook } from './alerts/webhook'
 import { setDefaultProvider } from './config/ccSwitchWriter'
 import { redactSnapshot } from './config/ccSwitch'
 import { defaultVersionDeps } from './version/versionManager'
+import { scanSkillsForAgent } from './skills/skillScanner'
 import { ensureGlobalClaudeHooks } from './sessions/hooksSettings'
 import {
   clampInt,
@@ -257,6 +258,17 @@ export function registerIpc(ctx: AppContext): void {
       ctx.emit({ type: 'versions-changed', versions: versions.getCached() })
     }
     return r
+  })
+
+  // ---- skills ----
+  ipcMain.handle(IPC.skillsList, (_e, agent: unknown, workdir: unknown): SkillInfo[] => {
+    if (!isAgentKind(agent)) return []
+    if (typeof workdir !== 'string' || workdir.length > 1024 || workdir.includes('\0')) return []
+    try {
+      return scanSkillsForAgent({ agent, workdir, homeDir: ctx.paths.homeDir })
+    } catch {
+      return []
+    }
   })
 
   // ---- app ----

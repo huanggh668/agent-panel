@@ -1,0 +1,354 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import type { AgentKind, SkillInfo } from '../../shared/types'
+
+const MAX_SKILLS = 200
+const MAX_DESCRIPTION_LENGTH = 240
+const MAX_SKILL_FILE_BYTES = 64 * 1024
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+const SKILL_DIRS: Record<AgentKind, { user: string[]; project: string[] }> = {
+  claude: {
+    user: ['.claude/skills'],
+    project: ['.claude/skills']
+  },
+  codex: {
+    user: ['.codex/skills'],
+    project: ['.agents/skills', '.codex/skills']
+  },
+  opencode: {
+    user: ['.config/opencode/skills', '.claude/skills', '.agents/skills'],
+    project: ['.opencode/skills', '.claude/skills', '.agents/skills']
+  },
+  pi: {
+    user: ['.omp/agent/skills', '.claude/skills', '.agents/skills'],
+    project: ['.omp/skills', '.claude/skills', '.agents/skills', '.codex/skills', '.opencode/skills']
+  }
+}
+
+const ROOT_MARKDOWN_AGENTS: ReadonlySet<AgentKind> = new Set(['opencode', 'pi'])
+
+function foldWhitespace(value: string): string {
+  return value.replace(/\s+/g, ' ').trim()
+}
+
+function unquote(raw: string): string {
+  const s = raw.trim()
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\"/g, '"')
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replace(/''/g, "'")
+  }
+  return s
+}
+
+/** 解析标量值：支持块标量（> / >- / | / |-）、普通（含缩进续行）与成对引号。 */
+function parseScalar(rest: string, contLines: string[]): string {
+  const block = /^([>|])([+-]?)$/.exec(rest)
+  if (block) {
+    const style = block[1]
+    const chomp = block[2]
+    let minIndent = Number.POSITIVE_INFINITY
+    for (const line of contLines) {
+      if (line.trim() === '') continue
+      const m = /^[ \t]*/.exec(line)
+      const indent = m ? m[0].length : 0
+      if (indent < minIndent) minIndent = indent
+    }
+    if (!Number.isFinite(minIndent)) minIndent = 0
+    const stripped = contLines.map((line) => (line.trim() === '' ? '' : line.slice(minIndent)))
+    let content = style === '|' ? stripped.join('\n') : stripped.join(' ')
+    if (chomp === '-') {
+      content = content.replace(/\n+$/, '')
+    } else {
+      content = `${content}\n`
+    }
+    return content
+  }
+
+  const parts = [rest, ...contLines.map((line) => line.trim()).filter(Boolean)].filter(Boolean)
+  return unquote(parts.join(' '))
+}
+
+export function parseSkillFrontmatter(text: string): {
+  name: string | null
+  description: string | null
+} {
+  const empty = { name: null, description: null }
+  if (typeof text !== 'string' || text.length === 0) return empty
+  let src = text
+  if (src.charCodeAt(0) === 0xfeff) src = src.slice(1)
+  src = src.replace(/\r\n?/g, '\n')
+  const lines = src.split('\n')
+  if (lines.length < 2 || lines[0].trim() !== '---') return empty
+  let closeIndex = -1
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trim() === '---') {
+      closeIndex = i
+      break
+    }
+  }
+  if (closeIndex === -1) return empty
+
+  const result: { name: string | null; description: string | null } = { name: null, description: null }
+  let i = 1
+  while (i < closeIndex) {
+    const line = lines[i]
+    if (line.trim() === '' || /^\s/.test(line)) {
+      i++
+      continue
+    }
+    const match = /^([A-Za-z0-9_-]+)[ \t]*:(.*)$/.exec(line)
+    if (!match) {
+      i++
+      continue
+    }
+    const key = match[1]
+    const rest = match[2].trim()
+
+    let j = i + 1
+    const cont: string[] = []
+    while (j < closeIndex) {
+      const next = lines[j]
+      if (next.trim() === '') {
+        cont.push('')
+        j++
+        continue
+      }
+      if (/^\s/.test(next)) {
+        cont.push(next)
+        j++
+        continue
+      }
+      break
+    }
+    while (cont.length > 0 && cont[cont.length - 1].trim() === '') cont.pop()
+
+    if (key === 'name' || key === 'description') {
+      const raw = parseScalar(rest, cont)
+      if (key === 'name') {
+        if (result.name === null) {
+          const value = raw.trim()
+          result.name = value ? value : null
+        }
+      } else if (result.description === null) {
+        result.description = foldWhitespace(raw)
+      }
+    }
+    i = j
+  }
+  return result
+}
+
+function readFileLimited(file: string, maxBytes: number): string | null {
+  let fd: number | null = null
+  try {
+    fd = fs.openSync(file, 'r')
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile()) return null
+    const length = Math.min(stat.size, maxBytes)
+    if (length <= 0) return ''
+    const buffer = Buffer.alloc(length)
+    let offset = 0
+    while (offset < length) {
+      const n = fs.readSync(fd, buffer, offset, length - offset, offset)
+      if (n <= 0) break
+      offset += n
+    }
+    return buffer.subarray(0, offset).toString('utf8')
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        // 忽略关闭失败
+      }
+    }
+  }
+}
+
+function isRegularFile(file: string): boolean {
+  try {
+    return fs.lstatSync(file).isFile()
+  } catch {
+    return false
+  }
+}
+
+function truncateDescription(value: string): string {
+  const folded = foldWhitespace(value)
+  const chars = Array.from(folded)
+  if (chars.length <= MAX_DESCRIPTION_LENGTH) return folded
+  return `${chars.slice(0, MAX_DESCRIPTION_LENGTH - 1).join('')}…`
+}
+
+function normalizeName(raw: string | null): string | null {
+  if (raw === null) return null
+  const trimmed = raw.trim()
+  return NAME_RE.test(trimmed) ? trimmed : null
+}
+
+interface ScanState {
+  results: SkillInfo[]
+  seen: Set<string>
+}
+
+function tryAddSkill(state: ScanState, name: string | null, description: string | null, scope: SkillInfo['scope']): void {
+  if (state.results.length >= MAX_SKILLS) return
+  if (name === null || state.seen.has(name)) return
+  state.seen.add(name)
+  state.results.push({
+    name,
+    description: truncateDescription(description ?? ''),
+    scope
+  })
+}
+
+function readSkillMeta(file: string, fallbackName: string): { name: string | null; description: string } | null {
+  const content = readFileLimited(file, MAX_SKILL_FILE_BYTES)
+  if (content === null) return null
+  const fm = parseSkillFrontmatter(content)
+  const name = normalizeName(fm.name ?? fallbackName)
+  return { name, description: fm.description ?? '' }
+}
+
+function scanSkillsDir(rootDir: string, scope: SkillInfo['scope'], agent: AgentKind, state: ScanState): void {
+  if (state.results.length >= MAX_SKILLS) return
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+
+  for (const entry of entries) {
+    if (state.results.length >= MAX_SKILLS) return
+    if (!entry.isDirectory()) continue
+    if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+    const skillFile = path.join(rootDir, entry.name, 'SKILL.md')
+    if (!isRegularFile(skillFile)) continue
+    const meta = readSkillMeta(skillFile, entry.name)
+    if (!meta) continue
+    tryAddSkill(state, meta.name, meta.description, scope)
+  }
+
+  if (!ROOT_MARKDOWN_AGENTS.has(agent)) return
+  for (const entry of entries) {
+    if (state.results.length >= MAX_SKILLS) return
+    if (!entry.isFile()) continue
+    if (entry.name.startsWith('.')) continue
+    const lower = entry.name.toLowerCase()
+    if (!lower.endsWith('.md') || lower === 'readme.md') continue
+    const file = path.join(rootDir, entry.name)
+    if (!isRegularFile(file)) continue
+    const base = entry.name.slice(0, -3)
+    const meta = readSkillMeta(file, base)
+    if (!meta) continue
+    tryAddSkill(state, meta.name, meta.description, scope)
+  }
+}
+
+function exists(target: string): boolean {
+  try {
+    return fs.existsSync(target)
+  } catch {
+    return false
+  }
+}
+
+function isDirectory(dir: string): boolean {
+  try {
+    return fs.statSync(dir).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function findGitRoot(startDir: string): string | null {
+  let current = startDir
+  for (let depth = 0; depth < 64; depth++) {
+    if (exists(path.join(current, '.git'))) return current
+    const parent = path.dirname(current)
+    if (parent === current) return null
+    current = parent
+  }
+  return null
+}
+
+function projectLayers(workdir: string): string[] {
+  const trimmed = workdir.trim()
+  if (!trimmed) return []
+  let resolved: string
+  try {
+    resolved = path.resolve(trimmed)
+  } catch {
+    return []
+  }
+  if (!isDirectory(resolved)) return []
+  const gitRoot = findGitRoot(resolved)
+  const layers: string[] = []
+  let current = resolved
+  for (let depth = 0; depth < 64; depth++) {
+    layers.push(current)
+    if (gitRoot === null || current === gitRoot) break
+    const parent = path.dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return layers
+}
+
+function dirKey(dir: string): string {
+  const normalized = path.normalize(dir)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function resolveRelDir(base: string, rel: string): string {
+  return path.join(base, ...rel.split('/'))
+}
+
+export function scanSkillsForAgent(opts: {
+  agent: AgentKind
+  workdir: string
+  homeDir: string
+}): SkillInfo[] {
+  const { agent, workdir, homeDir } = opts
+  const dirs = SKILL_DIRS[agent]
+  if (!dirs) return []
+
+  const state: ScanState = { results: [], seen: new Set() }
+  const visited = new Set<string>()
+
+  const scanDir = (dir: string, scope: SkillInfo['scope']): void => {
+    if (state.results.length >= MAX_SKILLS) return
+    const key = dirKey(dir)
+    if (visited.has(key)) return
+    visited.add(key)
+    scanSkillsDir(dir, scope, agent, state)
+  }
+
+  const layers = projectLayers(workdir)
+  for (const layer of layers) {
+    for (const rel of dirs.project) {
+      scanDir(resolveRelDir(layer, rel), 'project')
+      if (state.results.length >= MAX_SKILLS) break
+    }
+    if (state.results.length >= MAX_SKILLS) break
+  }
+
+  for (const rel of dirs.user) {
+    scanDir(resolveRelDir(homeDir, rel), 'user')
+    if (state.results.length >= MAX_SKILLS) break
+  }
+
+  state.results.sort((a, b) => {
+    const an = a.name.toLowerCase()
+    const bn = b.name.toLowerCase()
+    return an < bn ? -1 : an > bn ? 1 : 0
+  })
+  return state.results
+}

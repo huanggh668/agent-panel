@@ -1,0 +1,219 @@
+import { describe, expect, it } from 'vitest'
+import {
+  applySkillInsertion,
+  detectSkillTrigger,
+  filterSkills,
+  skillTriggerChar
+} from '../../src/renderer/src/skillAutocomplete'
+import type { SkillInfo } from '../../src/shared/types'
+
+describe('skillTriggerChar', () => {
+  it('returns $ only for codex and / for the rest', () => {
+    expect(skillTriggerChar('claude')).toBe('/')
+    expect(skillTriggerChar('codex')).toBe('$')
+    expect(skillTriggerChar('opencode')).toBe('/')
+    expect(skillTriggerChar('pi')).toBe('/')
+  })
+})
+
+describe('detectSkillTrigger', () => {
+  it('detects a slash trigger at line start and after whitespace', () => {
+    expect(detectSkillTrigger('/', 1, 'claude')).toEqual({ start: 0, end: 1, trigger: '/', query: '' })
+    expect(detectSkillTrigger('hello /', 7, 'claude')).toEqual({
+      start: 6,
+      end: 7,
+      trigger: '/',
+      query: ''
+    })
+    expect(detectSkillTrigger('hello /br', 9, 'claude')).toEqual({
+      start: 6,
+      end: 9,
+      trigger: '/',
+      query: 'br'
+    })
+  })
+
+  it('detects triggers on the current line after a newline', () => {
+    const text = 'first line\n/second'
+    expect(detectSkillTrigger(text, text.length, 'claude')).toEqual({
+      start: 11,
+      end: text.length,
+      trigger: '/',
+      query: 'second'
+    })
+  })
+
+  it('uses the caret position when it is in the middle of the text', () => {
+    const text = 'hello /foo world'
+    expect(detectSkillTrigger(text, 10, 'claude')).toEqual({
+      start: 6,
+      end: 10,
+      trigger: '/',
+      query: 'foo'
+    })
+    expect(detectSkillTrigger(text, text.length, 'claude')).toBeNull()
+  })
+
+  it('clamps out-of-range carets', () => {
+    expect(detectSkillTrigger('/foo', 99, 'claude')).toEqual({
+      start: 0,
+      end: 4,
+      trigger: '/',
+      query: 'foo'
+    })
+    expect(detectSkillTrigger('/foo', -3, 'claude')).toBeNull()
+  })
+
+  it('does not trigger inside words, URLs, or after whitespace', () => {
+    expect(detectSkillTrigger('a/b', 3, 'claude')).toBeNull()
+    expect(detectSkillTrigger('http://x', 8, 'claude')).toBeNull()
+    expect(detectSkillTrigger('https://example.com/path', 24, 'claude')).toBeNull()
+    expect(detectSkillTrigger('(/foo', 5, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/foo ', 5, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/foo bar', 8, 'claude')).toBeNull()
+  })
+
+  it('rejects characters outside the allowed query alphabet', () => {
+    expect(detectSkillTrigger('/foo/bar', 8, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/你好', 3, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/a,b', 4, 'claude')).toBeNull()
+    expect(detectSkillTrigger('/foo:bar.baz_1-2', 16, 'claude')).toEqual({
+      start: 0,
+      end: 16,
+      trigger: '/',
+      query: 'foo:bar.baz_1-2'
+    })
+  })
+
+  it('codex only accepts $ and ignores /', () => {
+    expect(detectSkillTrigger('$', 1, 'codex')).toEqual({ start: 0, end: 1, trigger: '$', query: '' })
+    expect(detectSkillTrigger('run $my-skill', 13, 'codex')).toEqual({
+      start: 4,
+      end: 13,
+      trigger: '$',
+      query: 'my-skill'
+    })
+    expect(detectSkillTrigger('/br', 3, 'codex')).toBeNull()
+    expect(detectSkillTrigger('$foo/bar', 8, 'codex')).toBeNull()
+    expect(detectSkillTrigger('$foo', 4, 'claude')).toBeNull()
+  })
+
+  it('pi keeps the /skill: prefix in the raw query', () => {
+    expect(detectSkillTrigger('/skill:br', 9, 'pi')).toEqual({
+      start: 0,
+      end: 9,
+      trigger: '/',
+      query: 'skill:br'
+    })
+    expect(detectSkillTrigger('hi /skill:', 10, 'pi')).toEqual({
+      start: 3,
+      end: 10,
+      trigger: '/',
+      query: 'skill:'
+    })
+  })
+})
+
+const sample: SkillInfo[] = [
+  { name: 'code-review', description: 'review code', scope: 'user' },
+  { name: 'review-pr', description: 'review a pr', scope: 'project' },
+  { name: 'deploy', description: 'ship it', scope: 'user' }
+]
+
+describe('filterSkills', () => {
+  it('returns a copy of all skills for an empty or blank query', () => {
+    const all = filterSkills(sample, '', 'claude')
+    expect(all).toEqual(sample)
+    expect(all).not.toBe(sample)
+    expect(filterSkills(sample, '   ', 'claude')).toEqual(sample)
+  })
+
+  it('orders prefix matches before contains matches, preserving input order', () => {
+    const skills: SkillInfo[] = [
+      { name: 'a-rev', description: '', scope: 'user' },
+      { name: 'rev-x', description: '', scope: 'user' },
+      { name: 'b-rev', description: '', scope: 'user' },
+      { name: 'rev-y', description: '', scope: 'user' }
+    ]
+    expect(filterSkills(skills, 'rev', 'claude').map((s) => s.name)).toEqual([
+      'rev-x',
+      'rev-y',
+      'a-rev',
+      'b-rev'
+    ])
+  })
+
+  it('matches case-insensitively and ignores description', () => {
+    expect(filterSkills(sample, 'REV', 'claude').map((s) => s.name)).toEqual([
+      'review-pr',
+      'code-review'
+    ])
+    expect(filterSkills(sample, 'ship', 'claude')).toEqual([])
+    expect(filterSkills(sample, 'zzz', 'claude')).toEqual([])
+  })
+
+  it('strips the skill: prefix for pi only', () => {
+    expect(filterSkills(sample, 'skill:rev', 'pi').map((s) => s.name)).toEqual([
+      'review-pr',
+      'code-review'
+    ])
+    expect(filterSkills(sample, '  SKILL: rev ', 'pi').map((s) => s.name)).toEqual([
+      'review-pr',
+      'code-review'
+    ])
+    expect(filterSkills(sample, 'skill:', 'pi')).toEqual(sample)
+    expect(filterSkills(sample, 'skill:rev', 'claude')).toEqual([])
+  })
+
+  it('does not mutate the input array', () => {
+    const before = sample.map((s) => s.name)
+    filterSkills(sample, 'rev', 'claude')
+    filterSkills(sample, '', 'claude')
+    expect(sample.map((s) => s.name)).toEqual(before)
+  })
+})
+
+describe('applySkillInsertion', () => {
+  it('inserts using each agent skill prefix and trailing space', () => {
+    expect(applySkillInsertion('', 0, 0, 'claude', 'deploy')).toEqual({ text: '/deploy ', caret: 8 })
+    expect(applySkillInsertion('', 0, 0, 'codex', 'deploy')).toEqual({ text: '$deploy ', caret: 8 })
+    expect(applySkillInsertion('', 0, 0, 'opencode', 'deploy')).toEqual({ text: '/deploy ', caret: 8 })
+    expect(applySkillInsertion('', 0, 0, 'pi', 'deploy')).toEqual({
+      text: '/skill:deploy ',
+      caret: 14
+    })
+  })
+
+  it('replaces the trigger range while preserving surrounding text', () => {
+    expect(applySkillInsertion('prefix /de', 7, 10, 'claude', 'deploy')).toEqual({
+      text: 'prefix /deploy ',
+      caret: 15
+    })
+    expect(applySkillInsertion('run $co', 4, 7, 'codex', 'codex-skill')).toEqual({
+      text: 'run $codex-skill ',
+      caret: 17
+    })
+    expect(applySkillInsertion('hi /skill:de', 3, 12, 'pi', 'deploy')).toEqual({
+      text: 'hi /skill:deploy ',
+      caret: 17
+    })
+    expect(applySkillInsertion('/foo and more', 0, 4, 'opencode', 'foo')).toEqual({
+      text: '/foo  and more',
+      caret: 5
+    })
+  })
+
+  it('clamps out-of-range and inverted ranges', () => {
+    expect(applySkillInsertion('abc', -5, 99, 'claude', 'x')).toEqual({ text: '/x ', caret: 3 })
+    expect(applySkillInsertion('abcd', 3, 1, 'claude', 'x')).toEqual({ text: 'a/x d', caret: 4 })
+    expect(applySkillInsertion('abc', 1, 99, 'claude', 'x')).toEqual({ text: 'a/x ', caret: 4 })
+    expect(applySkillInsertion('abc', Number.NaN, 2, 'claude', 'x')).toEqual({
+      text: '/x c',
+      caret: 3
+    })
+    expect(applySkillInsertion('abc', 1, Number.NaN, 'claude', 'x')).toEqual({
+      text: '/x bc',
+      caret: 3
+    })
+  })
+})

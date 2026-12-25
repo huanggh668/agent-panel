@@ -2,6 +2,12 @@ import type { ThemeId } from './themes'
 
 export type AgentKind = 'claude' | 'codex' | 'opencode' | 'pi'
 
+export interface SkillInfo {
+  name: string
+  description: string
+  scope: 'project' | 'user'
+}
+
 export type TaskStatus =
   | 'queued'
   | 'running'

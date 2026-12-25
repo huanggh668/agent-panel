@@ -26,6 +26,7 @@ export const IPC = {
   versionsCheck: 'versions:check',
   versionsUpgrade: 'versions:upgrade',
   appInfo: 'app:info',
+  skillsList: 'skills:list',
   pickDirectory: 'app:pick-directory',
   revealPath: 'app:reveal-path'
 } as const

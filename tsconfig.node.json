@@ -15,6 +15,7 @@
     "src/main/**/*",
     "src/preload/**/*",
     "src/shared/**/*",
+    "src/renderer/src/skillAutocomplete.ts",
     "tests/**/*",
     "electron.vite.config.ts",
     "vitest.config.ts"

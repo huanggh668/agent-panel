@@ -1,10 +1,24 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { AGENT_KINDS, AGENT_META } from '../../../shared/defaults'
-import type { AgentKind, AppSettings, ProviderSnapshot } from '../../../shared/types'
+import type { AgentKind, AppSettings, ProviderSnapshot, SkillInfo } from '../../../shared/types'
 import { formatIpcError, isImeComposing } from '../utils'
+import {
+  applySkillInsertion,
+  detectSkillTrigger,
+  filterSkills,
+  type SkillTrigger
+} from '../skillAutocomplete'
 
 // 与主进程 validation.ts 的 MAX_PROMPT_LENGTH 保持一致
 const MAX_PROMPT_LENGTH = 20_000
+const SKILLS_DEBOUNCE_MS = 250
+
+interface SkillMenuState {
+  trigger: SkillTrigger | null
+  start: number
+  end: number
+  query: string
+}
 
 export function NewTaskDialog({
   providers,
@@ -31,10 +45,26 @@ export function NewTaskDialog({
   const workdirTouchedRef = useRef(false)
   // 弹窗被强制关闭卸载后，在途的异步续体不得再调用 onCreated 或 setState
   const mountedRef = useRef(true)
+  // ---- skills 自动补全状态 ----
+  const [skills, setSkills] = useState<SkillInfo[]>([])
+  const [skillsLoading, setSkillsLoading] = useState(false)
+  const [menu, setMenu] = useState<SkillMenuState | null>(null)
+  const [activeIndex, setActiveIndex] = useState(0)
+  const promptRef = useRef<HTMLTextAreaElement | null>(null)
+  const skillPopRef = useRef<HTMLDivElement | null>(null)
+  const activeItemRef = useRef<HTMLButtonElement | null>(null)
+  const lastCaretRef = useRef(0)
+  const menuSourceRef = useRef<'trigger' | 'button'>('trigger')
+  const skillsSeqRef = useRef(0)
 
   const list = (providers?.providers ?? []).filter((p) => p.appType === agent)
   const allowsNoProvider = !AGENT_META[agent].supportsDefaultSwitch
   const recentWorkdirs = settings?.recentWorkdirs ?? []
+  const filteredSkills = useMemo(
+    () => filterSkills(skills, menu?.query ?? '', agent),
+    [skills, menu?.query, agent]
+  )
+  const skillHint = `输入 ${AGENT_META[agent].skillPrefix} 选择 skill`
 
   useEffect(() => {
     mountedRef.current = true
@@ -57,8 +87,54 @@ export function NewTaskDialog({
     if (first) setWorkdir(first)
   }, [settings, workdir])
 
+  // 监听 agent / workdir 加载 skills：250ms 防抖，序号丢弃过期响应
+  useEffect(() => {
+    const seq = ++skillsSeqRef.current
+    setSkillsLoading(true)
+    const timer = window.setTimeout(() => {
+      window.panel
+        .listSkills(agent, workdir.trim())
+        .then((res) => {
+          if (!mountedRef.current || skillsSeqRef.current !== seq) return
+          setSkills(Array.isArray(res) ? res : [])
+          setSkillsLoading(false)
+        })
+        .catch(() => {
+          if (!mountedRef.current || skillsSeqRef.current !== seq) return
+          setSkills([])
+          setSkillsLoading(false)
+        })
+    }, SKILLS_DEBOUNCE_MS)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [agent, workdir])
+
+  // agent 变化时关闭补全弹层
+  useEffect(() => {
+    setMenu(null)
+    setActiveIndex(0)
+  }, [agent])
+
+  // 过滤结果变化时把 activeIndex 夹回合法范围
+  useEffect(() => {
+    setActiveIndex((cur) => {
+      if (filteredSkills.length === 0) return 0
+      if (cur < 0) return 0
+      if (cur >= filteredSkills.length) return filteredSkills.length - 1
+      return cur
+    })
+  }, [filteredSkills])
+
+  // 键盘移动时把当前项滚入弹层可视区域
+  useEffect(() => {
+    if (!menu) return
+    activeItemRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [menu, activeIndex, filteredSkills])
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented) return
       if (e.key !== 'Escape' || busy) return
       if (isImeComposing({ isComposing: e.isComposing, keyCode: e.keyCode })) return
       onClose()
@@ -109,6 +185,77 @@ export function NewTaskDialog({
       if (mountedRef.current) setBusy(false)
     }
   }
+
+  const applyTriggerState = (value: string, caret: number): void => {
+    const trig = detectSkillTrigger(value, caret, agent)
+    if (trig) {
+      menuSourceRef.current = 'trigger'
+      setMenu({ trigger: trig, start: trig.start, end: trig.end, query: trig.query })
+      setActiveIndex(0)
+    } else {
+      setMenu(null)
+    }
+  }
+
+  const syncMenuFromCaret = (el: HTMLTextAreaElement): void => {
+    const caret = el.selectionStart ?? el.value.length
+    lastCaretRef.current = caret
+    // 由 ⚡ 按钮打开的弹层不随光标移动自动开关
+    if (menu !== null && menuSourceRef.current === 'button') return
+    applyTriggerState(el.value, caret)
+  }
+
+  const selectSkill = (skill: SkillInfo): void => {
+    const textarea = promptRef.current
+    let start: number
+    let end: number
+    if (menu && menuSourceRef.current === 'trigger') {
+      start = menu.start
+      end = menu.end
+    } else {
+      const caret = textarea?.selectionStart ?? lastCaretRef.current ?? prompt.length
+      start = caret
+      end = caret
+    }
+    const inserted = applySkillInsertion(prompt, start, end, agent, skill.name)
+    setPrompt(inserted.text)
+    setMenu(null)
+    setError(null)
+    lastCaretRef.current = inserted.caret
+    requestAnimationFrame(() => {
+      const el = promptRef.current
+      if (!el) return
+      el.focus()
+      try {
+        el.setSelectionRange(inserted.caret, inserted.caret)
+      } catch {
+        // 某些环境不支持 setSelectionRange，忽略
+      }
+    })
+  }
+
+  const openSkillsFromButton = (): void => {
+    if (menu !== null && menuSourceRef.current === 'button') {
+      setMenu(null)
+      return
+    }
+    const caret = promptRef.current?.selectionStart ?? lastCaretRef.current ?? prompt.length
+    const clamped = Math.max(0, Math.min(prompt.length, caret))
+    const trig = detectSkillTrigger(prompt, clamped, agent)
+    menuSourceRef.current = 'button'
+    setActiveIndex(0)
+    if (trig) {
+      setMenu({ trigger: trig, start: trig.start, end: trig.end, query: '' })
+    } else {
+      setMenu({ trigger: null, start: clamped, end: clamped, query: '' })
+    }
+  }
+
+  const emptySkillText = skillsLoading
+    ? '正在加载 skills…'
+    : skills.length === 0
+      ? '未发现可用 skills'
+      : '未找到匹配的 skill'
 
   return (
     <div
@@ -255,20 +402,116 @@ export function NewTaskDialog({
           )}
         </div>
         <div className="field">
+          <div className="prompt-label-row">
+            <label htmlFor="new-task-prompt">Prompt</label>
+            <div className="row">
+              <span className="dim skill-hint">{skillHint}</span>
+              <button
+                type="button"
+                className="btn skill-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                aria-haspopup="listbox"
+                aria-expanded={menu !== null}
+                onClick={openSkillsFromButton}
+              >
+                ⚡ Skills ({skills.length})
+              </button>
+            </div>
+          </div>
           <label className="row">
             <input type="checkbox" checked={batch} onChange={(e) => setBatch(e.target.checked)} /> 批量模式（每行一条
             prompt，各生成一个任务）
           </label>
-          <textarea
-            className="input"
-            value={prompt}
-            onChange={(e) => {
-              setPrompt(e.target.value)
-              setError(null)
-            }}
-            placeholder={batch ? '每条 prompt 一行…' : '描述要交给 agent 完成的任务…'}
-            autoFocus
-          />
+          <div className="prompt-wrap">
+            <textarea
+              id="new-task-prompt"
+              ref={promptRef}
+              className="input"
+              value={prompt}
+              onChange={(e) => {
+                const nextValue = e.target.value
+                const caret = e.target.selectionStart ?? nextValue.length
+                setPrompt(nextValue)
+                setError(null)
+                lastCaretRef.current = caret
+                applyTriggerState(nextValue, caret)
+              }}
+              onSelect={(e) => syncMenuFromCaret(e.currentTarget)}
+              onClick={(e) => syncMenuFromCaret(e.currentTarget)}
+              onBlur={(e) => {
+                const next = e.relatedTarget
+                if (next instanceof Node && skillPopRef.current?.contains(next)) return
+                setMenu(null)
+              }}
+              onKeyDown={(e) => {
+                if (isImeComposing({ isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode })) return
+                if (!menu) return
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  if (filteredSkills.length === 0) return
+                  e.preventDefault()
+                  setActiveIndex((cur) => {
+                    const len = filteredSkills.length
+                    const idx = cur < 0 || cur >= len ? 0 : cur
+                    return e.key === 'ArrowDown' ? (idx + 1) % len : (idx - 1 + len) % len
+                  })
+                  return
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  if (filteredSkills.length === 0) return
+                  e.preventDefault()
+                  const target = filteredSkills[activeIndex] ?? filteredSkills[0]
+                  if (target) selectSkill(target)
+                  return
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setMenu(null)
+                  promptRef.current?.focus()
+                }
+              }}
+              placeholder={batch ? '每条 prompt 一行…' : '描述要交给 agent 完成的任务…'}
+              autoFocus
+              aria-autocomplete="list"
+              aria-expanded={menu !== null}
+              aria-controls={menu ? 'skill-pop' : undefined}
+              aria-activedescendant={
+                menu && filteredSkills[activeIndex] ? `skill-opt-${activeIndex}` : undefined
+              }
+            />
+            {menu && (
+              <div
+                className="skill-pop"
+                id="skill-pop"
+                role="listbox"
+                aria-label="可用 skills"
+                ref={skillPopRef}
+              >
+                {filteredSkills.length === 0 ? (
+                  <div className="skill-empty">{emptySkillText}</div>
+                ) : (
+                  filteredSkills.map((skill, i) => (
+                    <button
+                      key={`${skill.scope}:${skill.name}`}
+                      ref={i === activeIndex ? activeItemRef : undefined}
+                      type="button"
+                      role="option"
+                      id={`skill-opt-${i}`}
+                      aria-selected={i === activeIndex}
+                      className={`skill-item${i === activeIndex ? ' active' : ''}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setActiveIndex(i)}
+                      onClick={() => selectSkill(skill)}
+                    >
+                      <span className="skill-name">{skill.name}</span>
+                      <span className="skill-desc">{skill.description}</span>
+                      <span className="skill-scope">{skill.scope === 'project' ? '项目' : '用户'}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
         </div>
         <label className="row dim">
           <input type="checkbox" checked={runNow} onChange={(e) => setRunNow(e.target.checked)} /> 立即运行（插到队首并立即尝试调度）
