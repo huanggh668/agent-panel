@@ -171,7 +171,7 @@ export function parseOmpLine(line: string): ParsedEvent[] {
   }
   if (msg.role === 'toolResult') {
     if (typeof msg.toolName !== 'string' || msg.toolName.toLowerCase() !== 'todo') return []
-    if (msg.isError === true) return []
+    if (msg.isError) return []
     const todos = parseTodoPhases(msg.details)
     if (!todos) return []
     return [{ kind: 'todo_update', todos, ts }]

@@ -822,6 +822,107 @@ describe('MonitorService (pi / omp)', () => {
     expect(c.log.turnEnds).toBe(0)
   })
 
+  it('error 静默收敛 idle 后，迟到的重试活动静默恢复 running 并正常完成一次', () => {
+    let now = 4_000_000
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file, { now: () => now })
+
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-err',
+        message: { role: 'assistant', model: 'm', stopReason: 'error', content: [] }
+      })
+    )
+    svc.poll()
+    now += 60_000
+    svc.poll()
+    expect(log.statuses).toEqual([['t1', 'idle']])
+    expect(log.turnEnds).toBe(0)
+
+    // aux usage 不算真实活动，不能把 idle 恢复为 running
+    now += 100_000
+    fs.appendFileSync(
+      file,
+      ompEntry({ type: 'model_usage', id: 'mu-1', model: 'judge', usage: { input: 1, output: 1 } })
+    )
+    svc.poll()
+    expect(log.statuses).toEqual([['t1', 'idle']])
+
+    // 很久之后（489s）迟到的重试 tool_use：静默恢复 running
+    now += 489_000
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-retry',
+        message: {
+          role: 'assistant',
+          stopReason: 'toolUse',
+          content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'npm test' } }]
+        }
+      })
+    )
+    svc.poll()
+    expect(log.statuses).toEqual([
+      ['t1', 'idle'],
+      ['t1', 'running']
+    ])
+    expect(log.turnEnds).toBe(0)
+    expect(log.tools).toEqual(['运行 npm test'])
+
+    // 随后 assistant_final：running → idle 并恰好触发一次 onTurnEnd
+    now += 1_000
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'a-final',
+        message: { role: 'assistant', stopReason: 'stop', content: [] }
+      })
+    )
+    svc.poll()
+    expect(log.statuses).toEqual([
+      ['t1', 'idle'],
+      ['t1', 'running'],
+      ['t1', 'idle']
+    ])
+    expect(log.turnEnds).toBe(1)
+  })
+
+  it('error 收敛 idle 后迟到 turn_start 也会恢复 running', () => {
+    let now = 5_000_000
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file, { now: () => now })
+    fs.appendFileSync(
+      file,
+      ompEntry({
+        type: 'message',
+        id: 'u-err',
+        message: { role: 'assistant', stopReason: 'error', content: [] }
+      })
+    )
+    svc.poll()
+    now += 60_000
+    svc.poll()
+    expect(log.statuses).toEqual([['t1', 'idle']])
+
+    now += 200_000
+    fs.appendFileSync(
+      file,
+      ompEntry({ type: 'message', id: 'u-retry', message: { role: 'user', content: 'continue' } })
+    )
+    svc.poll()
+    expect(log.statuses).toEqual([
+      ['t1', 'idle'],
+      ['t1', 'running']
+    ])
+    expect(log.turnEnds).toBe(0)
+  })
+
   it('pi 的 todo 由 toolResult phases 更新进度，忽略错误结果并支持清空', () => {
     const file = tmpFile()
     fs.writeFileSync(file, '')

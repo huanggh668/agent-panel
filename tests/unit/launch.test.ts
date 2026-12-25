@@ -15,6 +15,7 @@ import {
   buildOmpLaunch,
   ompModelRef,
   ompProviderKey,
+  resolveMapModelRef,
   writeOmpHome
 } from '../../src/main/sessions/ompLaunch'
 import { buildOpenCodeConfig, buildOpenCodeLaunch } from '../../src/main/sessions/opencodeLaunch'
@@ -487,6 +488,61 @@ describe('ompLaunch', () => {
       'openrouter/anthropic/claude-sonnet-4'
     )
     expect(ompModelRef(provider, 'unknown-model')).toBe('alpha/unknown-model')
+  })
+
+  it('resolves prefixed fallback models and same-named provider keys by exact ownership', () => {
+    // 场景 A：选中 beta 但 models 为空，provider.models[0] 为 alpha/a1，不应叠成 beta/alpha/a1
+    const mapA = { alpha: { models: ['a1'] }, beta: { models: [] } }
+    const pA: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      settingsConfig: { name: 'beta', providers: mapA },
+      models: ['alpha/a1']
+    }
+    expect(ompProviderKey(pA)).toBe('beta')
+    expect(ompModelRef(pA, null)).toBe('alpha/a1')
+
+    // 场景 B：provider key 与上游厂商前缀同名，精确归属 openrouter 优先于 anthropic 前缀
+    const mapB = {
+      anthropic: { models: ['claude-3'] },
+      openrouter: { models: ['anthropic/claude-sonnet-4'] }
+    }
+    const pB: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      settingsConfig: { name: 'anthropic', providers: mapB },
+      models: []
+    }
+    expect(ompProviderKey(pB)).toBe('anthropic')
+    expect(resolveMapModelRef(mapB, 'anthropic/claude-sonnet-4')).toBe(
+      'openrouter/anthropic/claude-sonnet-4'
+    )
+    expect(ompModelRef(pB, 'anthropic/claude-sonnet-4')).toBe(
+      'openrouter/anthropic/claude-sonnet-4'
+    )
+
+    // beta/b1 原样；裸 b1 归属 beta；未知裸 id 回退 selectedKey
+    const mapC = { beta: { models: ['b1'] } }
+    const pC: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      settingsConfig: { name: 'beta', providers: mapC },
+      models: []
+    }
+    expect(ompModelRef(pC, 'beta/b1')).toBe('beta/b1')
+    expect(ompModelRef(pC, 'b1')).toBe('beta/b1')
+    expect(ompModelRef(pC, 'unknown-model')).toBe('beta/unknown-model')
+
+    // 带 map key 前缀但该条目不含对应后缀：视为未归属，不重复叠加
+    const mapD = { alpha: { models: ['a1'] }, beta: { models: [] } }
+    const pD: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      settingsConfig: { name: 'alpha', providers: mapD },
+      models: []
+    }
+    expect(resolveMapModelRef(mapD, 'beta/missing')).toBeNull()
+    expect(ompModelRef(pD, 'beta/missing')).toBe('beta/missing')
   })
 
   it('treats an empty providers map as single-provider shape', () => {

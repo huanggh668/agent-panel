@@ -641,7 +641,12 @@ describe('ompParser', () => {
       details: { phases: [{ name: 'p', tasks: [{ content: 'a', status: 'pending' }] }] }
     }
     expect(parseOmpLine(messageEntry('toolResult', { ...base, isError: true }))).toEqual([])
-    expect(parseOmpLine(messageEntry('toolResult', { ...base, isError: 'true' }))).toEqual([
+    expect(parseOmpLine(messageEntry('toolResult', { ...base, isError: 'true' }))).toEqual([])
+    expect(parseOmpLine(messageEntry('toolResult', { ...base, isError: 1 }))).toEqual([])
+    expect(parseOmpLine(messageEntry('toolResult', { ...base, isError: false }))).toEqual([
+      { kind: 'todo_update', todos: [{ content: 'a', status: 'pending' }], ts: tsMs }
+    ])
+    expect(parseOmpLine(messageEntry('toolResult', { ...base }))).toEqual([
       { kind: 'todo_update', todos: [{ content: 'a', status: 'pending' }], ts: tsMs }
     ])
     expect(

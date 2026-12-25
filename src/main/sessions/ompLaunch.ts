@@ -21,17 +21,36 @@ function firstModelId(raw: unknown): string {
   return ''
 }
 
-function findMapModelOwner(map: Record<string, unknown>, model: string): string | null {
+function mapEntryModelsContain(entry: unknown, modelId: string): boolean {
+  if (!isPlainObject(entry) || !Array.isArray(entry.models)) return false
+  for (const item of entry.models) {
+    const id =
+      typeof item === 'string'
+        ? item.trim()
+        : isPlainObject(item) && typeof item.id === 'string'
+          ? item.id.trim()
+          : ''
+    if (id && id === modelId) return true
+  }
+  return false
+}
+
+/**
+ * 解析模型在多 provider map 中的精确归属：
+ * 1. 某条目 models 中存在 id 严格等于 model → `${key}/${model}`；
+ * 2. 若 model 已带 `<key>/<rest>` 且该条目 models 含 rest → 原样返回；
+ * 3. 否则返回 null（未归属）。
+ */
+export function resolveMapModelRef(map: Record<string, unknown>, model: string): string | null {
   for (const [key, entry] of Object.entries(map)) {
-    if (!isPlainObject(entry) || !Array.isArray(entry.models)) continue
-    for (const item of entry.models) {
-      const id =
-        typeof item === 'string'
-          ? item.trim()
-          : isPlainObject(item) && typeof item.id === 'string'
-            ? item.id.trim()
-            : ''
-      if (id && id === model) return key
+    if (mapEntryModelsContain(entry, model)) return `${key}/${model}`
+  }
+  const slash = model.indexOf('/')
+  if (slash > 0) {
+    const head = model.slice(0, slash)
+    const rest = model.slice(slash + 1)
+    if (Object.prototype.hasOwnProperty.call(map, head) && mapEntryModelsContain(map[head], rest)) {
+      return model
     }
   }
   return null
@@ -61,23 +80,21 @@ export function ompModelRef(provider: ProviderInfo, model: string | null): strin
   const cfg = provider.settingsConfig ?? {}
   const key = ompProviderKey(provider)
   const map = providersMapOf(cfg)
-  const explicit = typeof model === 'string' ? model.trim() : ''
-  if (map && explicit) {
-    // 已带 map key 前缀的引用原样保留；否则按 map 各条目的模型裸 id 归属
-    const slash = explicit.indexOf('/')
-    if (slash > 0 && Object.prototype.hasOwnProperty.call(map, explicit.slice(0, slash))) {
-      return explicit
-    }
-    const owner = findMapModelOwner(map, explicit)
-    if (owner) return `${owner}/${explicit}`
-  }
   const mapEntry = selectedMapEntry(provider, cfg)
+  const explicit = typeof model === 'string' ? model.trim() : ''
+  // 候选模型：显式 model → 所选 key 条目 models[0] → provider.models[0] → cfg.models[0]
   const m =
     explicit ||
     (mapEntry ? firstModelId(mapEntry.models) : '') ||
     (provider.models[0] ?? '').trim() ||
     firstModelId(cfg.models)
   if (!m) return null
+  if (map) {
+    const resolved = resolveMapModelRef(map, m)
+    if (resolved) return resolved
+    // 完全找不到归属：裸 id 回退所选 key；已带 `/` 的引用保持原样，避免叠加重复前缀
+    return m.includes('/') ? m : `${key}/${m}`
+  }
   return m.startsWith(`${key}/`) ? m : `${key}/${m}`
 }
 
