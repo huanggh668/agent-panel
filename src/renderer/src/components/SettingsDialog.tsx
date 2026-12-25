@@ -8,7 +8,7 @@ import type {
   ProviderSnapshot,
   VersionInfo
 } from '../../../shared/types'
-import { formatIpcError, isImeComposing, parseClampedInt } from '../utils'
+import { formatIpcError, isImeComposing, isValidWebhookUrl, parseClampedInt } from '../utils'
 
 const ALERT_TYPES: { key: AlertType; label: string }[] = [
   { key: 'interrupted', label: '异常中断（强）' },
@@ -57,16 +57,6 @@ const NUM_FIELD_META: Record<NumField, { label: string; min: number; max: number
 
 function parseWebhookType(value: string): AppSettings['webhook']['type'] {
   return value === 'dingtalk' || value === 'feishu' || value === 'wecom' ? value : null
-}
-
-function isValidWebhookUrl(url: string): boolean {
-  if (url.length > MAX_WEBHOOK_URL_LENGTH) return false
-  try {
-    const parsed = new URL(url)
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
-  } catch {
-    return false
-  }
 }
 
 export const SettingsDialog = memo(function SettingsDialog({
@@ -145,7 +135,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   useEffect(() => {
     const el = upgradeOutputRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [upgradeOutput])
+  }, [upgradeOutput, tab])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -206,7 +196,7 @@ export const SettingsDialog = memo(function SettingsDialog({
     }))
 
   const save = async (): Promise<void> => {
-    if (saving) return
+    if (busyBlockClose) return
     const webhookUrl = draft.webhook.url.trim()
     if (webhookUrl && !isValidWebhookUrl(webhookUrl)) {
       setSaveError(WEBHOOK_URL_ERROR)
@@ -218,7 +208,7 @@ export const SettingsDialog = memo(function SettingsDialog({
       const meta = NUM_FIELD_META[key]
       const n = parseClampedInt(numInput[key], meta.min, meta.max)
       if (n === null) {
-        setSaveError(`请填写有效的数值：${meta.label}需为 ${meta.min}–${meta.max} 的整数`)
+        setSaveError(`请输入有效的数字：${meta.label}`)
         return
       }
       nums[key] = n
@@ -325,6 +315,7 @@ export const SettingsDialog = memo(function SettingsDialog({
     const pkg = agent === 'claude' ? 'Claude Code (@anthropic-ai/claude-code)' : 'Codex (@openai/codex)'
     if (!window.confirm(`确定升级 ${pkg}？\n将执行 npm i -g @latest，仅对新会话生效。`)) return
     activeAgentRef.current = agent
+    setVersionMsg(null)
     setUpgradeError(null)
     setUpgradeOutput('')
     setUpgrading(agent)
@@ -345,6 +336,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   const checkVersions = async (): Promise<void> => {
     if (checking || upgrading !== null || nodeUnavailable) return
     setVersionMsg(null)
+    setUpgradeError(null)
     setChecking(true)
     try {
       await window.panel.checkVersions()
@@ -772,7 +764,7 @@ export const SettingsDialog = memo(function SettingsDialog({
           <button className="btn" disabled={busyBlockClose} onClick={onClose}>
             关闭
           </button>
-          <button className="btn primary" disabled={saving} onClick={() => void save()}>
+          <button className="btn primary" disabled={busyBlockClose} onClick={() => void save()}>
             {saving ? '保存中…' : '保存设置'}
           </button>
         </div>

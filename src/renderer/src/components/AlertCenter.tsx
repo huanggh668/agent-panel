@@ -24,6 +24,15 @@ export const AlertCenter = memo(function AlertCenter({
   const [readingIds, setReadingIds] = useState<Set<number>>(() => new Set())
   // 同步记录在途标记请求，避免同一 tick 内的重复点击绕过 state 守卫
   const readingRef = useRef<Set<number>>(new Set())
+  const markingAllRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -45,23 +54,25 @@ export const AlertCenter = memo(function AlertCenter({
     try {
       await window.panel.markAlertRead(id)
     } catch (e) {
-      setError(formatIpcError(e))
+      if (mountedRef.current) setError(formatIpcError(e))
     } finally {
       readingRef.current.delete(id)
-      setReadingIds(new Set(readingRef.current))
+      if (mountedRef.current) setReadingIds(new Set(readingRef.current))
     }
   }
 
   const markAllRead = async (): Promise<void> => {
-    if (markingAll) return
+    if (markingAllRef.current) return
+    markingAllRef.current = true
     setError(null)
     setMarkingAll(true)
     try {
       await window.panel.markAllAlertsRead()
     } catch (e) {
-      setError(formatIpcError(e))
+      if (mountedRef.current) setError(formatIpcError(e))
     } finally {
-      setMarkingAll(false)
+      markingAllRef.current = false
+      if (mountedRef.current) setMarkingAll(false)
     }
   }
 

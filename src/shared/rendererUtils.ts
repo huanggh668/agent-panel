@@ -67,6 +67,29 @@ export function parseClampedInt(raw: string, min: number, max: number): number |
   return Math.min(max, Math.max(min, Math.round(n)))
 }
 
+const MAX_WEBHOOK_URL_LENGTH = 2048
+const WEBHOOK_URL_RE = /^https?:\/\//i
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+/**
+ * 校验 Webhook URL，与主进程 validation.ts 的 WEBHOOK_URL_RE 及长度限制对齐。
+ * 拒绝仅写 `http:example.com` 这类主进程会静默丢弃的形式，并拒绝控制字符/空白。
+ */
+export function isValidWebhookUrl(url: string): boolean {
+  if (typeof url !== 'string') return false
+  if (CONTROL_CHAR_RE.test(url)) return false
+  const trimmed = url.trim()
+  if (trimmed === '' || trimmed.length > MAX_WEBHOOK_URL_LENGTH) return false
+  if (!WEBHOOK_URL_RE.test(trimmed)) return false
+  if (/\s/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
+  } catch {
+    return false
+  }
+}
+
 /** 去掉 Electron IPC 包装前缀，提取可直接展示给用户的错误消息。 */
 export function formatIpcError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err)

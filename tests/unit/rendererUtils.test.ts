@@ -9,6 +9,7 @@ import {
   fmtTokens,
   formatIpcError,
   isImeComposing,
+  isValidWebhookUrl,
   parseClampedInt,
   reconcileQueueOrder,
   taskElapsed,
@@ -215,6 +216,44 @@ describe('parseClampedInt', () => {
     expect(parseClampedInt('10.6', 1, 120)).toBe(11)
     expect(parseClampedInt('0.4', 1, 120)).toBe(1)
     expect(parseClampedInt('999.9', 1, 120)).toBe(120)
+  })
+})
+
+describe('isValidWebhookUrl', () => {
+  it('accepts http(s) URLs with host and optional port/path/query', () => {
+    expect(isValidWebhookUrl('https://oapi.dingtalk.com/robot/send?access_token=x')).toBe(true)
+    expect(isValidWebhookUrl('http://localhost:8080/hook')).toBe(true)
+    expect(isValidWebhookUrl('https://[::1]:8080/hook')).toBe(true)
+    expect(isValidWebhookUrl('HTTP://EXAMPLE.COM/x')).toBe(true)
+  })
+
+  it('trims surrounding whitespace before validating', () => {
+    expect(isValidWebhookUrl('  https://example.com/hook  ')).toBe(true)
+    expect(isValidWebhookUrl('\nhttps://example.com/hook\t')).toBe(false)
+  })
+
+  it('rejects empty and malformed URLs that the main process would drop', () => {
+    expect(isValidWebhookUrl('')).toBe(false)
+    expect(isValidWebhookUrl('   ')).toBe(false)
+    expect(isValidWebhookUrl('http:example.com')).toBe(false)
+    expect(isValidWebhookUrl('https:example.com/path')).toBe(false)
+    expect(isValidWebhookUrl('https:/example.com')).toBe(false)
+    expect(isValidWebhookUrl('https:\\\\example.com')).toBe(false)
+    expect(isValidWebhookUrl('https:\\example.com')).toBe(false)
+    expect(isValidWebhookUrl('https://')).toBe(false)
+  })
+
+  it('rejects non-http schemes, whitespace and control characters', () => {
+    expect(isValidWebhookUrl('https://exa mple.com')).toBe(false)
+    expect(isValidWebhookUrl('ftp://x')).toBe(false)
+    expect(isValidWebhookUrl('javascript:alert(1)')).toBe(false)
+    expect(isValidWebhookUrl('https://example.com/\tpath')).toBe(false)
+    expect(isValidWebhookUrl('https://example.com/\npath')).toBe(false)
+  })
+
+  it('rejects URLs over 2048 characters', () => {
+    expect(isValidWebhookUrl('https://' + 'a'.repeat(2040))).toBe(true) // 2048
+    expect(isValidWebhookUrl('https://' + 'a'.repeat(2041))).toBe(false) // 2049
   })
 })
 
