@@ -4545,6 +4545,8 @@ export class TaskService {
 运行：`npx vitest run tests/unit/taskService.test.ts`
 预期：全部 PASS。
 
+> 实现修订（质量审查后）：`deleteTask` 以 `sessions.isAlive` 判活（含 idle），先注销监控/删 DB 行/清内存与去重键再 kill，结束后 `schedule()`；删除共享 `codexHome` 前检查剩余引用并通过 `appData/codex-homes` 路径校验（异常值忽略/拒绝删除）。`schedule()` 过滤 `!(t.archived && t.status === 'queued')`（归档活跃任务仍计并发）并加同步重入保护。`handleTerminalData` 按 UTF-8 字节计 5MB 上限（超限保留旧尾部+新数据尾部并加提示头，任务不存在直接返回）。`startTask` 同步化并整体 try/catch/finally，失败时清理/告警/调度全部 `safeRaise`/`safeEmit` 隔离、失败信息截断 500；`handleMonitorStatus`/`handleTurnEnd` 在 `cancelRequested` 时忽略；`shutdown` 注销全部监控 runtime 并确保 `killAll` 执行。`runNow` 批量按输入顺序分配 queueOrder；`archiveTask(false)` 与 `recoverOnStartup()` 触发调度；`reorderQueue` 全量归一化 queued 顺序；`logFilePath`/`getTerminalHistory` 校验 taskId 与任务存在；`recentWorkdirs` 静默持久化不广播 settings-changed。
+
 - [ ] **步骤 5：运行全部单测并提交**
 
 运行：`npm test`
