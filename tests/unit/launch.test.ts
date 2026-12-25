@@ -464,6 +464,77 @@ describe('ompLaunch', () => {
     expect(Object.prototype.hasOwnProperty.call(providers, modelRef.split('/')[0])).toBe(true)
   })
 
+  it('resolves explicit model ownership across providers map entries', () => {
+    const providers = {
+      alpha: { models: ['a1', { id: 'a2' }] },
+      beta: { models: ['b1', { id: 'b2' }] },
+      openrouter: { models: ['anthropic/claude-sonnet-4'] }
+    }
+    const provider: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      settingsConfig: { name: 'alpha', providers },
+      models: ['fallback']
+    }
+    expect(ompModelRef(provider, 'b1')).toBe('beta/b1')
+    expect(ompModelRef(provider, 'b2')).toBe('beta/b2')
+    expect(ompModelRef(provider, 'beta/b1')).toBe('beta/b1')
+    expect(ompModelRef(provider, 'alpha/a1')).toBe('alpha/a1')
+    expect(ompModelRef(provider, 'alpha/a2')).toBe('alpha/a2')
+    expect(ompModelRef(provider, null)).toBe('alpha/a1')
+    expect(ompModelRef(provider, 'anthropic/claude-sonnet-4')).toBe('openrouter/anthropic/claude-sonnet-4')
+    expect(ompModelRef(provider, 'openrouter/anthropic/claude-sonnet-4')).toBe(
+      'openrouter/anthropic/claude-sonnet-4'
+    )
+    expect(ompModelRef(provider, 'unknown-model')).toBe('alpha/unknown-model')
+  })
+
+  it('treats an empty providers map as single-provider shape', () => {
+    const provider: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      settingsConfig: {
+        providers: {},
+        name: 'solo',
+        baseUrl: 'https://solo.example/v1',
+        api: 'openai',
+        apiKey: 'dummy-key',
+        models: [{ id: 's1' }, 's2']
+      },
+      models: []
+    }
+    expect(ompProviderKey(provider)).toBe('solo')
+    expect(ompModelRef(provider, null)).toBe('solo/s1')
+    const home = path.join(tmp(), 'omp-empty-map')
+    writeOmpHome(home, provider)
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'models.json'), 'utf8'))).toEqual({
+      providers: {
+        solo: {
+          name: 'solo',
+          baseUrl: 'https://solo.example/v1',
+          api: 'openai',
+          apiKey: 'dummy-key',
+          models: [{ id: 's1' }, 's2']
+        }
+      }
+    })
+
+    const byId: ProviderInfo = {
+      ...provider,
+      settingsConfig: { providers: {}, models: [{ id: 's1' }] },
+      models: ['prov-m1']
+    }
+    expect(ompProviderKey(byId)).toBe('p1')
+    expect(ompModelRef(byId, null)).toBe('p1/prov-m1')
+
+    const cfgFirst: ProviderInfo = {
+      ...provider,
+      settingsConfig: { providers: {}, models: [{ id: 's1' }] },
+      models: []
+    }
+    expect(ompModelRef(cfgFirst, null)).toBe('p1/s1')
+  })
+
   it('builds a new omp session with model, session dir, session id and prompt', () => {
     const home = path.join(tmp(), 'omp-home')
     const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', EMPTY: undefined }

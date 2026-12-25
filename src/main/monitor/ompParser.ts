@@ -1,10 +1,6 @@
 import { eventTs, type ParsedEvent } from './parsedEvent'
 import type { TodoItem } from '../../shared/types'
 
-export interface OmpTodoState {
-  todos: TodoItem[]
-}
-
 function truncate(s: string, n = 80): string {
   const one = s.replace(/\s+/g, ' ').trim()
   return one.length > n ? one.slice(0, n - 1) + '…' : one
@@ -56,7 +52,8 @@ function parseUsageEvent(
   o: Record<string, unknown>,
   rawUsage: unknown,
   model: string | null,
-  ts: number
+  ts: number,
+  aux = false
 ): ParsedEvent | null {
   if (typeof o.id !== 'string' || o.id.length === 0 || !isPlainObject(rawUsage)) return null
   const input = finiteField(rawUsage, USAGE_FIELDS.input)
@@ -74,73 +71,27 @@ function parseUsageEvent(
     output: finiteNonNeg(output),
     cacheRead: finiteNonNeg(cacheRead),
     cacheWrite: finiteNonNeg(cacheWrite),
-    ts
+    ts,
+    ...(aux ? { aux: true } : {})
   }
 }
 
-const TODO_STATUSES: readonly TodoItem['status'][] = ['pending', 'in_progress', 'completed']
-
-function normalizeTodoStatus(v: unknown): TodoItem['status'] | null {
-  return typeof v === 'string' && (TODO_STATUSES as readonly string[]).includes(v)
-    ? (v as TodoItem['status'])
-    : null
-}
-
-function normalizeTodoItems(itemsRaw: unknown, listRaw: unknown): TodoItem[] {
-  const out: TodoItem[] = []
-  const visit = (raw: unknown): void => {
-    if (typeof raw === 'string') {
-      const content = raw.trim()
-      if (content) out.push({ content, status: 'pending' })
-      return
-    }
-    if (Array.isArray(raw)) {
-      for (const item of raw) visit(item)
-      return
-    }
-    if (isPlainObject(raw)) {
-      // { items: string[], phase } 形式的阶段包装：展平 items
-      if (Array.isArray(raw.items)) {
-        visit(raw.items)
-        return
-      }
-      const content =
-        typeof raw.content === 'string'
-          ? raw.content.trim()
-          : typeof raw.text === 'string'
-            ? raw.text.trim()
-            : ''
-      if (!content) return
-      out.push({ content, status: normalizeTodoStatus(raw.status) ?? 'pending' })
+// todo toolResult 的 details.phases 是权威状态；未知状态（abandoned/dropped 等）跳过该项
+function parseTodoPhases(details: unknown): TodoItem[] | null {
+  if (!isPlainObject(details) || !Array.isArray(details.phases)) return null
+  const todos: TodoItem[] = []
+  for (const phase of details.phases) {
+    if (!isPlainObject(phase) || !Array.isArray(phase.tasks)) continue
+    for (const task of phase.tasks) {
+      if (!isPlainObject(task)) continue
+      const content = typeof task.content === 'string' ? task.content.trim() : ''
+      if (!content) continue
+      const status = task.status
+      if (status !== 'pending' && status !== 'in_progress' && status !== 'completed') continue
+      todos.push({ content, status })
     }
   }
-  visit(itemsRaw)
-  visit(listRaw)
-  return out
-}
-
-function applyTodoTool(args: Record<string, unknown>, state: OmpTodoState): TodoItem[] | null {
-  const op = typeof args.op === 'string' ? args.op : ''
-  if (op === 'init' || (!op && (args.items !== undefined || args.list !== undefined))) {
-    state.todos = normalizeTodoItems(args.items, args.list)
-    return state.todos.length > 0 ? state.todos.map((t) => ({ ...t })) : null
-  }
-  if (op === 'done') {
-    const task = typeof args.task === 'string' ? args.task.trim() : ''
-    if (!task || state.todos.length === 0) return null
-    let idx = state.todos.findIndex((t) => t.content === task)
-    if (idx < 0) {
-      idx = state.todos.findIndex((t) => t.content.includes(task) || task.includes(t.content))
-    }
-    if (idx < 0) idx = state.todos.findIndex((t) => t.status === 'pending')
-    if (idx < 0) return null
-    state.todos = state.todos.map((t, i) => (i === idx ? { ...t, status: 'completed' } : { ...t }))
-    return state.todos.map((t) => ({ ...t }))
-  }
-  if (op === 'view') {
-    return state.todos.length > 0 ? state.todos.map((t) => ({ ...t })) : null
-  }
-  return null
+  return todos
 }
 
 function summarizeOmpTool(name: string, args: Record<string, unknown>): string {
@@ -190,7 +141,7 @@ function terminalStopOf(msg: Record<string, unknown>): string {
   return ''
 }
 
-export function parseOmpLine(line: string, todoState?: OmpTodoState): ParsedEvent[] {
+export function parseOmpLine(line: string): ParsedEvent[] {
   let raw: unknown
   try {
     raw = JSON.parse(line)
@@ -208,7 +159,7 @@ export function parseOmpLine(line: string, todoState?: OmpTodoState): ParsedEven
 
   if (o.type === 'model_usage') {
     const model = typeof o.model === 'string' && o.model ? o.model : null
-    const usageEvent = parseUsageEvent(o, o.usage, model, ts)
+    const usageEvent = parseUsageEvent(o, o.usage, model, ts, true)
     return usageEvent ? [usageEvent] : []
   }
 
@@ -217,6 +168,13 @@ export function parseOmpLine(line: string, todoState?: OmpTodoState): ParsedEven
   if (msg.role === 'user') {
     if (msg.synthetic) return []
     return [{ kind: 'turn_start', ts }]
+  }
+  if (msg.role === 'toolResult') {
+    if (typeof msg.toolName !== 'string' || msg.toolName.toLowerCase() !== 'todo') return []
+    if (msg.isError === true) return []
+    const todos = parseTodoPhases(msg.details)
+    if (!todos) return []
+    return [{ kind: 'todo_update', todos, ts }]
   }
   if (msg.role !== 'assistant') return []
 
@@ -228,19 +186,10 @@ export function parseOmpLine(line: string, todoState?: OmpTodoState): ParsedEven
   if (usageEvent) events.push(usageEvent)
 
   const content = Array.isArray(msg.content) ? msg.content : []
-  const state: OmpTodoState = todoState ?? { todos: [] }
-  let hasToolCall = false
   for (const block of content) {
     if (!isPlainObject(block) || block.type !== 'toolCall') continue
-    hasToolCall = true
     const name = typeof block.name === 'string' && block.name ? block.name : 'tool'
     const args = parseToolArguments(block.arguments)
-    if (name.toLowerCase() === 'todo') {
-      events.push({ kind: 'tool_use', tool: name, summary: '更新任务清单', ts })
-      const updated = applyTodoTool(args, state)
-      if (updated) events.push({ kind: 'todo_update', todos: updated, ts })
-      continue
-    }
     events.push({ kind: 'tool_use', tool: name, summary: summarizeOmpTool(name, args), ts })
   }
 
@@ -252,12 +201,12 @@ export function parseOmpLine(line: string, todoState?: OmpTodoState): ParsedEven
     case 'aborted':
       events.push({ kind: 'turn_aborted', ts })
       break
-    case 'length':
-      // length 截断但仍有 toolCall 时回合会继续（后跟 toolResult），不视为收尾
-      if (!hasToolCall) events.push({ kind: 'assistant_final', ts })
+    case 'error':
+      // 可能随后重试；由 monitor 延迟收敛为 idle，避免重试期间误报完成
+      events.push({ kind: 'turn_error_pending', ts })
       break
     case 'toolUse':
-    case 'error':
+    case 'length':
     case '':
     default:
       break

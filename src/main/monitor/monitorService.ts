@@ -43,7 +43,7 @@ interface Runtime {
   progressUpdatedAt: number
   lastActivityAt: number
   lastTerminalNoteAt: number
-  ompTodoState: { todos: TodoItem[] }
+  pendingTurnErrorAt: number | null
 }
 
 function finiteNonNeg(v: unknown): number {
@@ -124,7 +124,7 @@ export class MonitorService {
       progressUpdatedAt: now,
       lastActivityAt: now,
       lastTerminalNoteAt: 0,
-      ompTodoState: { todos: [] }
+      pendingTurnErrorAt: null
     })
   }
 
@@ -257,6 +257,7 @@ export class MonitorService {
           }
         }
         rt.tailer.poll()
+        this.convergePendingTurnError(rt)
       } catch (err) {
         console.error('[monitor] poll task failed', rt.taskId, err)
       }
@@ -290,7 +291,7 @@ export class MonitorService {
           ? parseClaudeLine(line)
           : rt.agent === 'codex'
             ? parseCodexLine(line)
-            : parseOmpLine(line, rt.ompTodoState)
+            : parseOmpLine(line)
     } catch (err) {
       console.error('[monitor] parse line failed', rt.taskId, err)
       return
@@ -320,17 +321,33 @@ export class MonitorService {
       this.applyEngine(rt, { kind: 'permission_resolved' })
       rt.permissionRequestedAt = null
     }
+    // 任何真实后续活动（非辅助 usage）都表示 error 后已有续接，清除待收敛标记
+    if (rt.pendingTurnErrorAt !== null && e.kind !== 'turn_error_pending') {
+      const isAuxUsage = e.kind === 'usage' && e.aux === true
+      const isRealActivity =
+        e.kind === 'usage' ||
+        e.kind === 'usage_total' ||
+        e.kind === 'model' ||
+        e.kind === 'tool_use' ||
+        e.kind === 'assistant_final' ||
+        e.kind === 'turn_end' ||
+        e.kind === 'turn_aborted' ||
+        e.kind === 'turn_start' ||
+        e.kind === 'todo_update'
+      if (isRealActivity && !isAuxUsage) rt.pendingTurnErrorAt = null
+    }
     switch (e.kind) {
       case 'usage': {
         if (rt.seenUsageIds.has(e.messageId)) return
         rt.seenUsageIds.add(e.messageId)
-        if (e.model) rt.model = e.model
+        if (!e.aux && e.model) rt.model = e.model
         this.cb.onUsageDelta(rt.taskId, {
           input: e.input,
           output: e.output,
           cacheRead: e.cacheRead,
           cacheWrite: e.cacheWrite,
-          model: e.model ?? rt.model
+          // 辅助调用的模型不得污染任务主模型（行内 COALESCE 保留既有主模型）
+          model: e.aux ? null : (e.model ?? rt.model)
         })
         return
       }
@@ -399,6 +416,23 @@ export class MonitorService {
       case 'turn_start':
         this.applyEngine(rt, { kind: 'user_prompt' })
         return
+      case 'turn_error_pending': {
+        rt.pendingTurnErrorAt = this.clock()
+        return
+      }
+    }
+  }
+
+  /**
+   * stopReason=error 后若 60 秒内没有任何真实续接活动，则静默转 idle（视为回合结束但不发完成告警）。
+   * 若中途已有重试活动，pending 已在 applyParsed 中清除。
+   */
+  private convergePendingTurnError(rt: Runtime): void {
+    if (rt.pendingTurnErrorAt === null) return
+    if (this.clock() - rt.pendingTurnErrorAt < 60_000) return
+    rt.pendingTurnErrorAt = null
+    if (rt.status === 'running' || rt.status === 'waiting_permission') {
+      this.applyEngine(rt, { kind: 'turn_end' }, { silent: true })
     }
   }
 

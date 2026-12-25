@@ -135,8 +135,15 @@ export function extractModels(appType: AgentKind, cfg: Record<string, unknown>):
   } else if (appType === 'pi') {
     collectModelIds(cfg.models, out)
     if (isPlainObject(cfg.providers)) {
-      for (const p of Object.values(cfg.providers)) {
-        if (isPlainObject(p)) collectModelIds(p.models, out)
+      for (const [key, p] of Object.entries(cfg.providers)) {
+        if (!isPlainObject(p)) continue
+        const ids = new Set<string>()
+        collectModelIds(p.models, ids)
+        const prefix = key.trim()
+        for (const id of ids) {
+          // 多 provider map 下需用 `<key>/<id>` 标识归属；单 provider cfg.models 仍为裸 id
+          out.add(!prefix || id.startsWith(`${prefix}/`) ? id : `${prefix}/${id}`)
+        }
       }
     }
   } else {
@@ -153,8 +160,8 @@ export function extractModels(appType: AgentKind, cfg: Record<string, unknown>):
           collectModelIds(p.models, ids)
           const prefix = key.trim()
           for (const id of ids) {
-            // provider 下的模型必须是 provider/model 引用形式；已带 / 的原样保留
-            out.add(id.includes('/') || !prefix ? id : `${prefix}/${id}`)
+            // provider 下的模型需带 `<key>/` 前缀；仅当已以 `<key>/` 开头时原样保留
+            out.add(!prefix || id.startsWith(`${prefix}/`) ? id : `${prefix}/${id}`)
           }
         }
       }

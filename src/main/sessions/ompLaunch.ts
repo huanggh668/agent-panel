@@ -8,7 +8,9 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function providersMapOf(cfg: Record<string, unknown>): Record<string, unknown> | null {
-  return isPlainObject(cfg.providers) ? cfg.providers : null
+  // 空对象视为非 map 形态，回退单 provider 字段与 name/id
+  if (!isPlainObject(cfg.providers)) return null
+  return Object.keys(cfg.providers).length > 0 ? cfg.providers : null
 }
 
 function firstModelId(raw: unknown): string {
@@ -19,18 +21,31 @@ function firstModelId(raw: unknown): string {
   return ''
 }
 
+function findMapModelOwner(map: Record<string, unknown>, model: string): string | null {
+  for (const [key, entry] of Object.entries(map)) {
+    if (!isPlainObject(entry) || !Array.isArray(entry.models)) continue
+    for (const item of entry.models) {
+      const id =
+        typeof item === 'string'
+          ? item.trim()
+          : isPlainObject(item) && typeof item.id === 'string'
+            ? item.id.trim()
+            : ''
+      if (id && id === model) return key
+    }
+  }
+  return null
+}
+
 export function ompProviderKey(provider: ProviderInfo): string {
   const cfg = provider.settingsConfig ?? {}
   const name = typeof cfg.name === 'string' ? cfg.name.trim() : ''
   const map = providersMapOf(cfg)
   if (map) {
-    const keys = Object.keys(map)
-    if (keys.length > 0) {
-      const hasKey = (k: string): boolean => Object.prototype.hasOwnProperty.call(map, k)
-      if (name && hasKey(name)) return name
-      if (hasKey(provider.id)) return provider.id
-      return keys[0]
-    }
+    const hasKey = (k: string): boolean => Object.prototype.hasOwnProperty.call(map, k)
+    if (name && hasKey(name)) return name
+    if (hasKey(provider.id)) return provider.id
+    return Object.keys(map)[0]
   }
   return name || provider.id
 }
@@ -45,9 +60,20 @@ function selectedMapEntry(provider: ProviderInfo, cfg: Record<string, unknown>):
 export function ompModelRef(provider: ProviderInfo, model: string | null): string | null {
   const cfg = provider.settingsConfig ?? {}
   const key = ompProviderKey(provider)
+  const map = providersMapOf(cfg)
+  const explicit = typeof model === 'string' ? model.trim() : ''
+  if (map && explicit) {
+    // 已带 map key 前缀的引用原样保留；否则按 map 各条目的模型裸 id 归属
+    const slash = explicit.indexOf('/')
+    if (slash > 0 && Object.prototype.hasOwnProperty.call(map, explicit.slice(0, slash))) {
+      return explicit
+    }
+    const owner = findMapModelOwner(map, explicit)
+    if (owner) return `${owner}/${explicit}`
+  }
   const mapEntry = selectedMapEntry(provider, cfg)
   const m =
-    (typeof model === 'string' ? model.trim() : '') ||
+    explicit ||
     (mapEntry ? firstModelId(mapEntry.models) : '') ||
     (provider.models[0] ?? '').trim() ||
     firstModelId(cfg.models)
@@ -58,9 +84,10 @@ export function ompModelRef(provider: ProviderInfo, model: string | null): strin
 export function writeOmpHome(homeDir: string, provider: ProviderInfo): void {
   fs.mkdirSync(homeDir, { recursive: true })
   const cfg = provider.settingsConfig ?? {}
+  const map = providersMapOf(cfg)
   let modelsJson: Record<string, unknown>
-  if (isPlainObject(cfg.providers)) {
-    modelsJson = { providers: cfg.providers }
+  if (map) {
+    modelsJson = { providers: map }
   } else if (Array.isArray(cfg.models) || typeof cfg.baseUrl === 'string') {
     const key = ompProviderKey(provider)
     const entry: Record<string, unknown> = {

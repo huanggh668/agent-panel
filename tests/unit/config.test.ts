@@ -138,11 +138,11 @@ describe('ccSwitch', () => {
     expect(
       extractModels('pi', {
         providers: {
-          acme: { models: [{ id: 'acme-1' }, 'acme-2'] },
-          other: { models: [{ id: 'other-1' }] }
+          acme: { models: [{ id: 'acme-1' }, 'acme-2', 'acme/already'] },
+          other: { models: [{ id: 'other-1' }, { name: 'acme-1' }] }
         }
       })
-    ).toEqual(['acme-1', 'acme-2', 'other-1'])
+    ).toEqual(['acme/acme-1', 'acme/acme-2', 'acme/already', 'other/other-1', 'other/acme-1'])
 
     const cfgJson = JSON.stringify({
       provider: {
@@ -177,10 +177,19 @@ describe('ccSwitch', () => {
         model: 'direct/direct-model'
       })
     ).toEqual(['direct/direct-model', 'direct-array'])
-    // 已带 / 的 provider 模型保持原样
+    // 仅当已以 `<key>/` 开头时原样保留；其它带 / 的 id 仍加 key 前缀
     expect(
-      extractModels('opencode', { provider: { p: { models: ['other/model', 'plain'] } } })
-    ).toEqual(['other/model', 'p/plain'])
+      extractModels('opencode', { provider: { p: { models: ['other/model', 'plain', 'p/already'] } } })
+    ).toEqual(['p/other/model', 'p/plain', 'p/already'])
+    expect(
+      extractModels('opencode', {
+        provider: {
+          openrouter: {
+            models: ['anthropic/claude-sonnet-4', 'openrouter/anthropic/claude-sonnet-4']
+          }
+        }
+      })
+    ).toEqual(['openrouter/anthropic/claude-sonnet-4'])
     expect(extractModels('opencode', { config: '{not json', models: [], model: '  ' })).toEqual([])
   })
 

@@ -701,7 +701,7 @@ describe('MonitorService (pi / omp)', () => {
     expect(log.turnEnds).toBe(0)
   })
 
-  it('stopReason=error / length+toolCall 不结束回合，length 无 toolCall 才结束', () => {
+  it('stopReason=length 永不结束回合，只有 stop 才触发 turn_end', () => {
     const file = tmpFile()
     fs.writeFileSync(file, '')
     const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
@@ -709,18 +709,18 @@ describe('MonitorService (pi / omp)', () => {
       file,
       ompEntry({
         type: 'message',
-        id: 'a-error',
-        message: { role: 'assistant', model: 'm', stopReason: 'error', content: [] }
+        id: 'a-len-tool',
+        message: {
+          role: 'assistant',
+          model: 'm',
+          stopReason: 'length',
+          content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'ls' } }]
+        }
       }) +
         ompEntry({
           type: 'message',
-          id: 'a-len-tool',
-          message: {
-            role: 'assistant',
-            model: 'm',
-            stopReason: 'length',
-            content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'ls' } }]
-          }
+          id: 'a-len-text',
+          message: { role: 'assistant', model: 'm', stopReason: 'length', content: [{ type: 'text', text: 'x' }] }
         })
     )
     svc.poll()
@@ -732,8 +732,8 @@ describe('MonitorService (pi / omp)', () => {
       file,
       ompEntry({
         type: 'message',
-        id: 'a-len-final',
-        message: { role: 'assistant', model: 'm', stopReason: 'length', content: [{ type: 'text', text: 'x' }] }
+        id: 'a-stop',
+        message: { role: 'assistant', model: 'm', stopReason: 'stop', content: [] }
       })
     )
     svc.poll()
@@ -741,15 +741,103 @@ describe('MonitorService (pi / omp)', () => {
     expect(log.turnEnds).toBe(1)
   })
 
-  it('pi 的 todo toolCall 更新进度并支持 done 跨行匹配', () => {
+  it('stopReason=error 60 秒无后续活动静默转 idle；重试活动清 pending', () => {
+    const errorLine = ompEntry({
+      type: 'message',
+      id: 'a-error',
+      message: { role: 'assistant', model: 'm', stopReason: 'error', content: [] }
+    })
+
+    // Case A：error 后无任何续接，60s 后静默 idle（不触发 onTurnEnd/完成告警）
+    let now = 1_000_000
+    const fileA = tmpFile()
+    fs.writeFileSync(fileA, '')
+    const a = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), fileA, { now: () => now })
+    fs.appendFileSync(fileA, errorLine)
+    a.svc.poll()
+    expect(a.log.statuses).toEqual([])
+    now += 59_999
+    a.svc.poll()
+    expect(a.log.statuses).toEqual([])
+    now += 1
+    a.svc.poll()
+    expect(a.log.statuses).toEqual([['t1', 'idle']])
+    expect(a.log.turnEnds).toBe(0)
+    // pending 已清，继续推进时间不会重复触发状态变化
+    now += 60_000
+    a.svc.poll()
+    expect(a.log.statuses).toHaveLength(1)
+
+    // Case B：60s 内收到重试 tool_use + usage，pending 清除，61s 后仍 running
+    now = 2_000_000
+    const fileB = tmpFile()
+    fs.writeFileSync(fileB, '')
+    const b = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), fileB, { now: () => now })
+    fs.appendFileSync(fileB, errorLine)
+    b.svc.poll()
+    now += 10_000
+    fs.appendFileSync(
+      fileB,
+      ompEntry({
+        type: 'message',
+        id: 'a-retry',
+        message: {
+          role: 'assistant',
+          stopReason: 'toolUse',
+          usage: { input: 5, output: 1 },
+          content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'ls' } }]
+        }
+      })
+    )
+    b.svc.poll()
+    expect(b.log.tools).toEqual(['运行 ls'])
+    expect(b.log.usage).toHaveLength(1)
+    now += 51_000 // 距 error 已 61s，但 pending 已清除
+    b.svc.poll()
+    expect(b.log.statuses).toEqual([])
+    expect(b.log.turnEnds).toBe(0)
+
+    // Case C：aux usage 不算真实续接活动，不能清除 pending
+    now = 3_000_000
+    const fileC = tmpFile()
+    fs.writeFileSync(fileC, '')
+    const c = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), fileC, { now: () => now })
+    fs.appendFileSync(fileC, errorLine)
+    c.svc.poll()
+    now += 10_000
+    fs.appendFileSync(
+      fileC,
+      ompEntry({
+        type: 'model_usage',
+        id: 'mu-aux',
+        model: 'pi-demo/judge',
+        usage: { input: 3, output: 1 }
+      })
+    )
+    c.svc.poll()
+    expect(c.log.usage).toHaveLength(1)
+    now += 50_000 // 距 error 60s
+    c.svc.poll()
+    expect(c.log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(c.log.turnEnds).toBe(0)
+  })
+
+  it('pi 的 todo 由 toolResult phases 更新进度，忽略错误结果并支持清空', () => {
     const file = tmpFile()
     fs.writeFileSync(file, '')
     const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+    const toolResult = (id: string, extra: Record<string, unknown>) =>
+      ompEntry({
+        type: 'message',
+        id,
+        message: { role: 'toolResult', toolName: 'todo', ...extra }
+      })
+
     fs.appendFileSync(
       file,
       ompEntry({
         type: 'message',
-        id: 'a-todo-init',
+        id: 'a-todo-call',
         message: {
           role: 'assistant',
           model: 'm',
@@ -761,49 +849,100 @@ describe('MonitorService (pi / omp)', () => {
       })
     )
     svc.poll()
-    expect(svc.getProgress('t1')!.todos).toEqual([
-      { content: 'read code', status: 'pending' },
-      { content: 'write test', status: 'pending' }
-    ])
     expect(log.tools).toEqual(['更新任务清单'])
+    expect(svc.getProgress('t1')!.todos).toEqual([])
 
     fs.appendFileSync(
       file,
-      ompEntry({
-        type: 'message',
-        id: 'a-todo-done',
-        message: {
-          role: 'assistant',
-          model: 'm',
-          stopReason: 'toolUse',
-          content: [{ type: 'toolCall', name: 'todo', arguments: { op: 'done', task: 'read code' } }]
+      toolResult('r-todo-1', {
+        isError: false,
+        details: {
+          phases: [
+            {
+              name: 'phase1',
+              tasks: [
+                { content: 'read code', status: 'completed' },
+                { content: 'write test', status: 'in_progress' }
+              ]
+            }
+          ]
         }
       })
     )
     svc.poll()
     expect(svc.getProgress('t1')!.todos).toEqual([
       { content: 'read code', status: 'completed' },
-      { content: 'write test', status: 'pending' }
+      { content: 'write test', status: 'in_progress' }
     ])
-  })
 
-  it('pi 的 model_usage 条目计入用量', () => {
-    const file = tmpFile()
-    fs.writeFileSync(file, '')
-    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi' }), file)
+    // 失败结果不得改动状态
     fs.appendFileSync(
       file,
-      ompEntry({
-        type: 'model_usage',
-        id: 'mu-1',
-        model: 'pi-demo/judge',
-        usage: { input: 30, output: 10, cacheRead: 2, cacheWrite: 0 }
+      toolResult('r-todo-err', {
+        isError: true,
+        details: { phases: [{ name: 'p', tasks: [{ content: 'x', status: 'completed' }] }] }
       })
     )
     svc.poll()
-    expect(log.usage).toEqual([
-      { input: 30, output: 10, cacheRead: 2, cacheWrite: 0, model: 'pi-demo/judge' }
+    expect(svc.getProgress('t1')!.todos).toEqual([
+      { content: 'read code', status: 'completed' },
+      { content: 'write test', status: 'in_progress' }
     ])
+
+    // 空 phases 清空清单
+    fs.appendFileSync(file, toolResult('r-todo-clear', { isError: false, details: { phases: [] } }))
+    svc.poll()
+    expect(svc.getProgress('t1')!.todos).toEqual([])
+  })
+
+  it('辅助 model_usage 计入用量但不覆盖主模型', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'pi', cliSessionId: 'sid-pi', model: null }), file)
+    const mainLine = (id: string, model: string | undefined, input: number) =>
+      ompEntry({
+        type: 'message',
+        id,
+        message: {
+          role: 'assistant',
+          ...(model ? { model } : {}),
+          stopReason: 'toolUse',
+          usage: { input, output: 1 },
+          content: []
+        }
+      })
+    const auxLine = (id: string, model: string, input: number) =>
+      ompEntry({
+        type: 'model_usage',
+        id,
+        model,
+        usage: { input, output: 1, cacheRead: 0, cacheWrite: 0 }
+      })
+
+    fs.appendFileSync(file, mainLine('m1', 'model-A', 10))
+    svc.poll()
+    expect(log.usage).toEqual([{ input: 10, output: 1, cacheRead: 0, cacheWrite: 0, model: 'model-A' }])
+
+    fs.appendFileSync(file, auxLine('mu1', 'model-B', 5))
+    svc.poll()
+    expect(log.usage).toHaveLength(2)
+    expect(log.usage[1].model).toBeNull()
+
+    // 后续主用量（未声明 model）仍沿用 model-A
+    fs.appendFileSync(file, mainLine('m2', undefined, 2))
+    svc.poll()
+    expect(log.usage[2]).toMatchObject({ input: 2, model: 'model-A' })
+
+    // aux 先到再主用量：主用量后续照常写入自身模型
+    const file2 = tmpFile()
+    fs.writeFileSync(file2, '')
+    const s2 = setup(task({ agent: 'pi', cliSessionId: 'sid-pi', model: null }), file2)
+    fs.appendFileSync(file2, auxLine('mu0', 'model-B', 3))
+    s2.svc.poll()
+    expect(s2.log.usage[0]).toMatchObject({ input: 3, model: null })
+    fs.appendFileSync(file2, mainLine('m3', 'model-A', 7))
+    s2.svc.poll()
+    expect(s2.log.usage[1]).toMatchObject({ input: 7, model: 'model-A' })
   })
 
   it('pi resume 任务跳过历史日志并从基线后追加内容继续解析', () => {

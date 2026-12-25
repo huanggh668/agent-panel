@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseClaudeLine, summarizeToolUse } from '../../src/main/monitor/claudeParser'
 import { parseCodexLine } from '../../src/main/monitor/codexParser'
-import { parseOmpLine, type OmpTodoState } from '../../src/main/monitor/ompParser'
+import { parseOmpLine } from '../../src/main/monitor/ompParser'
 import { LogTailer } from '../../src/main/monitor/logTailer'
 import {
   claudeTranscriptPath,
@@ -484,22 +484,24 @@ describe('ompParser', () => {
     expect(parseOmpLine(emptyId).some((e) => e.kind === 'usage')).toBe(false)
   })
 
-  it('maps stopReason values to terminal events', () => {
+  it('maps stopReason values to terminal / pending error events', () => {
     const final = messageEntry('assistant', { stopReason: 'stop', content: [] })
     expect(parseOmpLine(final)).toEqual([{ kind: 'assistant_final', ts: tsMs }])
     const aborted = messageEntry('assistant', { stopReason: 'aborted', content: [] })
     expect(parseOmpLine(aborted)).toEqual([{ kind: 'turn_aborted', ts: tsMs }])
     const error = messageEntry('assistant', { stopReason: 'error', content: [] })
-    expect(parseOmpLine(error)).toEqual([])
+    expect(parseOmpLine(error)).toEqual([{ kind: 'turn_error_pending', ts: tsMs }])
     const toolUse = messageEntry('assistant', { stopReason: 'toolUse', content: [] })
     expect(parseOmpLine(toolUse)).toEqual([])
     const noStop = messageEntry('assistant', { content: [] })
     expect(parseOmpLine(noStop)).toEqual([])
     const emptyStop = messageEntry('assistant', { stopReason: '', content: [] })
     expect(parseOmpLine(emptyStop)).toEqual([])
+    const unknown = messageEntry('assistant', { stopReason: 'weird', content: [] })
+    expect(parseOmpLine(unknown)).toEqual([])
   })
 
-  it('length stopReason depends on whether content has a toolCall', () => {
+  it('length stopReason never produces a terminal event', () => {
     const withTools = messageEntry('assistant', {
       stopReason: 'length',
       content: [{ type: 'toolCall', name: 'read', arguments: { path: 'a.ts' } }]
@@ -508,8 +510,10 @@ describe('ompParser', () => {
     expect(events.some((e) => e.kind === 'assistant_final')).toBe(false)
     expect(events).toContainEqual({ kind: 'tool_use', tool: 'read', summary: '读取 a.ts', ts: tsMs })
 
-    const noTools = messageEntry('assistant', { stopReason: 'length', content: [{ type: 'text', text: 'x' }] })
-    expect(parseOmpLine(noTools)).toEqual([{ kind: 'assistant_final', ts: tsMs }])
+    const withText = messageEntry('assistant', { stopReason: 'length', content: [{ type: 'text', text: 'x' }] })
+    expect(parseOmpLine(withText)).toEqual([])
+    const noContent = messageEntry('assistant', { stopReason: 'length', content: [] })
+    expect(parseOmpLine(noContent)).toEqual([])
   })
 
   it('falls back to legacy message.stop when stopReason is absent', () => {
@@ -519,8 +523,13 @@ describe('ompParser', () => {
     expect(parseOmpLine(messageEntry('assistant', { stop: 'aborted', content: [] }))).toEqual([
       { kind: 'turn_aborted', ts: tsMs }
     ])
+    expect(parseOmpLine(messageEntry('assistant', { stop: 'error', content: [] }))).toEqual([
+      { kind: 'turn_error_pending', ts: tsMs }
+    ])
     // stopReason 优先于旧 stop 字段
-    expect(parseOmpLine(messageEntry('assistant', { stopReason: 'error', stop: 'stop', content: [] }))).toEqual([])
+    expect(parseOmpLine(messageEntry('assistant', { stopReason: 'error', stop: 'stop', content: [] }))).toEqual([
+      { kind: 'turn_error_pending', ts: tsMs }
+    ])
   })
 
   it('summarizes omp tool calls and truncates long values', () => {
@@ -567,145 +576,93 @@ describe('ompParser', () => {
     expect(missingName).toEqual([{ kind: 'tool_use', tool: 'tool', summary: '调用 tool', ts: tsMs }])
   })
 
-  it('handles todo init with string items, wrappers and objects and emits todo_update', () => {
-    const state: OmpTodoState = { todos: [] }
-    const events = parseOmpLine(
-      messageEntry('assistant', {
-        stopReason: 'toolUse',
-        content: [
+  it('todo toolCall only emits tool_use regardless of op', () => {
+    for (const args of [
+      { op: 'init', items: ['a', 'b'] },
+      { op: 'done', task: 'a' },
+      { op: 'view' },
+      { op: 'append', items: ['c'] }
+    ]) {
+      const events = parseOmpLine(
+        messageEntry('assistant', {
+          stopReason: 'toolUse',
+          content: [{ type: 'toolCall', name: 'todo', arguments: args }]
+        })
+      )
+      expect(events, JSON.stringify(args)).toEqual([
+        { kind: 'tool_use', tool: 'todo', summary: '更新任务清单', ts: tsMs }
+      ])
+    }
+  })
+
+  it('todo toolResult phases are authoritative and flatten phases/tasks', () => {
+    const line = messageEntry('toolResult', {
+      toolName: 'todo',
+      isError: false,
+      details: {
+        phases: [
           {
-            type: 'toolCall',
-            name: 'todo',
-            arguments: {
-              op: 'init',
-              items: [
-                'read code',
-                { items: ['write test', 'run test'], phase: 'phase-1' },
-                { content: 'done thing', status: 'completed' },
-                { content: 'doing thing', status: 'in_progress' },
-                { content: 'weird thing', status: 'weird' }
-              ]
-            }
+            name: 'p1',
+            tasks: [
+              { content: 'read code', status: 'completed' },
+              { content: 'write test', status: 'in_progress' }
+            ]
+          },
+          {
+            name: 'p2',
+            tasks: [
+              { content: 'run test', status: 'pending' },
+              { content: 'abandoned task', status: 'abandoned' },
+              { content: 'dropped task', status: 'dropped' },
+              { content: '   ', status: 'pending' },
+              { status: 'pending' },
+              null
+            ]
           }
         ]
-      }),
-      state
-    )
-    expect(events).toEqual([
-      { kind: 'tool_use', tool: 'todo', summary: '更新任务清单', ts: tsMs },
+      }
+    })
+    expect(parseOmpLine(line)).toEqual([
       {
         kind: 'todo_update',
         todos: [
-          { content: 'read code', status: 'pending' },
-          { content: 'write test', status: 'pending' },
-          { content: 'run test', status: 'pending' },
-          { content: 'done thing', status: 'completed' },
-          { content: 'doing thing', status: 'in_progress' },
-          { content: 'weird thing', status: 'pending' }
+          { content: 'read code', status: 'completed' },
+          { content: 'write test', status: 'in_progress' },
+          { content: 'run test', status: 'pending' }
         ],
         ts: tsMs
       }
     ])
-    expect(state.todos).toHaveLength(6)
-    // 输出为拷贝：外部修改不得污染内部状态
-    const update = events[1]
-    if (update.kind === 'todo_update') update.todos[0].content = 'tampered'
-    expect(state.todos[0].content).toBe('read code')
   })
 
-  it('todo init supports list and op-less items and empty init emits only tool_use', () => {
-    const state: OmpTodoState = { todos: [{ content: 'old', status: 'pending' }] }
-    const events = parseOmpLine(
-      messageEntry('assistant', {
-        content: [{ type: 'toolCall', name: 'todo', arguments: { list: ['a', { content: 'b', status: 'completed' }] } }]
-      }),
-      state
-    )
-    expect(events).toContainEqual({
-      kind: 'todo_update',
-      todos: [
-        { content: 'a', status: 'pending' },
-        { content: 'b', status: 'completed' }
-      ],
-      ts: tsMs
-    })
-    const emptyEvents = parseOmpLine(
-      messageEntry('assistant', { content: [{ type: 'toolCall', name: 'todo', arguments: { op: 'init', items: [] } }] }),
-      state
-    )
-    expect(emptyEvents).toEqual([{ kind: 'tool_use', tool: 'todo', summary: '更新任务清单', ts: tsMs }])
-    expect(state.todos).toEqual([])
-  })
-
-  it('todo done matches exact/substring/first pending and view returns current state', () => {
-    const state: OmpTodoState = {
-      todos: [
-        { content: 'read code', status: 'pending' },
-        { content: 'write test', status: 'pending' },
-        { content: 'run tests', status: 'pending' }
-      ]
+  it('todo toolResult ignores errors, non-array phases and non-todo tools', () => {
+    const base = {
+      toolName: 'todo',
+      details: { phases: [{ name: 'p', tasks: [{ content: 'a', status: 'pending' }] }] }
     }
-    const done = (task: string) =>
-      parseOmpLine(
-        messageEntry('assistant', {
-          content: [{ type: 'toolCall', name: 'todo', arguments: { op: 'done', task } }]
-        }),
-        state
-      )
-    // 精确匹配
-    expect(done('read code')).toContainEqual({
-      kind: 'todo_update',
-      todos: [
-        { content: 'read code', status: 'completed' },
-        { content: 'write test', status: 'pending' },
-        { content: 'run tests', status: 'pending' }
-      ],
-      ts: tsMs
-    })
-    // 子串匹配（content 包含 task）
-    expect(done('write')).toContainEqual({
-      kind: 'todo_update',
-      todos: [
-        { content: 'read code', status: 'completed' },
-        { content: 'write test', status: 'completed' },
-        { content: 'run tests', status: 'pending' }
-      ],
-      ts: tsMs
-    })
-    // 无法匹配任何 content 时落到第一个 pending
-    expect(done('unknown task')).toContainEqual({
-      kind: 'todo_update',
-      todos: [
-        { content: 'read code', status: 'completed' },
-        { content: 'write test', status: 'completed' },
-        { content: 'run tests', status: 'completed' }
-      ],
-      ts: tsMs
-    })
-    // 状态全完成且无法匹配：仅 tool_use
-    expect(done('still unknown')).toEqual([
-      { kind: 'tool_use', tool: 'todo', summary: '更新任务清单', ts: tsMs }
+    expect(parseOmpLine(messageEntry('toolResult', { ...base, isError: true }))).toEqual([])
+    expect(parseOmpLine(messageEntry('toolResult', { ...base, isError: 'true' }))).toEqual([
+      { kind: 'todo_update', todos: [{ content: 'a', status: 'pending' }], ts: tsMs }
     ])
-    // view 返回当前状态
-    const view = parseOmpLine(
-      messageEntry('assistant', { content: [{ type: 'toolCall', name: 'todo', arguments: { op: 'view' } }] }),
-      state
-    )
-    expect(view).toContainEqual({ kind: 'todo_update', todos: state.todos.map((t) => ({ ...t })), ts: tsMs })
+    expect(
+      parseOmpLine(messageEntry('toolResult', { toolName: 'todo', details: { phases: 'nope' } }))
+    ).toEqual([])
+    expect(parseOmpLine(messageEntry('toolResult', { toolName: 'todo' }))).toEqual([])
+    expect(parseOmpLine(messageEntry('toolResult', { ...base, toolName: 'bash' }))).toEqual([])
+  })
 
-    const emptyState: OmpTodoState = { todos: [] }
-    expect(
-      parseOmpLine(
-        messageEntry('assistant', { content: [{ type: 'toolCall', name: 'todo', arguments: { op: 'view' } }] }),
-        emptyState
-      )
-    ).toEqual([{ kind: 'tool_use', tool: 'todo', summary: '更新任务清单', ts: tsMs }])
-    expect(
-      parseOmpLine(
-        messageEntry('assistant', { content: [{ type: 'toolCall', name: 'todo', arguments: { op: 'done', task: 'x' } }] }),
-        emptyState
-      )
-    ).toEqual([{ kind: 'tool_use', tool: 'todo', summary: '更新任务清单', ts: tsMs }])
+  it('todo toolResult with empty phases clears the checklist', () => {
+    const line = messageEntry('toolResult', {
+      toolName: 'todo',
+      isError: false,
+      details: { phases: [{ name: 'p', tasks: [] }, { name: 'q' }] }
+    })
+    expect(parseOmpLine(line)).toEqual([{ kind: 'todo_update', todos: [], ts: tsMs }])
+    const emptyPhases = messageEntry('toolResult', {
+      toolName: 'todo',
+      details: { phases: [] }
+    })
+    expect(parseOmpLine(emptyPhases)).toEqual([{ kind: 'todo_update', todos: [], ts: tsMs }])
   })
 
   it('extracts model from top-level model_change and ignores other entry types', () => {
@@ -739,7 +696,8 @@ describe('ompParser', () => {
         output: 10,
         cacheRead: 2,
         cacheWrite: 1,
-        ts: tsMs
+        ts: tsMs,
+        aux: true
       }
     ])
     const snake = JSON.stringify({
@@ -757,7 +715,8 @@ describe('ompParser', () => {
         output: 6,
         cacheRead: 0,
         cacheWrite: 0,
-        ts: tsMs
+        ts: tsMs,
+        aux: true
       }
     ])
     expect(
