@@ -12,7 +12,7 @@ export interface LogTailerOptions {
   maxBytesPerPoll?: number
   /** 单行最大字符数，默认 16M；超限行整行丢弃，不影响后续行 */
   maxLineChars?: number
-  /** true 时构造即定位到当前文件末尾（恢复任务用） */
+  /** true 时首次 poll 定位到当前文件末尾（恢复任务用）；调用 seek/seekToEnd 会取消该待执行状态 */
   startAtEnd?: boolean
   /** onLine 回调抛错时通知，不传则静默吞掉 */
   onError?: (err: unknown) => void
@@ -26,6 +26,7 @@ export interface LogTailerOptions {
  */
 export class LogTailer {
   private offset = 0
+  private pendingStartAtEnd = false
   private partialParts: string[] = []
   private partialLen = 0
   private overflow = false
@@ -44,16 +45,24 @@ export class LogTailer {
     this.maxBytesPerPoll = opts.maxBytesPerPoll ?? DEFAULT_MAX_BYTES_PER_POLL
     this.maxLineChars = opts.maxLineChars ?? DEFAULT_MAX_LINE_CHARS
     this.onError = opts.onError
-    if (opts.startAtEnd) this.seekToEnd()
+    if (opts.startAtEnd) this.pendingStartAtEnd = true
   }
 
   /** 定位到当前文件末尾以跳过已有内容；文件不存在时归零 */
   seekToEnd(): void {
+    this.pendingStartAtEnd = false
     try {
       this.offset = fs.statSync(this.filePath).size
     } catch {
       this.offset = 0
     }
+    this.resetLineState()
+  }
+
+  /** 定位到指定字节偏移，非有限数按 0 处理；同时清空半行/溢出状态 */
+  seek(offset: number): void {
+    this.pendingStartAtEnd = false
+    this.offset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0
     this.resetLineState()
   }
 
@@ -72,6 +81,11 @@ export class LogTailer {
   poll(): void {
     let stat: fs.Stats
     try { stat = fs.statSync(this.filePath) } catch { return }
+    if (this.pendingStartAtEnd) {
+      this.pendingStartAtEnd = false
+      this.offset = stat.size
+      this.resetLineState()
+    }
     if (stat.size < this.offset) this.reset()
     if (stat.size === this.offset) return
     let fd: number

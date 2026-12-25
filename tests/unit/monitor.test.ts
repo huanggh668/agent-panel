@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { MonitorService } from '../../src/main/monitor/monitorService'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { MonitorService, type MonitorCallbacks } from '../../src/main/monitor/monitorService'
 import type { Task, TaskStatus, UsageDelta } from '../../src/shared/types'
 
 const dirs: string[] = []
@@ -12,6 +12,7 @@ const tmpFile = () => {
   return path.join(d, 'session.jsonl')
 }
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true })
 })
 
@@ -24,8 +25,20 @@ function task(over: Partial<Task> = {}): Task {
   }
 }
 
-function setup(t: Task, file: string) {
-  const log = { statuses: [] as [string, TaskStatus][], usage: [] as UsageDelta[], sessionIds: [] as string[], turnEnds: 0, tools: [] as string[], progresses: [] as any[], activities: 0 }
+function setup(
+  t: Task,
+  fileOrLocate: string | (() => string | null),
+  opts: { now?: () => number; cb?: Partial<MonitorCallbacks> } = {}
+) {
+  const log = {
+    statuses: [] as [string, TaskStatus][],
+    usage: [] as UsageDelta[],
+    sessionIds: [] as string[],
+    turnEnds: 0,
+    tools: [] as string[],
+    progresses: [] as any[],
+    activities: 0
+  }
   const svc = new MonitorService(
     {
       onStatus: (id, s) => log.statuses.push([id, s]),
@@ -35,11 +48,12 @@ function setup(t: Task, file: string) {
       onTurnEnd: () => log.turnEnds++,
       onToolEvent: (id, ts, summary) => log.tools.push(summary),
       onTodoEvent: () => {},
-      onActivity: () => log.activities++
+      onActivity: () => log.activities++,
+      ...opts.cb
     },
-    { now: () => 10_000 }
+    { now: opts.now ?? (() => 10_000) }
   )
-  svc.registerTask(t, () => file)
+  svc.registerTask(t, typeof fileOrLocate === 'string' ? () => fileOrLocate : fileOrLocate)
   return { svc, log }
 }
 
@@ -146,5 +160,294 @@ describe('MonitorService (claude)', () => {
     x.svc.poll()
     expect(x.log.usage).toHaveLength(1)
     expect(x.log.usage[0]).toMatchObject({ input: 200, output: 10 })
+  })
+
+  it('waiting_permission 解除只认晚于权限请求的事件，旧日志行仍正常处理', () => {
+    const now = Date.parse('2026-12-25T10:00:05.000Z')
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task(), file, { now: () => now })
+
+    fs.appendFileSync(
+      file,
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-25T10:00:00.000Z',
+        message: {
+          id: 'old-msg',
+          model: 'm',
+          stop_reason: null,
+          usage: { input_tokens: 30, output_tokens: 5 },
+          content: [{ type: 'tool_use', name: 'Bash', input: { command: 'ls' } }]
+        }
+      }) + '\n'
+    )
+    svc.handleHook({ taskId: 't1', source: 'claude', payload: { hook_event_name: 'Notification', notification_type: 'permission_prompt' } })
+    expect(log.statuses.at(-1)).toEqual(['t1', 'waiting_permission'])
+
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'waiting_permission'])
+    expect(log.usage).toHaveLength(1)
+    expect(log.tools).toEqual(['运行 ls'])
+
+    fs.appendFileSync(
+      file,
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-25T10:00:06.000Z',
+        message: {
+          id: 'new-msg',
+          model: 'm',
+          stop_reason: null,
+          usage: { input_tokens: 10, output_tokens: 2 },
+          content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.ts' } }]
+        }
+      }) + '\n'
+    )
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'running'])
+    expect(log.usage).toHaveLength(2)
+  })
+
+  it('PostToolUse 在 waiting_permission 时解除为 running', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task(), file)
+    svc.handleHook({ taskId: 't1', source: 'claude', payload: { hook_event_name: 'Notification', notification_type: 'permission_prompt' } })
+    expect(log.statuses.at(-1)).toEqual(['t1', 'waiting_permission'])
+
+    svc.handleHook({ taskId: 't1', source: 'claude', payload: { hook_event_name: 'PostToolUse' } })
+    expect(log.statuses.at(-1)).toEqual(['t1', 'running'])
+
+    const count = log.statuses.length
+    svc.handleHook({ taskId: 't1', source: 'claude', payload: { hook_event_name: 'PostToolUse' } })
+    expect(log.statuses).toHaveLength(count)
+  })
+
+  it('waiting_permission 下 Stop 回到 idle 并触发 turnEnd', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task(), file)
+    svc.handleHook({ taskId: 't1', source: 'claude', payload: { hook_event_name: 'Notification', notification_type: 'permission_prompt' } })
+    expect(log.statuses.at(-1)).toEqual(['t1', 'waiting_permission'])
+
+    svc.handleHook({ taskId: 't1', source: 'claude', payload: { hook_event_name: 'Stop' } })
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(log.turnEnds).toBe(1)
+  })
+
+  it('turn_aborted 回到 idle 但不触发 turnEnd', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'codex' }), file)
+    fs.appendFileSync(file, JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted' } }) + '\n')
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(log.turnEnds).toBe(0)
+  })
+
+  it('回调异常隔离：同行后续事件、其它任务与 locate 异常互不影响', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const file1 = tmpFile()
+    const file2 = tmpFile()
+    fs.writeFileSync(file1, '')
+    fs.writeFileSync(file2, '')
+    const thrown = [] as string[]
+    const tools = [] as string[]
+    const { svc } = setup(task({ id: 't1' }), file1, {
+      cb: {
+        onUsageDelta: (id) => {
+          thrown.push(id)
+          throw new Error('usage boom')
+        },
+        onToolEvent: (id, ts, summary) => tools.push(`${id}:${summary}`)
+      }
+    })
+    svc.registerTask(task({ id: 't3' }), () => {
+      throw new Error('locate boom')
+    })
+    svc.registerTask(task({ id: 't2' }), () => file2)
+
+    fs.appendFileSync(file1, claudeLine('m1'))
+    fs.appendFileSync(file2, claudeLine('m2'))
+    expect(() => svc.poll()).not.toThrow()
+
+    expect(thrown).toEqual(['t1', 't2'])
+    expect(tools).toEqual(['t1:运行 npm test', 't2:运行 npm test'])
+  })
+
+  it('unregisterTask 后 poll 与 handleHook 不再触发回调', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task(), file)
+    fs.appendFileSync(file, claudeLine('m1'))
+    svc.unregisterTask('t1')
+    svc.poll()
+    svc.handleHook({ taskId: 't1', source: 'claude', payload: { hook_event_name: 'Stop' } })
+    expect(log.usage).toEqual([])
+    expect(log.tools).toEqual([])
+    expect(log.statuses).toEqual([])
+    expect(log.activities).toBe(0)
+  })
+
+  it('重复 registerTask 同一任务不重置日志读取状态，不重复计入历史 usage', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task(), file)
+    fs.appendFileSync(file, claudeLine('m1'))
+    svc.poll()
+    expect(log.usage).toHaveLength(1)
+    expect(log.tools).toHaveLength(1)
+
+    svc.registerTask(task(), () => file)
+    svc.poll()
+    expect(log.usage).toHaveLength(1)
+    expect(log.tools).toHaveLength(1)
+
+    fs.appendFileSync(file, claudeLine('m2', 50))
+    svc.poll()
+    expect(log.usage).toHaveLength(2)
+  })
+
+  it('Codex 累计用量回退时重新建立基线，非有限值归零不产生 NaN', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'codex' }), file)
+    const tok = (i: unknown, o: unknown) =>
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T10:00:00.000Z',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: i, output_tokens: o, cached_input_tokens: 0, cache_write_input_tokens: 0 } } }
+      }) + '\n'
+    fs.appendFileSync(file, tok(1000, 0))
+    svc.poll()
+    fs.appendFileSync(file, tok(200, 0))
+    svc.poll()
+    fs.appendFileSync(file, tok(300, 0))
+    svc.poll()
+    expect(log.usage.map((u) => u.input)).toEqual([1000, 200, 100])
+
+    const nonFinite =
+      '{"type":"event_msg","timestamp":"2026-12-25T10:00:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1e999,"output_tokens":"abc","cached_input_tokens":0,"cache_write_input_tokens":0}}}}\n'
+    fs.appendFileSync(file, nonFinite)
+    svc.poll()
+    expect(log.usage).toHaveLength(3)
+    expect(log.usage.every((u) => Number.isFinite(u.input) && Number.isFinite(u.output))).toBe(true)
+
+    fs.appendFileSync(file, tok(500, 5))
+    svc.poll()
+    expect(log.usage.at(-1)).toMatchObject({ input: 500, output: 5 })
+  })
+
+  it('Codex 多回合：task_complete 后 idle，task_started 回到 running', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    const { svc, log } = setup(task({ agent: 'codex' }), file)
+    const ev = (type: string) => JSON.stringify({ type: 'event_msg', timestamp: '2026-12-25T10:00:00.000Z', payload: { type } }) + '\n'
+
+    fs.appendFileSync(file, ev('task_started'))
+    fs.appendFileSync(file, ev('task_complete'))
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(log.turnEnds).toBe(1)
+
+    fs.appendFileSync(file, ev('task_started'))
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'running'])
+
+    fs.appendFileSync(file, ev('task_complete'))
+    svc.poll()
+    expect(log.statuses.at(-1)).toEqual(['t1', 'idle'])
+    expect(log.turnEnds).toBe(2)
+  })
+
+  it('todos 快照隔离，progressUpdatedAt 随 tool_use/todo_update 更新', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, '')
+    let now = 1_000_000
+    const { svc } = setup(task(), file, { now: () => now })
+
+    fs.appendFileSync(
+      file,
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-25T10:00:00.000Z',
+        message: {
+          id: 'm1',
+          model: 'm',
+          stop_reason: null,
+          usage: { input_tokens: 1, output_tokens: 1 },
+          content: [{ type: 'tool_use', name: 'TodoWrite', input: { todos: [{ content: 'a', status: 'pending' }] } }]
+        }
+      }) + '\n'
+    )
+    svc.poll()
+    const p1 = svc.getProgress('t1')!
+    expect(p1.updatedAt).toBe(1_000_000)
+    p1.todos[0].status = 'completed'
+    p1.todos.push({ content: 'extra', status: 'pending' })
+    expect(svc.getProgress('t1')!.todos).toEqual([{ content: 'a', status: 'pending' }])
+
+    now = 1_000_500
+    fs.appendFileSync(
+      file,
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-25T10:00:01.000Z',
+        message: {
+          id: 'm2',
+          model: 'm',
+          stop_reason: null,
+          usage: { input_tokens: 1, output_tokens: 1 },
+          content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.ts' } }]
+        }
+      }) + '\n'
+    )
+    svc.poll()
+    expect(svc.getProgress('t1')!.updatedAt).toBe(1_000_500)
+  })
+
+  it('resume 基线固定于注册时刻：注册后追加的新内容首次 poll 即处理', () => {
+    const file = tmpFile()
+    fs.writeFileSync(file, claudeLine('old', 999))
+    const { svc, log } = setup(task({ resumeOf: 't0' }), file)
+    fs.appendFileSync(file, claudeLine('new', 50))
+    svc.poll()
+    expect(log.usage).toHaveLength(1)
+    expect(log.usage[0]).toMatchObject({ input: 50 })
+    expect(log.tools).toEqual(['运行 npm test'])
+  })
+
+  it('resume 任务 locate 暂时返回 null 时不崩，文件出现后用 startAtEnd 跳过历史', () => {
+    const file = tmpFile()
+    let available = false
+    const { svc, log } = setup(task({ resumeOf: 't0' }), () => (available ? file : null))
+    expect(() => svc.poll()).not.toThrow()
+
+    available = true
+    fs.writeFileSync(file, claudeLine('old', 999))
+    svc.poll()
+    expect(log.usage).toEqual([])
+    expect(log.tools).toEqual([])
+
+    fs.appendFileSync(file, claudeLine('new', 50))
+    svc.poll()
+    expect(log.usage).toHaveLength(1)
+    expect(log.usage[0]).toMatchObject({ input: 50 })
+  })
+
+  it('resume 任务 locate 返回尚未存在的文件时跳过，文件出现后跳过历史', () => {
+    const file = tmpFile()
+    const { svc, log } = setup(task({ resumeOf: 't0' }), () => file)
+    expect(() => svc.poll()).not.toThrow()
+
+    fs.writeFileSync(file, claudeLine('old', 999))
+    svc.poll()
+    expect(log.usage).toEqual([])
+
+    fs.appendFileSync(file, claudeLine('new', 50))
+    svc.poll()
+    expect(log.usage).toHaveLength(1)
+    expect(log.usage[0]).toMatchObject({ input: 50 })
   })
 })

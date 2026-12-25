@@ -377,10 +377,24 @@ describe('codexParser', () => {
     ).toEqual([{ kind: 'tool_use', tool: 'mcp', summary: '调用 MCP mcp', ts: tsMs }])
   })
 
+  it('task_started 映射为 turn_start，未知 event_msg 忽略', () => {
+    expect(parseCodexLine(line('event_msg', { type: 'task_started' }))).toEqual([
+      { kind: 'turn_start', ts: tsMs }
+    ])
+    expect(parseCodexLine(line('event_msg', { type: 'turn_started' }))).toEqual([])
+  })
+
+  it('token_count 非有限值、非数字字符串、负数与空值统一归零', () => {
+    const raw = `{"timestamp":"${ts}","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1e999,"output_tokens":"abc","cached_input_tokens":null,"cache_write_input_tokens":-5}}}}`
+    expect(parseCodexLine(raw)).toEqual([
+      { kind: 'usage_total', input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ts: tsMs }
+    ])
+  })
+
   it('容错：坏行、缺 payload、未知类型', () => {
     expect(parseCodexLine('not json')).toEqual([])
     expect(parseCodexLine(JSON.stringify({ timestamp: ts, type: 'event_msg' }))).toEqual([])
-    expect(parseCodexLine(line('event_msg', { type: 'task_started' }))).toEqual([])
+    expect(parseCodexLine(line('event_msg', { type: 'unknown_event' }))).toEqual([])
     expect(parseCodexLine(line('response_item', { type: 'reasoning' }))).toEqual([])
   })
 })
@@ -527,6 +541,29 @@ describe('LogTailer', () => {
     fs.appendFileSync(file, 'new1\nnew2\n', 'utf8')
     tailer.poll()
     expect(lines).toEqual(['new1', 'new2'])
+  })
+
+  it('seek 定位到指定偏移并清理半行状态，非有限偏移按 0 处理', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, 'old1\nold2\n', 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    tailer.seek(Number.NaN)
+    tailer.poll()
+    expect(lines).toEqual(['old1', 'old2'])
+    lines.length = 0
+
+    tailer.seek(-10)
+    tailer.poll()
+    expect(lines).toEqual(['old1', 'old2'])
+    lines.length = 0
+
+    // 偏移 5 落在 old1\n 之后、old2 之前
+    tailer.seek(5)
+    tailer.poll()
+    expect(lines).toEqual(['old2'])
   })
 
   it('seekToEnd 跳过已有内容，追加后可读且清理半行状态', () => {

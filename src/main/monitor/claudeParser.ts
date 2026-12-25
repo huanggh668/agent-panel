@@ -31,8 +31,9 @@ const USAGE_TOKEN_FIELDS = [
   'cache_creation_input_tokens'
 ] as const
 
-function finiteToken(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) ? v : 0
+function finiteNonNeg(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? n : 0
 }
 
 export function parseClaudeLine(line: string): ParsedEvent[] {
@@ -51,8 +52,8 @@ export function parseClaudeLine(line: string): ParsedEvent[] {
   if (typeof msg.id === 'string' && msg.id.length > 0 && hasUsage) {
     events.push({
       kind: 'usage', messageId: msg.id, model: typeof msg.model === 'string' && msg.model ? msg.model : null,
-      input: finiteToken(usage.input_tokens), output: finiteToken(usage.output_tokens),
-      cacheRead: finiteToken(usage.cache_read_input_tokens), cacheWrite: finiteToken(usage.cache_creation_input_tokens), ts
+      input: finiteNonNeg(usage.input_tokens), output: finiteNonNeg(usage.output_tokens),
+      cacheRead: finiteNonNeg(usage.cache_read_input_tokens), cacheWrite: finiteNonNeg(usage.cache_creation_input_tokens), ts
     })
   }
   if (typeof msg.model === 'string' && msg.model) events.push({ kind: 'model', model: msg.model, ts })

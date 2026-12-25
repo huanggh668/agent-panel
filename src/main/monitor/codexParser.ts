@@ -10,6 +10,11 @@ function commandText(v: unknown): string {
   return typeof v === 'string' ? v : ''
 }
 
+function finiteNonNeg(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
 export function parseCodexLine(line: string): ParsedEvent[] {
   let o: Record<string, any>
   try { o = JSON.parse(line) } catch { return [] }
@@ -27,8 +32,16 @@ export function parseCodexLine(line: string): ParsedEvent[] {
     }
     if (p.type === 'token_count' && p.info?.total_token_usage) {
       const t = p.info.total_token_usage
-      return [{ kind: 'usage_total', input: Number(t.input_tokens) || 0, output: Number(t.output_tokens) || 0, cacheRead: Number(t.cached_input_tokens) || 0, cacheWrite: Number(t.cache_write_input_tokens) || 0, ts }]
+      return [{
+        kind: 'usage_total',
+        input: finiteNonNeg(t.input_tokens),
+        output: finiteNonNeg(t.output_tokens),
+        cacheRead: finiteNonNeg(t.cached_input_tokens),
+        cacheWrite: finiteNonNeg(t.cache_write_input_tokens),
+        ts
+      }]
     }
+    if (p.type === 'task_started') return [{ kind: 'turn_start', ts }]
     if (p.type === 'task_complete') return [{ kind: 'turn_end', ts }]
     if (p.type === 'turn_aborted') return [{ kind: 'turn_aborted', ts }]
     if (p.type === 'item_completed' && p.item) {

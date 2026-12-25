@@ -6,6 +6,7 @@ export type ParsedEvent =
   | { kind: 'tool_use'; tool: string; summary: string; ts: number }
   | { kind: 'todo_update'; todos: TodoItem[]; ts: number }
   | { kind: 'model'; model: string; ts: number }
+  | { kind: 'turn_start'; ts: number }
   | { kind: 'assistant_final'; ts: number }
   | { kind: 'turn_end'; ts: number }
   | { kind: 'turn_aborted'; ts: number }

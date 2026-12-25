@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { parseClaudeLine } from './claudeParser'
 import { parseCodexLine } from './codexParser'
 import { LogTailer } from './logTailer'
@@ -23,16 +24,26 @@ interface Runtime {
   locate: () => string | null
   tailer: LogTailer | null
   resume: boolean
+  resumeFile: string | null
+  resumeBaselineOffset: number | null
   codexBaselinePending: boolean
   status: TaskStatus
   sessionId: string | null
   seenUsageIds: Set<string>
   codexTotals: { input: number; output: number; cacheRead: number; cacheWrite: number }
+  permissionRequestedAt: number | null
+  lastPromptAt: number
   model: string | null
   currentAction: string | null
   toolCallCount: number
   todos: TodoItem[]
+  progressUpdatedAt: number
   lastActivityAt: number
+}
+
+function finiteNonNeg(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? n : 0
 }
 
 export class MonitorService {
@@ -44,22 +55,58 @@ export class MonitorService {
   }
 
   registerTask(task: Task, locate: () => string | null): void {
+    const now = this.clock()
+    const resume = task.resumeOf != null
+    const existing = this.runtimes.get(task.id)
+    if (existing && existing.agent === task.agent) {
+      // 重复注册同一任务：保留日志读取与用量累计状态，避免从头重放日志
+      existing.status = task.status
+      existing.locate = locate
+      existing.model = task.model
+      existing.lastActivityAt = now
+      existing.resume = resume
+      return
+    }
+
+    let resumeFile: string | null = null
+    let resumeBaselineOffset: number | null = null
+    if (resume) {
+      try {
+        const file = locate()
+        if (typeof file === 'string' && file) {
+          const stat = fs.statSync(file)
+          if (stat.isFile()) {
+            resumeFile = file
+            resumeBaselineOffset = stat.size
+          }
+        }
+      } catch {
+        resumeFile = null
+        resumeBaselineOffset = null
+      }
+    }
+
     this.runtimes.set(task.id, {
       taskId: task.id,
       agent: task.agent,
       locate,
       tailer: null,
-      resume: task.resumeOf != null,
-      codexBaselinePending: task.resumeOf != null && task.agent === 'codex',
+      resume,
+      resumeFile,
+      resumeBaselineOffset,
+      codexBaselinePending: resume && task.agent === 'codex',
       status: task.status,
       sessionId: task.cliSessionId,
       seenUsageIds: new Set(),
       codexTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      permissionRequestedAt: null,
+      lastPromptAt: 0,
       model: task.model,
       currentAction: null,
       toolCallCount: 0,
       todos: [],
-      lastActivityAt: this.clock()
+      progressUpdatedAt: now,
+      lastActivityAt: now
     })
   }
 
@@ -84,42 +131,110 @@ export class MonitorService {
   handleHook(msg: HookMessage): void {
     const rt = this.runtimes.get(msg.taskId)
     if (!rt) return
-    this.touch(rt)
-    if (msg.source === 'claude') {
-      const p = msg.payload
-      const ev = typeof p.hook_event_name === 'string' ? p.hook_event_name : ''
-      if (ev === 'SessionStart' && typeof p.session_id === 'string') this.recordSessionId(rt, p.session_id)
-      else if (ev === 'UserPromptSubmit') this.applyEngine(rt, { kind: 'user_prompt' })
-      else if (ev === 'Notification' && p.notification_type === 'permission_prompt') this.applyEngine(rt, { kind: 'permission_request' })
-      else if (ev === 'Stop') this.applyEngine(rt, { kind: 'turn_end' })
-    } else if (msg.payload.type === 'agent-turn-complete') {
-      const tid = msg.payload['thread-id']
-      if (typeof tid === 'string') this.recordSessionId(rt, tid)
-      this.applyEngine(rt, { kind: 'turn_end' })
+    try {
+      this.touch(rt)
+    } catch (err) {
+      console.error('[monitor] activity callback failed', rt.taskId, err)
+    }
+    try {
+      if (msg.source === 'claude') {
+        const p = msg.payload
+        const ev = typeof p.hook_event_name === 'string' ? p.hook_event_name : ''
+        if (ev === 'SessionStart' && typeof p.session_id === 'string') this.recordSessionId(rt, p.session_id)
+        else if (ev === 'UserPromptSubmit') {
+          rt.lastPromptAt = this.clock()
+          this.applyEngine(rt, { kind: 'user_prompt' })
+        } else if (ev === 'Notification' && p.notification_type === 'permission_prompt') {
+          rt.permissionRequestedAt = this.clock()
+          this.applyEngine(rt, { kind: 'permission_request' })
+        } else if (ev === 'PostToolUse') {
+          if (rt.status === 'waiting_permission') {
+            rt.permissionRequestedAt = null
+            this.applyEngine(rt, { kind: 'permission_resolved' })
+          }
+        } else if (ev === 'Stop') this.applyEngine(rt, { kind: 'turn_end' })
+      } else if (msg.payload.type === 'agent-turn-complete') {
+        const tid = msg.payload['thread-id']
+        if (typeof tid === 'string') this.recordSessionId(rt, tid)
+        this.applyEngine(rt, { kind: 'turn_end' })
+      }
+    } catch (err) {
+      console.error('[monitor] hook handler failed', rt.taskId, err)
     }
   }
 
+  /**
+   * 轮询所有任务的日志增量。
+   * locate() 契约：返回的路径应已存在且为普通文件；恢复任务若文件不存在会跳过本次等待下次重试。
+   */
   poll(): void {
     for (const rt of this.runtimes.values()) {
-      if (!rt.tailer) {
-        const file = rt.locate()
-        if (!file) continue
-        // 恢复任务沿用旧会话日志：从当前末尾起读，避免历史内容回放污染用量与回合状态
-        rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line), rt.resume ? { startAtEnd: true } : {})
+      try {
+        if (!rt.tailer) {
+          const onError = (err: unknown) => console.error('[monitor] line handler error', err)
+          if (rt.resume) {
+            if (rt.resumeFile && rt.resumeBaselineOffset != null) {
+              // 恢复任务基线固定于注册时刻：跳过注册前历史，但保留注册后新增内容
+              rt.tailer = new LogTailer(rt.resumeFile, (line) => this.onLine(rt, line), { onError })
+              rt.tailer.seek(rt.resumeBaselineOffset)
+            } else {
+              const file = rt.locate()
+              if (!file) continue
+              let isFile = false
+              try {
+                isFile = fs.statSync(file).isFile()
+              } catch {
+                isFile = false
+              }
+              if (!isFile) continue
+              // 恢复任务沿用旧会话日志：从当前末尾起读，避免历史内容回放污染用量与回合状态
+              rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line), { startAtEnd: true, onError })
+            }
+          } else {
+            const file = rt.locate()
+            if (!file) continue
+            rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line), { onError })
+          }
+        }
+        rt.tailer.poll()
+      } catch (err) {
+        console.error('[monitor] poll task failed', rt.taskId, err)
       }
-      rt.tailer.poll()
     }
   }
 
   private onLine(rt: Runtime, line: string): void {
-    const events = rt.agent === 'claude' ? parseClaudeLine(line) : parseCodexLine(line)
-    for (const e of events) this.applyParsed(rt, e)
+    let events: ParsedEvent[]
+    try {
+      events = rt.agent === 'claude' ? parseClaudeLine(line) : parseCodexLine(line)
+    } catch (err) {
+      console.error('[monitor] parse line failed', rt.taskId, err)
+      return
+    }
+    if (events.length === 0) return
+    try {
+      this.touch(rt)
+    } catch (err) {
+      console.error('[monitor] activity callback failed', rt.taskId, err)
+    }
+    for (const e of events) {
+      try {
+        this.applyParsed(rt, e)
+      } catch (err) {
+        console.error('[monitor] event handler failed', rt.taskId, err)
+      }
+    }
   }
 
   private applyParsed(rt: Runtime, e: ParsedEvent): void {
-    this.touch(rt)
-    if (rt.status === 'waiting_permission' && rt.agent === 'claude' && (e.kind === 'tool_use' || e.kind === 'usage' || e.kind === 'assistant_final')) {
+    if (
+      rt.status === 'waiting_permission' &&
+      rt.agent === 'claude' &&
+      (e.kind === 'tool_use' || e.kind === 'usage') &&
+      (rt.permissionRequestedAt == null || e.ts > rt.permissionRequestedAt)
+    ) {
       this.applyEngine(rt, { kind: 'permission_resolved' })
+      rt.permissionRequestedAt = null
     }
     switch (e.kind) {
       case 'usage': {
@@ -136,26 +251,35 @@ export class MonitorService {
         return
       }
       case 'usage_total': {
+        const cur = {
+          input: finiteNonNeg(e.input),
+          output: finiteNonNeg(e.output),
+          cacheRead: finiteNonNeg(e.cacheRead),
+          cacheWrite: finiteNonNeg(e.cacheWrite)
+        }
         if (rt.codexBaselinePending) {
           // resume 后首个累计用量包含历史会话，仅作为基线，不计入本任务
-          rt.codexTotals = { input: e.input, output: e.output, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite }
+          rt.codexTotals = cur
           rt.codexBaselinePending = false
           return
         }
-        const next = {
-          input: Math.max(rt.codexTotals.input, e.input),
-          output: Math.max(rt.codexTotals.output, e.output),
-          cacheRead: Math.max(rt.codexTotals.cacheRead, e.cacheRead),
-          cacheWrite: Math.max(rt.codexTotals.cacheWrite, e.cacheWrite)
-        }
-        const delta: UsageDelta = {
-          input: next.input - rt.codexTotals.input,
-          output: next.output - rt.codexTotals.output,
-          cacheRead: next.cacheRead - rt.codexTotals.cacheRead,
-          cacheWrite: next.cacheWrite - rt.codexTotals.cacheWrite,
-          model: rt.model
-        }
-        rt.codexTotals = next
+        const prev = rt.codexTotals
+        const regressed =
+          cur.input < prev.input ||
+          cur.output < prev.output ||
+          cur.cacheRead < prev.cacheRead ||
+          cur.cacheWrite < prev.cacheWrite
+        // 计数器回退/重置时把新值作为新基线，并将新值全额计入本次增量
+        const delta: UsageDelta = regressed
+          ? { input: cur.input, output: cur.output, cacheRead: cur.cacheRead, cacheWrite: cur.cacheWrite, model: rt.model }
+          : {
+              input: cur.input - prev.input,
+              output: cur.output - prev.output,
+              cacheRead: cur.cacheRead - prev.cacheRead,
+              cacheWrite: cur.cacheWrite - prev.cacheWrite,
+              model: rt.model
+            }
+        rt.codexTotals = cur
         if (delta.input + delta.output + delta.cacheRead + delta.cacheWrite > 0) this.cb.onUsageDelta(rt.taskId, delta)
         return
       }
@@ -165,23 +289,31 @@ export class MonitorService {
       case 'tool_use':
         rt.toolCallCount++
         rt.currentAction = e.summary
+        rt.progressUpdatedAt = this.clock()
         this.cb.onToolEvent(rt.taskId, e.ts, e.summary)
         this.cb.onProgress(this.snapshotProgress(rt))
         return
       case 'todo_update':
         rt.todos = e.todos
+        rt.progressUpdatedAt = this.clock()
         this.cb.onTodoEvent(rt.taskId, e.ts, e.todos)
         this.cb.onProgress(this.snapshotProgress(rt))
         return
       case 'assistant_final':
+        if (rt.lastPromptAt > 0 && e.ts < rt.lastPromptAt) return
         if (rt.agent === 'claude') this.applyEngine(rt, { kind: 'turn_end' })
         return
       case 'turn_end':
+        if (rt.lastPromptAt > 0 && e.ts < rt.lastPromptAt) return
         this.applyEngine(rt, { kind: 'turn_end' })
         return
       case 'turn_aborted':
+        if (rt.lastPromptAt > 0 && e.ts < rt.lastPromptAt) return
         // 用户中止回合：回到 idle 但不发“任务完成”告警
         this.applyEngine(rt, { kind: 'turn_end' }, { silent: true })
+        return
+      case 'turn_start':
+        this.applyEngine(rt, { kind: 'user_prompt' })
         return
     }
   }
@@ -189,15 +321,15 @@ export class MonitorService {
   private applyEngine(rt: Runtime, e: EngineEvent, opts: { silent?: boolean } = {}): void {
     const next = nextStatus(rt.status, e)
     if (next === rt.status) return
-    rt.status = next
     this.cb.onStatus(rt.taskId, next)
+    rt.status = next
     if (e.kind === 'turn_end' && !opts.silent) this.cb.onTurnEnd(rt.taskId)
   }
 
   private recordSessionId(rt: Runtime, sessionId: string): void {
     if (!sessionId || rt.sessionId === sessionId) return
-    rt.sessionId = sessionId
     this.cb.onSessionId(rt.taskId, sessionId)
+    rt.sessionId = sessionId
   }
 
   private touch(rt: Runtime): void {
@@ -210,8 +342,8 @@ export class MonitorService {
       taskId: rt.taskId,
       currentAction: rt.currentAction,
       toolCallCount: rt.toolCallCount,
-      todos: rt.todos,
-      updatedAt: this.clock()
+      todos: rt.todos.map((t) => ({ ...t })),
+      updatedAt: rt.progressUpdatedAt
     }
   }
 }
