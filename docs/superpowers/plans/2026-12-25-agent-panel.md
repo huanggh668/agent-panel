@@ -3198,6 +3198,33 @@ describe('MonitorService (claude)', () => {
     svc.poll()
     expect(log.turnEnds).toBe(1)
   })
+
+  it('resume tasks skip historical transcript and codex baseline', () => {
+    const claudeFile = tmpFile()
+    fs.writeFileSync(claudeFile, claudeLine('old', 999))
+    const c = setup(task({ resumeOf: 't0' }), claudeFile)
+    c.svc.poll()
+    expect(c.log.usage).toEqual([])
+    expect(c.log.tools).toEqual([])
+    fs.appendFileSync(claudeFile, claudeLine('new', 50))
+    c.svc.poll()
+    expect(c.log.usage).toHaveLength(1)
+    expect(c.log.usage[0]).toMatchObject({ input: 50, output: 10 })
+
+    const codexFile = tmpFile()
+    const tok = (i: number, o: number) =>
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: i, output_tokens: o, cached_input_tokens: 0, cache_write_input_tokens: 0 } } } }) + '\n'
+    fs.writeFileSync(codexFile, tok(1000, 50))
+    const x = setup(task({ agent: 'codex', resumeOf: 't0' }), codexFile)
+    x.svc.poll()
+    fs.appendFileSync(codexFile, tok(1600, 70))
+    x.svc.poll()
+    expect(x.log.usage).toEqual([]) // 恢复后首个累计用量作为基线，不计入本任务
+    fs.appendFileSync(codexFile, tok(1800, 80))
+    x.svc.poll()
+    expect(x.log.usage).toHaveLength(1)
+    expect(x.log.usage[0]).toMatchObject({ input: 200, output: 10 })
+  })
 })
 ```
 
@@ -3235,6 +3262,8 @@ interface Runtime {
   agent: 'claude' | 'codex'
   locate: () => string | null
   tailer: LogTailer | null
+  resume: boolean
+  codexBaselinePending: boolean
   status: TaskStatus
   sessionId: string | null
   seenUsageIds: Set<string>
@@ -3260,6 +3289,8 @@ export class MonitorService {
       agent: task.agent,
       locate,
       tailer: null,
+      resume: task.resumeOf != null,
+      codexBaselinePending: task.resumeOf != null && task.agent === 'codex',
       status: task.status,
       sessionId: task.cliSessionId,
       seenUsageIds: new Set(),
@@ -3313,7 +3344,8 @@ export class MonitorService {
       if (!rt.tailer) {
         const file = rt.locate()
         if (!file) continue
-        rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line))
+        // 恢复任务沿用旧会话日志：从当前末尾起读，避免历史内容回放污染用量与回合状态
+        rt.tailer = new LogTailer(file, (line) => this.onLine(rt, line), rt.resume ? { startAtEnd: true } : {})
       }
       rt.tailer.poll()
     }
@@ -3344,6 +3376,12 @@ export class MonitorService {
         return
       }
       case 'usage_total': {
+        if (rt.codexBaselinePending) {
+          // resume 后首个累计用量包含历史会话，仅作为基线，不计入本任务
+          rt.codexTotals = { input: e.input, output: e.output, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite }
+          rt.codexBaselinePending = false
+          return
+        }
         const next = {
           input: Math.max(rt.codexTotals.input, e.input),
           output: Math.max(rt.codexTotals.output, e.output),
