@@ -14,7 +14,7 @@ import {
 import { addUsageDelta, getUsage, setUsageCost } from '../db/usageRepo'
 import { loadAppSettings, saveAppSettings } from '../db/settingsRepo'
 import { pickNextTasks } from './scheduler'
-import { nextStatus } from '../monitor/stateMachine'
+import { isTerminalStatus, nextStatus } from '../monitor/stateMachine'
 import { MonitorService } from '../monitor/monitorService'
 import type { HookMessage } from '../monitor/hookServer'
 import { SessionManager, defaultPtySpawner, type PtySpawner } from '../sessions/sessionManager'
@@ -47,6 +47,17 @@ const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]+$/
 
 function truncateText(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) : text
+}
+
+/** 从 start 起跳过最多 3 个 UTF-8 续字节，避免截断尾部时开头出现乱码 */
+function skipUtf8ContinuationBytes(buf: Buffer, start: number): number {
+  let i = start
+  let skipped = 0
+  while (i < buf.length && skipped < 3 && (buf.readUInt8(i) & 0xc0) === 0x80) {
+    i += 1
+    skipped += 1
+  }
+  return i
 }
 
 export interface TaskServiceDeps {
@@ -158,21 +169,21 @@ export class TaskService {
   }
 
   createTasks(inputs: NewTaskInput[]): Task[] {
-    const created: Task[] = []
-    let runBase: number | null = null
+    const valid = inputs
+      .map((inp) => ({ inp, prompt: inp.prompt.trim() }))
+      .filter((item) => item.prompt.length > 0)
+    // 先统计本批实际创建的 runNow 数量并整体预留序号，避免批量 runNow 超过 2 条时撞号
+    const runNowCount = valid.filter((item) => item.inp.runNow).length
+    const runStart = runNowCount > 0 ? minQueueOrder(this.deps.db) - runNowCount + 1 : 0
+    // 普通任务在循环前基于既有最大序号预留，避免空库时先插入的 runNow 负序号影响 nextQueueOrder
+    const normalBase = nextQueueOrder(this.deps.db)
     let runIdx = 0
-    for (const inp of inputs) {
-      const prompt = inp.prompt.trim()
-      if (!prompt) continue
+    let normalIdx = 0
+    const created: Task[] = []
+    for (const { inp, prompt } of valid) {
       const title = (inp.title?.trim() || prompt.split('\n')[0]).slice(0, 30)
       const provider = this.snapshot.providers.find((p) => p.id === inp.providerId && p.appType === inp.agent) ?? null
-      let queueOrder: number
-      if (inp.runNow) {
-        if (runBase === null) runBase = minQueueOrder(this.deps.db)
-        queueOrder = runBase + runIdx++
-      } else {
-        queueOrder = nextQueueOrder(this.deps.db)
-      }
+      const queueOrder = inp.runNow ? runStart + runIdx++ : normalBase + normalIdx++
       created.push(
         createTask(
           this.deps.db,
@@ -423,21 +434,24 @@ export class TaskService {
     const live = tasks.filter(
       (t) => t.status === 'running' || t.status === 'waiting_permission' || t.status === 'idle'
     )
-    for (const t of live) {
-      updateTask(this.deps.db, t.id, {
-        status: 'interrupted',
-        endedAt: this.clock(),
-        errorMessage: '面板退出时会话仍在运行'
-      })
-      addEvent(this.deps.db, { taskId: t.id, ts: this.clock(), kind: 'error', summary: '面板退出，会话中断' })
-    }
     try {
-      for (const t of tasks) this.monitor.unregisterTask(t.id)
+      for (const t of live) {
+        updateTask(this.deps.db, t.id, {
+          status: 'interrupted',
+          endedAt: this.clock(),
+          errorMessage: '面板退出时会话仍在运行'
+        })
+        addEvent(this.deps.db, { taskId: t.id, ts: this.clock(), kind: 'error', summary: '面板退出，会话中断' })
+      }
     } finally {
       try {
-        this.sessions.killAll()
+        for (const t of tasks) this.monitor.unregisterTask(t.id)
       } finally {
-        this.safeEmit({ type: 'tasks-changed' })
+        try {
+          this.sessions.killAll()
+        } finally {
+          this.safeEmit({ type: 'tasks-changed' })
+        }
       }
     }
   }
@@ -469,7 +483,10 @@ export class TaskService {
     const fd = fs.openSync(file, 'r')
     try {
       const n = fs.readSync(fd, buf, 0, len, total - len)
-      return buf.subarray(0, n)
+      let tail = buf.subarray(0, n)
+      // 从文件中间开始读（tail 起点可能落在多字节字符中间）时跳过开头的 UTF-8 续字节
+      if (total > len) tail = tail.subarray(skipUtf8ContinuationBytes(tail, 0))
+      return tail
     } finally {
       fs.closeSync(fd)
     }
@@ -547,17 +564,24 @@ export class TaskService {
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err)
       const msg = truncateText(raw, MAX_ERROR_MESSAGE_LENGTH)
-      // 启动失败：先终止可能已创建的会话，再清理运行时与落库状态
-      if (this.sessions.isAlive(task.id)) this.sessions.kill(task.id)
-      this.monitor.unregisterTask(task.id)
-      this.statusSince.delete(task.id)
-      updateTask(this.deps.db, task.id, { status: 'failed', endedAt: this.clock(), errorMessage: msg })
+      // 先把任务置为终态 failed，再 kill 可能已创建的会话：
+      // 若 kill 同步触发 onExit，handleProcessExit 见到终态会直接返回，避免重复告警与重复落库
+      const endedAt = this.clock()
+      updateTask(this.deps.db, task.id, { status: 'failed', endedAt, errorMessage: msg })
       addEvent(this.deps.db, {
         taskId: task.id,
-        ts: this.clock(),
+        ts: endedAt,
         kind: 'error',
         summary: truncateText(`启动失败：${raw}`, MAX_ERROR_MESSAGE_LENGTH)
       })
+      this.statusSince.delete(task.id)
+      this.monitor.unregisterTask(task.id)
+      this.cancelRequested.add(task.id)
+      try {
+        if (this.sessions.isAlive(task.id)) this.sessions.kill(task.id)
+      } finally {
+        this.cancelRequested.delete(task.id)
+      }
       const failed = getTask(this.deps.db, task.id)
       if (failed) this.safeRaise(failed, 'failed', truncateText(`启动失败：${raw}`, MAX_ERROR_MESSAGE_LENGTH))
     } finally {
@@ -611,7 +635,9 @@ export class TaskService {
         const combined = Buffer.concat([existingTail, chunk])
         const tail =
           combined.length > MAX_LOG_TAIL_BYTES
-            ? combined.subarray(combined.length - MAX_LOG_TAIL_BYTES)
+            ? combined.subarray(
+                skipUtf8ContinuationBytes(combined, combined.length - MAX_LOG_TAIL_BYTES)
+              )
             : combined
         const out = Buffer.concat([Buffer.from(TRUNCATION_NOTICE, 'utf8'), tail])
         fs.writeFileSync(file, out)
@@ -657,6 +683,11 @@ export class TaskService {
     if (this.shuttingDown) return
     const task = getTask(this.deps.db, taskId)
     if (!task) return
+    // 已是终态（如启动失败时已标记 failed）的任务不再处理迟到的进程退出，避免重复告警
+    if (isTerminalStatus(task.status)) {
+      this.cancelRequested.delete(taskId)
+      return
+    }
     try {
       const userCancelled = this.cancelRequested.has(taskId)
       this.cancelRequested.delete(taskId)

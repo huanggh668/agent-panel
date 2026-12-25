@@ -36,6 +36,8 @@ interface MakeSvcOptions {
   emitThrows?: boolean
   /** kill() 时同步触发 onExit（模拟原生 pty 同步退出回调） */
   syncExitOnKill?: boolean
+  /** pty.onExit 注册回调后抛错，模拟 spawn 成功但 SessionManager.start 回调注册阶段失败 */
+  failOnExitRegister?: (attempt: number) => boolean
 }
 
 function makeSvc(options: MakeSvcOptions = {}) {
@@ -67,6 +69,7 @@ function makeSvc(options: MakeSvcOptions = {}) {
       },
       onExit: (cb) => {
         exitCb = cb
+        if (options.failOnExitRegister?.(spawnAttempts)) throw new Error('onExit register failed')
       },
       write: (d) => {
         rec.writes.push(d)
@@ -201,6 +204,19 @@ describe('TaskService', () => {
     expect(toasts).toHaveLength(0)
   })
 
+  it('ignores late hooks and polls after shutdown', () => {
+    const { svc, db, spawned, toasts } = makeSvc()
+    const [t] = svc.createTasks([input('a')])
+    svc.shutdown()
+    expect(getTask(db, t.id)?.status).toBe('interrupted')
+    svc.handleHook({ taskId: t.id, source: 'claude', payload: { hook_event_name: 'Stop' } })
+    spawned[0].emitData('late output')
+    svc.poll()
+    expect(getTask(db, t.id)?.status).toBe('interrupted')
+    expect(listAlerts(db)).toHaveLength(0)
+    expect(toasts).toHaveLength(0)
+  })
+
   it('cancels queued tasks and reorders queue', () => {
     const { svc, db } = makeSvc()
     svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
@@ -302,6 +318,27 @@ describe('TaskService', () => {
     expect(fs.existsSync(outsideMarker)).toBe(true)
   })
 
+  it('does not treat a sibling codex-homes-evil directory as a managed codexHome', () => {
+    const { svc, db, dir, spawned } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 0 })
+    const evilHome = path.join(dir, 'codex-homes-evil', 'task')
+    fs.mkdirSync(evilHome, { recursive: true })
+    const marker = path.join(evilHome, 'keep.txt')
+    fs.writeFileSync(marker, 'evil')
+    const [t1] = svc.createTasks([input('codex-prefix-1', { agent: 'codex' })])
+    updateTask(db, t1.id, { codexHome: evilHome })
+    svc.deleteTask(t1.id)
+    expect(fs.existsSync(evilHome)).toBe(true)
+    expect(fs.existsSync(marker)).toBe(true)
+
+    const [t2] = svc.createTasks([input('codex-prefix-2', { agent: 'codex' })])
+    updateTask(db, t2.id, { codexHome: evilHome })
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    expect(spawned).toHaveLength(1)
+    expect(path.resolve(spawned[0]!.opts.env.CODEX_HOME)).toBe(path.resolve(dir, 'codex-homes', t2.id))
+    expect(fs.existsSync(marker)).toBe(true)
+  })
+
   it('archived running tasks still count toward maxConcurrent; archived queued tasks wait until unarchived', () => {
     const { svc, db, spawned } = makeSvc()
     svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
@@ -335,25 +372,33 @@ describe('TaskService', () => {
     spawned[0].emitData(chunks[1]!)
     spawned[0].emitData(chunks[2]!)
     let stat = fs.statSync(logFile)
-    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    expect(stat.size).toBeGreaterThanOrEqual(MAX_LOG_BYTES / 2)
+    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES)
     let content = fs.readFileSync(logFile)
     expect(content.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
     expect(content.subarray(content.length - 1).toString('utf8')).toBe('C')
+    // 截断后应保留上一块数据的尾部，而非只剩本次新块
+    expect(content.toString('utf8')).toContain('B')
+    expect(content.toString('utf8')).not.toContain('\uFFFD')
     spawned[0].emitData(chunks[3]!)
     stat = fs.statSync(logFile)
-    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES)
     content = fs.readFileSync(logFile)
     expect(content.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
     expect(content.subarray(content.length - 1).toString('utf8')).toBe('D')
     spawned[0].emitData(chunks[4]!)
     stat = fs.statSync(logFile)
-    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    expect(stat.size).toBeGreaterThanOrEqual(MAX_LOG_BYTES / 2)
+    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES)
     content = fs.readFileSync(logFile)
     expect(content.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
     expect(content.subarray(content.length - 1).toString('utf8')).toBe('E')
+    expect(content.toString('utf8')).toContain('D')
+    expect(content.toString('utf8')).not.toContain('\uFFFD')
     const history = svc.getTerminalHistory(t.id)
     expect(history).toContain('日志已截断')
     expect(history.endsWith('E')).toBe(true)
+    expect(history).not.toContain('\uFFFD')
 
     const [t2] = svc.createTasks([input('single')])
     const original = '文'.repeat(2_000_000) + 'TAIL'
@@ -361,7 +406,8 @@ describe('TaskService', () => {
     spawned[1].emitData(original)
     const file2 = svc.logFilePath(t2.id)
     const stat2 = fs.statSync(file2)
-    expect(stat2.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    expect(stat2.size).toBeGreaterThanOrEqual(MAX_LOG_BYTES / 2)
+    expect(stat2.size).toBeLessThanOrEqual(MAX_LOG_BYTES)
     expect(stat2.size).toBeLessThan(Buffer.byteLength(original, 'utf8'))
     const content2 = fs.readFileSync(file2)
     expect(content2.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
@@ -370,6 +416,64 @@ describe('TaskService', () => {
     expect(history2).toContain('日志已截断')
     expect(history2.endsWith('TAIL')).toBe(true)
     expect(getTask(db, t2.id)?.status).toBe('running')
+  })
+
+  it('updates recentWorkdirs on createTasks without broadcasting settings-changed', () => {
+    const { svc, events } = makeSvc()
+    const workdir = 'C:\\Projects\\brand-new'
+    svc.createTasks([input('w', { workdir })])
+    expect(svc.getSettings().recentWorkdirs[0]).toBe(workdir)
+    expect(events.some((e) => e.type === 'settings-changed')).toBe(false)
+    expect(events.some((e) => e.type === 'tasks-changed')).toBe(true)
+  })
+
+  it('keeps UTF-8 characters intact when tail truncation starts mid-character', () => {
+    const HISTORY_TAIL_BYTES = 256 * 1024
+    const { svc, spawned } = makeSvc()
+    const [t1, t2] = svc.createTasks([input('utf8-history'), input('utf8-trunc')])
+    const file1 = svc.logFilePath(t1.id)
+    fs.mkdirSync(path.dirname(file1), { recursive: true })
+    // 尾部起点（total - HISTORY_TAIL_BYTES）正好落在“中”的第二个字节
+    const crafted = Buffer.concat([
+      Buffer.from('a'.repeat(10), 'utf8'),
+      Buffer.from('中', 'utf8'),
+      Buffer.from('b'.repeat(HISTORY_TAIL_BYTES - 2), 'utf8')
+    ])
+    fs.writeFileSync(file1, crafted)
+    const history1 = svc.getTerminalHistory(t1.id)
+    expect(history1).not.toContain('\uFFFD')
+    expect(history1).toBe('b'.repeat(HISTORY_TAIL_BYTES - 2))
+
+    // 日志截断后的尾部起点同样可能落在多字节字符中间
+    spawned[1]!.emitData('A')
+    const bigChunk = '中'.repeat(1_750_000) + 'END'
+    spawned[1]!.emitData(bigChunk)
+    const file2 = svc.logFilePath(t2.id)
+    const content2 = fs.readFileSync(file2)
+    expect(content2.toString('utf8')).not.toContain('\uFFFD')
+    expect(content2.toString('utf8')).toContain('END')
+    const history2 = svc.getTerminalHistory(t2.id)
+    expect(history2).not.toContain('\uFFFD')
+    expect(history2.endsWith('END')).toBe(true)
+  })
+
+  it('start failure during callback registration kills synchronously without duplicate alerts', () => {
+    const { svc, db, spawned, toasts } = makeSvc({
+      syncExitOnKill: true,
+      failOnExitRegister: (attempt) => attempt === 1
+    })
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b] = svc.createTasks([input('a'), input('b')])
+    expect(getTask(db, a.id)?.status).toBe('failed')
+    expect(getTask(db, b.id)?.status).toBe('running')
+    expect(spawned).toHaveLength(2)
+    expect(spawned[0]!.killed).toBe(true)
+    expect(spawned[1]!.args.at(-1)).toBe('b')
+    const failedAlerts = listAlerts(db).filter((x) => x.taskId === a.id && x.type === 'failed')
+    expect(failedAlerts).toHaveLength(1)
+    expect(toasts.filter((x) => x.type === 'failed')).toHaveLength(1)
+    expect(listEvents(db, a.id).filter((e) => e.kind === 'error')).toHaveLength(1)
+    expect(listEvents(db, a.id).some((e) => e.summary.includes('进程退出'))).toBe(false)
   })
 
   it('start failure marks task failed once, truncates details, and schedules the next task even if callbacks throw', () => {
@@ -456,6 +560,65 @@ describe('TaskService', () => {
     spawned[1].emitExit(0)
     expect(spawned).toHaveLength(3)
     expect(spawned[2].args.at(-1)).toBe('c')
+  })
+
+  it('runs a 4-task runNow batch before existing queued tasks, in input order', () => {
+    const { svc, db, spawned } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const old = svc.createTasks([input('old-1'), input('old-2'), input('old-3')])
+    expect(getTask(db, old[1].id)?.status).toBe('queued')
+    expect(getTask(db, old[2].id)?.status).toBe('queued')
+    const oldMin = Math.min(getTask(db, old[1].id)!.queueOrder, getTask(db, old[2].id)!.queueOrder)
+    const [a, b, c, d] = svc.createTasks([
+      input('a', { runNow: true }),
+      input('b', { runNow: true }),
+      input('c', { runNow: true }),
+      input('d', { runNow: true })
+    ])
+    const runOrders = [a, b, c, d].map((t) => getTask(db, t.id)!.queueOrder)
+    for (const o of runOrders) expect(o).toBeLessThan(oldMin)
+    expect(runOrders[0]).toBeLessThan(runOrders[1]!)
+    expect(runOrders[1]).toBeLessThan(runOrders[2]!)
+    expect(runOrders[2]).toBeLessThan(runOrders[3]!)
+    expect(new Set(runOrders).size).toBe(4)
+
+    expect(spawned.map((s) => s.args.at(-1))).toEqual(['old-1'])
+    for (const [i, expected] of ['a', 'b', 'c', 'd', 'old-2', 'old-3'].entries()) {
+      spawned[spawned.length - 1]!.emitExit(0)
+      expect(spawned).toHaveLength(i + 2)
+      expect(spawned.at(-1)!.args.at(-1)).toBe(expected)
+    }
+  })
+
+  it('places all runNow tasks before normal tasks in mixed batches', () => {
+    const cases: { inputs: Parameters<TaskService['createTasks']>[0]; spawnOrder: string[] }[] = [
+      {
+        inputs: [input('x'), input('a', { runNow: true }), input('b', { runNow: true })],
+        spawnOrder: ['a', 'b', 'x']
+      },
+      {
+        inputs: [input('a', { runNow: true }), input('x'), input('b', { runNow: true })],
+        spawnOrder: ['a', 'b', 'x']
+      }
+    ]
+    for (const c of cases) {
+      const { svc, db, spawned } = makeSvc()
+      svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+      const tasks = svc.createTasks(c.inputs)
+      const byPrompt = new Map(tasks.map((t) => [t.prompt, t]))
+      const orderOf = (p: string) => getTask(db, byPrompt.get(p)!.id)!.queueOrder
+      const runA = orderOf('a')
+      const runB = orderOf('b')
+      const normalX = orderOf('x')
+      expect(runA).toBeLessThan(runB)
+      expect(runB).toBeLessThan(normalX)
+      expect(new Set([runA, runB, normalX]).size).toBe(3)
+      expect(spawned[0]!.args.at(-1)).toBe(c.spawnOrder[0])
+      for (let i = 1; i < c.spawnOrder.length; i++) {
+        spawned[spawned.length - 1]!.emitExit(0)
+        expect(spawned.at(-1)!.args.at(-1)).toBe(c.spawnOrder[i])
+      }
+    }
   })
 
   it('reorderQueue normalizes all queued tasks without duplicates', () => {
