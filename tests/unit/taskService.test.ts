@@ -5,11 +5,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { TaskService } from '../../src/main/queue/taskService'
 import type { PtyLike, PtySpawner } from '../../src/main/sessions/sessionManager'
 import { openDb } from '../../src/main/db/db'
-import { createTask, getTask, updateTask } from '../../src/main/db/taskRepo'
+import { createTask, getTask, listEvents, updateTask } from '../../src/main/db/taskRepo'
 import { listAlerts } from '../../src/main/db/alertRepo'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
 import type { Alert } from '../../src/shared/types'
 import type { PanelEvent } from '../../src/shared/ipc'
+
+const MAX_LOG_BYTES = 5 * 1024 * 1024
+const TRUNCATION_NOTICE = '\r\n[--- 日志已截断，仅保留后半段 ---]\r\n'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -26,12 +29,25 @@ interface SpawnRec {
   emitData: (d: string) => void
 }
 
-function makeSvc() {
+interface MakeSvcOptions {
+  /** 第 attempt 次 spawn（从 1 开始）返回 Error 则抛错，返回 null 则正常创建 */
+  spawnError?: (attempt: number) => Error | null
+  toastThrows?: boolean
+  emitThrows?: boolean
+  /** kill() 时同步触发 onExit（模拟原生 pty 同步退出回调） */
+  syncExitOnKill?: boolean
+}
+
+function makeSvc(options: MakeSvcOptions = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-'))
   dirs.push(dir)
   const db = openDb(':memory:')
   const spawned: SpawnRec[] = []
+  let spawnAttempts = 0
   const spawner: PtySpawner = (file, args, opts) => {
+    spawnAttempts += 1
+    const spawnErr = options.spawnError?.(spawnAttempts) ?? null
+    if (spawnErr) throw spawnErr
     let dataCb: (d: string) => void = () => {}
     let exitCb: (e: { exitCode: number | null }) => void = () => {}
     const rec: SpawnRec = {
@@ -58,6 +74,7 @@ function makeSvc() {
       resize: () => {},
       kill: () => {
         rec.killed = true
+        if (options.syncExitOnKill) exitCb({ exitCode: 1 })
       }
     }
     return pty
@@ -74,6 +91,7 @@ function makeSvc() {
     hookToken: 'tok',
     notifier: {
       toast: (a) => {
+        if (options.toastThrows) throw new Error('toast failed')
         toasts.push(a)
       },
       trayUpdate: () => {},
@@ -81,6 +99,7 @@ function makeSvc() {
       webhook: async () => ({ ok: true })
     },
     emit: (e) => {
+      if (options.emitThrows) throw new Error('emit failed')
       events.push(e)
     },
     spawnPty: spawner,
@@ -191,5 +210,293 @@ describe('TaskService', () => {
     svc.cancelQueued(b.id)
     expect(getTask(db, b.id)?.status).toBe('cancelled')
     expect(getTask(db, a.id)?.status).toBe('running')
+  })
+
+  it('deleting an idle task kills it, stops log/emit, and schedules queued work', () => {
+    const { svc, db, spawned, toasts, events } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a] = svc.createTasks([input('a')])
+    svc.handleHook({ taskId: a.id, source: 'claude', payload: { hook_event_name: 'Stop' } })
+    expect(getTask(db, a.id)?.status).toBe('idle')
+    spawned[0].emitData('hello')
+    const logFile = svc.logFilePath(a.id)
+    expect(fs.existsSync(logFile)).toBe(true)
+    const b = createTask(
+      db,
+      { title: 'b', prompt: 'b', workdir: 'C:\\Projects\\demo', agent: 'claude', providerId: 'c1', providerName: null, model: null },
+      { queueOrder: 10, now: 50_000 }
+    )
+    expect(getTask(db, b.id)?.status).toBe('queued')
+
+    svc.deleteTask(a.id)
+    expect(spawned[0].killed).toBe(true)
+    expect(getTask(db, a.id)).toBeNull()
+    expect(fs.existsSync(logFile)).toBe(false)
+    const countAfterDelete = events.length
+    spawned[0].emitData('after-delete')
+    expect(events.slice(countAfterDelete).some((e) => e.type === 'terminal-data')).toBe(false)
+    expect(fs.existsSync(logFile)).toBe(false)
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].args.at(-1)).toBe('b')
+    expect(getTask(db, b.id)?.status).toBe('running')
+    expect(toasts.filter((x) => x.type === 'failed' || x.type === 'interrupted')).toHaveLength(0)
+    expect(listAlerts(db).filter((x) => x.type === 'failed' || x.type === 'interrupted')).toHaveLength(0)
+  })
+
+  it('deleting a running task raises no alert even when kill exits synchronously, and fills the slot', () => {
+    const { svc, db, spawned, toasts } = makeSvc({ syncExitOnKill: true })
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b] = svc.createTasks([input('a'), input('b')])
+    expect(spawned).toHaveLength(1)
+    svc.deleteTask(a.id)
+    expect(spawned[0].killed).toBe(true)
+    expect(getTask(db, a.id)).toBeNull()
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].args.at(-1)).toBe('b')
+    expect(getTask(db, b.id)?.status).toBe('running')
+    expect(listAlerts(db)).toHaveLength(0)
+    expect(toasts).toHaveLength(0)
+  })
+
+  it('keeps shared codexHome until the last task is deleted and refuses outside paths', () => {
+    const { svc, db, dir, spawned } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [orig] = svc.createTasks([input('codex-orig', { agent: 'codex' })])
+    const origHome = getTask(db, orig.id)?.codexHome
+    expect(origHome).toBeTruthy()
+    expect(path.resolve(origHome!)).toBe(path.resolve(dir, 'codex-homes', orig.id))
+    const placeholder = path.join(origHome!, 'placeholder.txt')
+    fs.writeFileSync(placeholder, 'keep')
+    spawned[0].emitExit(0)
+    updateTask(db, orig.id, { cliSessionId: 'sid-codex' })
+    const child = svc.resumeTask(orig.id, '继续')
+    expect(child).not.toBeNull()
+    expect(getTask(db, child!.id)?.codexHome).toBe(origHome)
+    expect(spawned).toHaveLength(2)
+
+    svc.deleteTask(child!.id)
+    expect(fs.existsSync(origHome!)).toBe(true)
+    expect(fs.existsSync(placeholder)).toBe(true)
+    svc.deleteTask(orig.id)
+    expect(fs.existsSync(origHome!)).toBe(false)
+
+    // 不在 appData/codex-homes 下的异常 codexHome 既不会被删除，也不会被启动使用
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-outside-'))
+    dirs.push(outside)
+    const outsideMarker = path.join(outside, 'keep.txt')
+    fs.writeFileSync(outsideMarker, 'outside')
+    const s2 = makeSvc()
+    s2.svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 0 })
+    const [evil] = s2.svc.createTasks([input('codex-evil', { agent: 'codex' })])
+    updateTask(s2.db, evil.id, { codexHome: outside })
+    s2.svc.deleteTask(evil.id)
+    expect(fs.existsSync(outside)).toBe(true)
+    expect(fs.existsSync(outsideMarker)).toBe(true)
+
+    const [evil2] = s2.svc.createTasks([input('codex-evil-2', { agent: 'codex' })])
+    updateTask(s2.db, evil2.id, { codexHome: outside })
+    s2.svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    expect(s2.spawned).toHaveLength(1)
+    const usedHome = path.resolve(s2.spawned[0].opts.env.CODEX_HOME)
+    expect(usedHome).toBe(path.resolve(s2.dir, 'codex-homes', evil2.id))
+    expect(fs.existsSync(outsideMarker)).toBe(true)
+  })
+
+  it('archived running tasks still count toward maxConcurrent; archived queued tasks wait until unarchived', () => {
+    const { svc, db, spawned } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a] = svc.createTasks([input('a')])
+    expect(getTask(db, a.id)?.status).toBe('running')
+    svc.archiveTask(a.id, true)
+    const [b] = svc.createTasks([input('b')])
+    expect(spawned).toHaveLength(1)
+    expect(getTask(db, b.id)?.status).toBe('queued')
+
+    svc.archiveTask(b.id, true)
+    spawned[0].emitExit(0)
+    expect(getTask(db, a.id)?.status).toBe('closed')
+    expect(spawned).toHaveLength(1)
+    expect(getTask(db, b.id)?.status).toBe('queued')
+
+    svc.archiveTask(b.id, false)
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].args.at(-1)).toBe('b')
+    expect(getTask(db, b.id)?.status).toBe('running')
+  })
+
+  it('caps logs by UTF-8 bytes and truncates even a single oversized chunk', () => {
+    const { svc, db, spawned } = makeSvc()
+    const [t] = svc.createTasks([input('log')])
+    const logFile = svc.logFilePath(t.id)
+    const headerBytes = Buffer.byteLength(TRUNCATION_NOTICE, 'utf8')
+    const big = '中'.repeat(700_000) // 2.1MB UTF-8
+    const chunks = ['A', 'B', 'C', 'D', 'E'].map((s) => big + s)
+    spawned[0].emitData(chunks[0]!)
+    spawned[0].emitData(chunks[1]!)
+    spawned[0].emitData(chunks[2]!)
+    let stat = fs.statSync(logFile)
+    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    let content = fs.readFileSync(logFile)
+    expect(content.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
+    expect(content.subarray(content.length - 1).toString('utf8')).toBe('C')
+    spawned[0].emitData(chunks[3]!)
+    stat = fs.statSync(logFile)
+    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    content = fs.readFileSync(logFile)
+    expect(content.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
+    expect(content.subarray(content.length - 1).toString('utf8')).toBe('D')
+    spawned[0].emitData(chunks[4]!)
+    stat = fs.statSync(logFile)
+    expect(stat.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    content = fs.readFileSync(logFile)
+    expect(content.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
+    expect(content.subarray(content.length - 1).toString('utf8')).toBe('E')
+    const history = svc.getTerminalHistory(t.id)
+    expect(history).toContain('日志已截断')
+    expect(history.endsWith('E')).toBe(true)
+
+    const [t2] = svc.createTasks([input('single')])
+    const original = '文'.repeat(2_000_000) + 'TAIL'
+    expect(Buffer.byteLength(original, 'utf8')).toBeGreaterThan(MAX_LOG_BYTES)
+    spawned[1].emitData(original)
+    const file2 = svc.logFilePath(t2.id)
+    const stat2 = fs.statSync(file2)
+    expect(stat2.size).toBeLessThanOrEqual(MAX_LOG_BYTES + headerBytes)
+    expect(stat2.size).toBeLessThan(Buffer.byteLength(original, 'utf8'))
+    const content2 = fs.readFileSync(file2)
+    expect(content2.subarray(0, headerBytes).equals(Buffer.from(TRUNCATION_NOTICE, 'utf8'))).toBe(true)
+    expect(content2.subarray(content2.length - 4).toString('utf8')).toBe('TAIL')
+    const history2 = svc.getTerminalHistory(t2.id)
+    expect(history2).toContain('日志已截断')
+    expect(history2.endsWith('TAIL')).toBe(true)
+    expect(getTask(db, t2.id)?.status).toBe('running')
+  })
+
+  it('start failure marks task failed once, truncates details, and schedules the next task even if callbacks throw', () => {
+    const { svc, db, spawned, toasts } = makeSvc({
+      spawnError: (attempt) => (attempt === 1 ? new Error(`spawn boom ${'x'.repeat(600)}`) : null)
+    })
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b] = svc.createTasks([input('a'), input('b')])
+    expect(getTask(db, a.id)?.status).toBe('failed')
+    expect(getTask(db, b.id)?.status).toBe('running')
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].args.at(-1)).toBe('b')
+    const failedAlerts = listAlerts(db).filter((x) => x.taskId === a.id && x.type === 'failed')
+    expect(failedAlerts).toHaveLength(1)
+    expect(toasts.filter((x) => x.type === 'failed')).toHaveLength(1)
+    expect(failedAlerts[0].message.length).toBeLessThanOrEqual(500)
+    expect(getTask(db, a.id)?.errorMessage?.length ?? 0).toBeLessThanOrEqual(500)
+    expect(listEvents(db, a.id).some((e) => e.kind === 'error' && e.summary.length <= 500)).toBe(true)
+
+    const s2 = makeSvc({
+      spawnError: (attempt) => (attempt === 1 ? new Error('boom') : null),
+      toastThrows: true,
+      emitThrows: true
+    })
+    s2.svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a2, b2] = s2.svc.createTasks([input('a'), input('b')])
+    expect(getTask(s2.db, a2.id)?.status).toBe('failed')
+    expect(getTask(s2.db, b2.id)?.status).toBe('running')
+    expect(s2.spawned).toHaveLength(1)
+    expect(s2.spawned[0].args.at(-1)).toBe('b')
+    expect(listAlerts(s2.db).filter((x) => x.type === 'failed')).toHaveLength(1)
+  })
+
+  it('toast failure does not block exit status update or scheduling', () => {
+    const { svc, db, spawned, toasts } = makeSvc({ toastThrows: true })
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b] = svc.createTasks([input('a'), input('b')])
+    expect(spawned).toHaveLength(1)
+    spawned[0].emitExit(1)
+    expect(getTask(db, a.id)?.status).toBe('failed')
+    expect(getTask(db, b.id)?.status).toBe('running')
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].args.at(-1)).toBe('b')
+    expect(toasts).toHaveLength(0)
+    expect(listAlerts(db).filter((x) => x.taskId === a.id && x.type === 'failed')).toHaveLength(1)
+  })
+
+  it('interrupt ignores Stop hook completion and finishes as cancelled on exit', () => {
+    const { svc, db, spawned, toasts } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b] = svc.createTasks([input('a'), input('b')])
+    svc.interruptTask(a.id)
+    expect(spawned[0].writes).toEqual(['\x03'])
+    svc.handleHook({ taskId: a.id, source: 'claude', payload: { hook_event_name: 'Stop' } })
+    expect(getTask(db, a.id)?.status).toBe('running')
+    expect(getTask(db, b.id)?.status).toBe('queued')
+    expect(spawned).toHaveLength(1)
+    expect(listAlerts(db)).toHaveLength(0)
+    expect(toasts).toHaveLength(0)
+
+    spawned[0].emitExit(1)
+    expect(getTask(db, a.id)?.status).toBe('cancelled')
+    expect(listAlerts(db)).toHaveLength(0)
+    expect(toasts).toHaveLength(0)
+    expect(spawned).toHaveLength(2)
+    expect(getTask(db, b.id)?.status).toBe('running')
+  })
+
+  it('starts a runNow batch in input order', () => {
+    const { svc, db, spawned } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b, c] = svc.createTasks([
+      input('a', { runNow: true }),
+      input('b', { runNow: true }),
+      input('c', { runNow: true })
+    ])
+    expect(getTask(db, a.id)!.queueOrder).toBeLessThan(getTask(db, b.id)!.queueOrder)
+    expect(getTask(db, b.id)!.queueOrder).toBeLessThan(getTask(db, c.id)!.queueOrder)
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].args.at(-1)).toBe('a')
+    spawned[0].emitExit(0)
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].args.at(-1)).toBe('b')
+    spawned[1].emitExit(0)
+    expect(spawned).toHaveLength(3)
+    expect(spawned[2].args.at(-1)).toBe('c')
+  })
+
+  it('reorderQueue normalizes all queued tasks without duplicates', () => {
+    const { svc, db } = makeSvc()
+    svc.saveSettings({ ...DEFAULT_SETTINGS, maxConcurrent: 1 })
+    const [a, b, c] = svc.createTasks([input('a'), input('b'), input('c')])
+    expect(getTask(db, a.id)?.status).toBe('running')
+    svc.reorderQueue([b.id])
+    expect(getTask(db, b.id)?.queueOrder).toBe(1)
+    expect(getTask(db, c.id)?.queueOrder).toBe(2)
+
+    svc.reorderQueue([c.id, a.id, c.id, 'missing'])
+    const bOrder = getTask(db, b.id)!.queueOrder
+    const cOrder = getTask(db, c.id)!.queueOrder
+    expect(cOrder).toBe(1)
+    expect(bOrder).toBe(2)
+    expect(new Set([bOrder, cOrder]).size).toBe(2)
+  })
+
+  it('recoverOnStartup starts existing queued tasks when slots are available', () => {
+    const { svc, db, spawned } = makeSvc()
+    const t = createTask(
+      db,
+      { title: 'q', prompt: 'q', workdir: 'C:\\demo', agent: 'claude', providerId: 'c1', providerName: null, model: null },
+      { queueOrder: 1, now: 1 }
+    )
+    svc.recoverOnStartup()
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].args.at(-1)).toBe('q')
+    expect(getTask(db, t.id)?.status).toBe('running')
+  })
+
+  it('getTerminalHistory rejects unknown/illegal task ids and logFilePath guards traversal', () => {
+    const { svc, dir } = makeSvc()
+    fs.writeFileSync(path.join(dir, 'secret.log'), 'TOP-SECRET')
+    expect(svc.getTerminalHistory('../secret')).toBe('')
+    expect(svc.getTerminalHistory('a/b')).toBe('')
+    expect(svc.getTerminalHistory('unknown-task-id')).toBe('')
+    expect(svc.logFilePath('abc-DEF_123')).toBe(path.resolve(dir, 'logs', 'abc-DEF_123.log'))
+    expect(() => svc.logFilePath('../secret')).toThrow()
+    expect(() => svc.logFilePath('a/b')).toThrow()
+    expect(() => svc.logFilePath('')).toThrow()
   })
 })

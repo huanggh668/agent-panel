@@ -27,10 +27,27 @@ import { loadProviderSnapshot, redactSnapshot } from '../config/ccSwitch'
 import { computeCost, loadPricing, type ModelPrice } from '../config/pricing'
 import { locateClaudeTranscript, locateCodexTranscript } from '../monitor/transcriptLocator'
 import type { PanelEvent } from '../../shared/ipc'
-import type { AgentKind, AppSettings, NewTaskInput, ProviderSnapshot, Task, TaskStatus, TaskView } from '../../shared/types'
+import type {
+  AgentKind,
+  AlertType,
+  AppSettings,
+  NewTaskInput,
+  ProviderSnapshot,
+  Task,
+  TaskStatus,
+  TaskView
+} from '../../shared/types'
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024
+const MAX_LOG_TAIL_BYTES = Math.floor(MAX_LOG_BYTES / 2)
 const HISTORY_TAIL_BYTES = 256 * 1024
+const TRUNCATION_NOTICE = '\r\n[--- 日志已截断，仅保留后半段 ---]\r\n'
+const MAX_ERROR_MESSAGE_LENGTH = 500
+const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]+$/
+
+function truncateText(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max) : text
+}
 
 export interface TaskServiceDeps {
   db: DB
@@ -58,6 +75,8 @@ export class TaskService {
   private pricing: Map<string, ModelPrice>
   private clock: () => number
   private logSizes = new Map<string, number>()
+  private scheduling = false
+  private schedulePending = false
 
   constructor(private deps: TaskServiceDeps) {
     this.clock = deps.now ?? (() => Date.now())
@@ -72,11 +91,15 @@ export class TaskService {
     this.monitor = new MonitorService(
       {
         onStatus: (taskId, next) => this.handleMonitorStatus(taskId, next),
-        onProgress: (progress) => this.deps.emit({ type: 'progress', progress }),
+        onProgress: (progress) => this.safeEmit({ type: 'progress', progress }),
         onUsageDelta: (taskId, delta) => {
-          addUsageDelta(this.deps.db, taskId, delta, this.clock())
-          this.recomputeCost(taskId)
-          this.deps.emit({ type: 'usage', taskId })
+          try {
+            addUsageDelta(this.deps.db, taskId, delta, this.clock())
+            this.recomputeCost(taskId)
+          } catch {
+            // 用量落库失败不影响终端与调度
+          }
+          this.safeEmit({ type: 'usage', taskId })
         },
         onSessionId: (taskId, sessionId) => {
           updateTask(this.deps.db, taskId, { cliSessionId: sessionId })
@@ -108,7 +131,7 @@ export class TaskService {
   saveSettings(next: AppSettings): AppSettings {
     const prev = loadAppSettings(this.deps.db)
     saveAppSettings(this.deps.db, next)
-    this.deps.emit({ type: 'settings-changed', settings: next })
+    this.safeEmit({ type: 'settings-changed', settings: next })
     if (prev.maxConcurrent !== next.maxConcurrent) this.schedule()
     return next
   }
@@ -122,7 +145,7 @@ export class TaskService {
     this.pricing = loadPricing(this.deps.ccSwitchDir, this.deps.pricingFallbackPath)
     // 发给渲染层的快照必须脱敏（去掉 settingsConfig 里的凭证）；主进程内部仍保留完整快照
     const redacted = redactSnapshot(this.snapshot)
-    this.deps.emit({ type: 'providers-changed', snapshot: redacted })
+    this.safeEmit({ type: 'providers-changed', snapshot: redacted })
     return redacted
   }
 
@@ -136,12 +159,20 @@ export class TaskService {
 
   createTasks(inputs: NewTaskInput[]): Task[] {
     const created: Task[] = []
+    let runBase: number | null = null
+    let runIdx = 0
     for (const inp of inputs) {
       const prompt = inp.prompt.trim()
       if (!prompt) continue
       const title = (inp.title?.trim() || prompt.split('\n')[0]).slice(0, 30)
       const provider = this.snapshot.providers.find((p) => p.id === inp.providerId && p.appType === inp.agent) ?? null
-      const queueOrder = inp.runNow ? minQueueOrder(this.deps.db) : nextQueueOrder(this.deps.db)
+      let queueOrder: number
+      if (inp.runNow) {
+        if (runBase === null) runBase = minQueueOrder(this.deps.db)
+        queueOrder = runBase + runIdx++
+      } else {
+        queueOrder = nextQueueOrder(this.deps.db)
+      }
       created.push(
         createTask(
           this.deps.db,
@@ -163,7 +194,7 @@ export class TaskService {
       const newestFirst = created.map((t) => t.workdir).reverse()
       const workdirs = [...new Set([...newestFirst, ...settings.recentWorkdirs])].slice(0, 8)
       if (JSON.stringify(workdirs) !== JSON.stringify(settings.recentWorkdirs)) {
-        this.saveSettings({ ...settings, recentWorkdirs: workdirs })
+        this.persistRecentWorkdirs(settings, workdirs)
       }
     }
     this.emitTasksChanged()
@@ -173,12 +204,24 @@ export class TaskService {
 
   schedule(): void {
     if (this.shuttingDown) return
-    const settings = this.getSettings()
-    const ids = pickNextTasks(
-      listTasks(this.deps.db).filter((t) => !t.archived),
-      settings.maxConcurrent
-    )
-    for (const id of ids) void this.startTask(id)
+    if (this.scheduling) {
+      this.schedulePending = true
+      return
+    }
+    this.scheduling = true
+    try {
+      do {
+        this.schedulePending = false
+        const settings = this.getSettings()
+        const ids = pickNextTasks(
+          listTasks(this.deps.db).filter((t) => !(t.archived && t.status === 'queued')),
+          settings.maxConcurrent
+        )
+        for (const id of ids) this.startTask(id)
+      } while (this.schedulePending)
+    } finally {
+      this.scheduling = false
+    }
   }
 
   interruptTask(taskId: string): void {
@@ -231,12 +274,26 @@ export class TaskService {
   archiveTask(taskId: string, archived = true): void {
     updateTask(this.deps.db, taskId, { archived })
     this.emitTasksChanged()
+    if (!archived) this.schedule()
   }
 
   reorderQueue(ids: string[]): void {
-    ids.forEach((id, idx) => {
-      const t = getTask(this.deps.db, id)
-      if (t && t.status === 'queued') updateTask(this.deps.db, id, { queueOrder: idx + 1 })
+    const queued = listTasks(this.deps.db)
+      .filter((t) => t.status === 'queued')
+      .sort((a, b) => a.queueOrder - b.queueOrder)
+    const remaining = new Map(queued.map((t) => [t.id, t]))
+    const ordered: Task[] = []
+    for (const id of ids) {
+      const t = remaining.get(id)
+      if (t) {
+        ordered.push(t)
+        remaining.delete(id)
+      }
+    }
+    const rest = [...remaining.values()].sort((a, b) => a.queueOrder - b.queueOrder)
+    const normalized = [...ordered, ...rest]
+    normalized.forEach((t, idx) => {
+      updateTask(this.deps.db, t.id, { queueOrder: idx + 1 })
     })
     this.emitTasksChanged()
   }
@@ -244,17 +301,18 @@ export class TaskService {
   deleteTask(taskId: string): void {
     const task = getTask(this.deps.db, taskId)
     if (!task) return
-    if (task.status === 'running' || task.status === 'waiting_permission') this.sessions.kill(taskId)
+    const alive = this.sessions.isAlive(taskId)
     this.monitor.unregisterTask(taskId)
     this.statusSince.delete(taskId)
     this.cancelRequested.delete(taskId)
     this.logSizes.delete(taskId)
-    if (task.codexHome) {
-      try {
-        fs.rmSync(task.codexHome, { recursive: true, force: true })
-      } catch {
-        // ignore
-      }
+    this.alerts.resetAll(taskId)
+    deleteTaskRow(this.deps.db, taskId)
+    if (alive) {
+      this.sessions.kill(taskId)
+      // 若 kill 同步触发 onExit，handleProcessExit 因 DB 行已删除会直接返回；
+      // 再次清理标记，避免任何迟到回调残留取消状态。
+      this.cancelRequested.delete(taskId)
     }
     try {
       const f = this.logFilePath(taskId)
@@ -262,38 +320,65 @@ export class TaskService {
     } catch {
       // ignore
     }
-    deleteTaskRow(this.deps.db, taskId)
+    const codexHome = task.codexHome
+    if (codexHome && this.isManagedCodexHome(codexHome)) {
+      const shared = listTasks(this.deps.db).some((t) => t.codexHome && this.samePath(t.codexHome, codexHome))
+      if (!shared) {
+        try {
+          fs.rmSync(codexHome, { recursive: true, force: true })
+        } catch {
+          // ignore
+        }
+      }
+    }
     this.emitTasksChanged()
+    this.schedule()
   }
 
   logFilePath(taskId: string): string {
-    return path.join(this.deps.appData, 'logs', `${taskId}.log`)
+    if (!SAFE_TASK_ID_RE.test(taskId)) throw new Error(`非法任务 ID: ${taskId}`)
+    const logsRoot = path.resolve(this.deps.appData, 'logs')
+    const file = path.resolve(logsRoot, `${taskId}.log`)
+    const rootPrefix = logsRoot + path.sep
+    const normalizedFile = process.platform === 'win32' ? file.toLowerCase() : file
+    const normalizedRoot = process.platform === 'win32' ? rootPrefix.toLowerCase() : rootPrefix
+    if (!normalizedFile.startsWith(normalizedRoot)) throw new Error(`日志路径越界: ${taskId}`)
+    return file
   }
 
   getTerminalHistory(taskId: string): string {
     try {
+      if (!getTask(this.deps.db, taskId)) return ''
       const f = this.logFilePath(taskId)
       if (!fs.existsSync(f)) return ''
       const size = fs.statSync(f).size
       const start = Math.max(0, size - HISTORY_TAIL_BYTES)
-      const fd = fs.openSync(f, 'r')
-      try {
-        const buf = Buffer.alloc(size - start)
-        fs.readSync(fd, buf, 0, buf.length, start)
-        return buf.toString('utf8')
-      } finally {
-        fs.closeSync(fd)
+      let text = this.readFileTail(f, size - start).toString('utf8')
+      const notice = Buffer.from(TRUNCATION_NOTICE, 'utf8')
+      if (start >= notice.length) {
+        // 截断提示位于文件开头，若历史窗口没有覆盖到它，单独补在返回内容前面
+        const head = Buffer.alloc(notice.length)
+        const fd = fs.openSync(f, 'r')
+        try {
+          const n = fs.readSync(fd, head, 0, notice.length, 0)
+          if (n === notice.length && head.equals(notice)) text = TRUNCATION_NOTICE + text
+        } finally {
+          fs.closeSync(fd)
+        }
       }
+      return text
     } catch {
       return ''
     }
   }
 
   poll(): void {
+    if (this.shuttingDown) return
     this.monitor.poll()
   }
 
   handleHook(msg: HookMessage): void {
+    if (this.shuttingDown) return
     this.monitor.handleHook(msg)
   }
 
@@ -306,9 +391,14 @@ export class TaskService {
   }
 
   tickAlerts(): void {
+    if (this.shuttingDown) return
     const active = listTasks(this.deps.db).filter((t) => t.status === 'running' || t.status === 'waiting_permission')
     if (active.length === 0) return
-    this.alerts.evaluatePeriodic(active, this.statusSince, (id) => this.monitor.getLastActivityAt(id))
+    try {
+      this.alerts.evaluatePeriodic(active, this.statusSince, (id) => this.monitor.getLastActivityAt(id))
+    } catch {
+      // 告警通道异常不影响主流程
+    }
   }
 
   recoverOnStartup(): void {
@@ -324,11 +414,13 @@ export class TaskService {
       addEvent(this.deps.db, { taskId: t.id, ts: this.clock(), kind: 'error', summary: '面板上次退出，会话中断' })
     }
     if (stale.length) this.emitTasksChanged()
+    this.schedule()
   }
 
   shutdown(): void {
     this.shuttingDown = true
-    const live = listTasks(this.deps.db).filter(
+    const tasks = listTasks(this.deps.db)
+    const live = tasks.filter(
       (t) => t.status === 'running' || t.status === 'waiting_permission' || t.status === 'idle'
     )
     for (const t of live) {
@@ -339,20 +431,77 @@ export class TaskService {
       })
       addEvent(this.deps.db, { taskId: t.id, ts: this.clock(), kind: 'error', summary: '面板退出，会话中断' })
     }
-    this.sessions.killAll()
+    try {
+      for (const t of tasks) this.monitor.unregisterTask(t.id)
+    } finally {
+      try {
+        this.sessions.killAll()
+      } finally {
+        this.safeEmit({ type: 'tasks-changed' })
+      }
+    }
   }
 
-  private async startTask(taskId: string): Promise<void> {
+  private persistRecentWorkdirs(settings: AppSettings, workdirs: string[]): void {
+    saveAppSettings(this.deps.db, { ...settings, recentWorkdirs: workdirs })
+  }
+
+  private samePath(a: string, b: string): boolean {
+    const ra = path.resolve(a)
+    const rb = path.resolve(b)
+    return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
+  }
+
+  private isManagedCodexHome(codexHome: string): boolean {
+    const root = path.resolve(this.deps.appData, 'codex-homes') + path.sep
+    const resolved = path.resolve(codexHome)
+    return process.platform === 'win32'
+      ? resolved.toLowerCase().startsWith(root.toLowerCase())
+      : resolved.startsWith(root)
+  }
+
+  private readFileTail(file: string, maxBytes: number): Buffer {
+    if (!fs.existsSync(file)) return Buffer.alloc(0)
+    const total = fs.statSync(file).size
+    if (total <= 0) return Buffer.alloc(0)
+    const len = Math.min(total, maxBytes)
+    const buf = Buffer.alloc(len)
+    const fd = fs.openSync(file, 'r')
+    try {
+      const n = fs.readSync(fd, buf, 0, len, total - len)
+      return buf.subarray(0, n)
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+
+  private safeEmit(e: PanelEvent): void {
+    try {
+      this.deps.emit(e)
+    } catch {
+      // 渲染层不可用时不影响主流程
+    }
+  }
+
+  private safeRaise(task: Task, type: AlertType, message: string): void {
+    try {
+      this.alerts.raise(task, type, message)
+    } catch {
+      // 通知通道异常不影响状态机与调度
+    }
+  }
+
+  private startTask(taskId: string): void {
     const task = getTask(this.deps.db, taskId)
     if (!task || task.status !== 'queued') return
-    const settings = this.getSettings()
-    const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent) ?? null
-    const panelEnv: Record<string, string> = {
-      AGENT_PANEL_TASK_ID: task.id,
-      AGENT_PANEL_HOOK_URL: this.deps.hookUrl,
-      AGENT_PANEL_HOOK_TOKEN: this.deps.hookToken
-    }
     try {
+      const settings = this.getSettings()
+      const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent) ?? null
+      const panelEnv: Record<string, string> = {
+        AGENT_PANEL_TASK_ID: task.id,
+        AGENT_PANEL_HOOK_URL: this.deps.hookUrl,
+        AGENT_PANEL_HOOK_TOKEN: this.deps.hookToken
+      }
       const resumeSessionId = task.resumeOf ? task.cliSessionId : null
       let spec: LaunchSpec
       let codexHome: string | null = null
@@ -372,7 +521,11 @@ export class TaskService {
           resumeSessionId
         })
       } else {
-        codexHome = task.codexHome ?? path.join(this.deps.appData, 'codex-homes', task.id)
+        // 仅接受位于 appData/codex-homes 下的 codexHome；异常值直接忽略并改用任务专属目录
+        codexHome =
+          task.codexHome && this.isManagedCodexHome(task.codexHome)
+            ? path.resolve(task.codexHome)
+            : path.resolve(this.deps.appData, 'codex-homes', task.id)
         buildCodexHome(codexHome, provider, this.deps.hookReporterPath)
         spec = buildCodexLaunch({
           provider,
@@ -392,19 +545,25 @@ export class TaskService {
       this.monitor.registerTask(started, () => this.locateTranscript(started))
       this.sessions.start(task.id, spec, task.workdir)
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      // 启动失败：清理可能已注册的监控 runtime，避免泄漏
+      const raw = err instanceof Error ? err.message : String(err)
+      const msg = truncateText(raw, MAX_ERROR_MESSAGE_LENGTH)
+      // 启动失败：先终止可能已创建的会话，再清理运行时与落库状态
+      if (this.sessions.isAlive(task.id)) this.sessions.kill(task.id)
       this.monitor.unregisterTask(task.id)
       this.statusSince.delete(task.id)
       updateTask(this.deps.db, task.id, { status: 'failed', endedAt: this.clock(), errorMessage: msg })
-      addEvent(this.deps.db, { taskId: task.id, ts: this.clock(), kind: 'error', summary: `启动失败：${msg}` })
+      addEvent(this.deps.db, {
+        taskId: task.id,
+        ts: this.clock(),
+        kind: 'error',
+        summary: truncateText(`启动失败：${raw}`, MAX_ERROR_MESSAGE_LENGTH)
+      })
       const failed = getTask(this.deps.db, task.id)
-      if (failed) this.alerts.raise(failed, 'failed', `启动失败：${msg}`)
+      if (failed) this.safeRaise(failed, 'failed', truncateText(`启动失败：${raw}`, MAX_ERROR_MESSAGE_LENGTH))
+    } finally {
       this.emitTasksChanged()
       this.schedule()
-      return
     }
-    this.emitTasksChanged()
   }
 
   private locateTranscript(task: Task): string | null {
@@ -437,27 +596,38 @@ export class TaskService {
   }
 
   private handleTerminalData(taskId: string, data: string): void {
+    // 被删除的任务不再写日志，也不再向渲染层推送终端数据
+    if (!getTask(this.deps.db, taskId)) return
     try {
       const file = this.logFilePath(taskId)
-      fs.mkdirSync(path.dirname(file), { recursive: true })
-      let size = this.logSizes.get(taskId) ?? (fs.existsSync(file) ? fs.statSync(file).size : 0)
-      if (size + data.length > MAX_LOG_BYTES) {
-        if (fs.existsSync(file)) {
-          const buf = fs.readFileSync(file)
-          const tail = buf.subarray(Math.max(0, buf.length - Math.floor(MAX_LOG_BYTES / 2)))
-          fs.writeFileSync(file, '\r\n[--- 日志已截断，仅保留后半段 ---]\r\n' + tail.toString('utf8'))
-          size = fs.statSync(file).size
-        }
+      const dir = path.dirname(file)
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+      const chunk = Buffer.from(data, 'utf8')
+      const bytes = chunk.length
+      let size = this.logSizes.get(taskId)
+      if (size === undefined) size = fs.existsSync(file) ? fs.statSync(file).size : 0
+      if (size + bytes > MAX_LOG_BYTES) {
+        const existingTail = this.readFileTail(file, MAX_LOG_TAIL_BYTES)
+        const combined = Buffer.concat([existingTail, chunk])
+        const tail =
+          combined.length > MAX_LOG_TAIL_BYTES
+            ? combined.subarray(combined.length - MAX_LOG_TAIL_BYTES)
+            : combined
+        const out = Buffer.concat([Buffer.from(TRUNCATION_NOTICE, 'utf8'), tail])
+        fs.writeFileSync(file, out)
+        this.logSizes.set(taskId, out.length)
+      } else {
+        fs.appendFileSync(file, chunk)
+        this.logSizes.set(taskId, size + bytes)
       }
-      fs.appendFileSync(file, data)
-      this.logSizes.set(taskId, size + data.length)
     } catch {
       // 日志写入失败不影响终端
     }
-    this.deps.emit({ type: 'terminal-data', taskId, data })
+    this.safeEmit({ type: 'terminal-data', taskId, data })
   }
 
   private handleMonitorStatus(taskId: string, next: TaskStatus): void {
+    if (this.cancelRequested.has(taskId)) return
     const task = getTask(this.deps.db, taskId)
     if (!task) return
     updateTask(this.deps.db, taskId, { status: next })
@@ -468,45 +638,52 @@ export class TaskService {
     } else if (next === 'waiting_permission') {
       this.alerts.resetKey(taskId, 'waiting_timeout')
     }
-    this.emitTasksChanged()
-    if (next === 'idle') this.schedule()
+    try {
+      this.emitTasksChanged()
+    } finally {
+      if (next === 'idle') this.schedule()
+    }
   }
 
   private handleTurnEnd(taskId: string): void {
+    if (this.cancelRequested.has(taskId)) return
     const task = getTask(this.deps.db, taskId)
     if (!task) return
     addEvent(this.deps.db, { taskId, ts: this.clock(), kind: 'turn_end', summary: '回合结束' })
-    this.alerts.raise(task, 'completed', `${task.title} 已完成本轮任务`)
+    this.safeRaise(task, 'completed', `${task.title} 已完成本轮任务`)
   }
 
   private handleProcessExit(taskId: string, exitCode: number | null): void {
     if (this.shuttingDown) return
     const task = getTask(this.deps.db, taskId)
     if (!task) return
-    const userCancelled = this.cancelRequested.has(taskId)
-    this.cancelRequested.delete(taskId)
-    this.monitor.unregisterTask(taskId)
-    const next = nextStatus(task.status, { kind: 'process_exit', exitCode, userCancelled })
-    const endedAt = this.clock()
-    updateTask(this.deps.db, taskId, { status: next, exitCode, endedAt })
-    this.statusSince.delete(taskId)
-    addEvent(this.deps.db, {
-      taskId,
-      ts: endedAt,
-      kind: next === 'failed' || next === 'interrupted' ? 'error' : 'turn_end',
-      summary: `进程退出 code=${exitCode}`
-    })
-    const updated = getTask(this.deps.db, taskId)
-    if (updated) {
-      if (next === 'failed') this.alerts.raise(updated, 'failed', `任务失败（退出码 ${exitCode}）：${task.title}`)
-      else if (next === 'interrupted') this.alerts.raise(updated, 'interrupted', `会话意外中断：${task.title}`)
+    try {
+      const userCancelled = this.cancelRequested.has(taskId)
+      this.cancelRequested.delete(taskId)
+      this.monitor.unregisterTask(taskId)
+      const next = nextStatus(task.status, { kind: 'process_exit', exitCode, userCancelled })
+      const endedAt = this.clock()
+      updateTask(this.deps.db, taskId, { status: next, exitCode, endedAt })
+      this.statusSince.delete(taskId)
+      addEvent(this.deps.db, {
+        taskId,
+        ts: endedAt,
+        kind: next === 'failed' || next === 'interrupted' ? 'error' : 'turn_end',
+        summary: `进程退出 code=${exitCode}`
+      })
+      const updated = getTask(this.deps.db, taskId)
+      if (updated) {
+        if (next === 'failed') this.safeRaise(updated, 'failed', `任务失败（退出码 ${exitCode}）：${task.title}`)
+        else if (next === 'interrupted') this.safeRaise(updated, 'interrupted', `会话意外中断：${task.title}`)
+      }
+      this.safeEmit({ type: 'terminal-exit', taskId, exitCode })
+      this.emitTasksChanged()
+    } finally {
+      this.schedule()
     }
-    this.deps.emit({ type: 'terminal-exit', taskId, exitCode })
-    this.emitTasksChanged()
-    this.schedule()
   }
 
   private emitTasksChanged(): void {
-    this.deps.emit({ type: 'tasks-changed' })
+    this.safeEmit({ type: 'tasks-changed' })
   }
 }
