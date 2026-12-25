@@ -43,8 +43,6 @@ interface Runtime {
   progressUpdatedAt: number
   lastActivityAt: number
   lastTerminalNoteAt: number
-  pendingTurnErrorAt: number | null
-  postErrorIdle: boolean
 }
 
 function finiteNonNeg(v: unknown): number {
@@ -124,9 +122,7 @@ export class MonitorService {
       todos: [],
       progressUpdatedAt: now,
       lastActivityAt: now,
-      lastTerminalNoteAt: 0,
-      pendingTurnErrorAt: null,
-      postErrorIdle: false
+      lastTerminalNoteAt: 0
     })
   }
 
@@ -259,7 +255,6 @@ export class MonitorService {
           }
         }
         rt.tailer.poll()
-        this.convergePendingTurnError(rt)
       } catch (err) {
         console.error('[monitor] poll task failed', rt.taskId, err)
       }
@@ -322,29 +317,6 @@ export class MonitorService {
     ) {
       this.applyEngine(rt, { kind: 'permission_resolved' })
       rt.permissionRequestedAt = null
-    }
-    // 任何真实后续活动（非辅助 usage）都表示 error 后已有续接：
-    // 清除待收敛标记；若此前已因 error 收敛为 idle，则静默恢复到 running 后继续正常处理本事件
-    if (e.kind !== 'turn_error_pending') {
-      const isAuxUsage = e.kind === 'usage' && e.aux === true
-      const isRealActivity =
-        !isAuxUsage &&
-        (e.kind === 'usage' ||
-          e.kind === 'usage_total' ||
-          e.kind === 'model' ||
-          e.kind === 'tool_use' ||
-          e.kind === 'todo_update' ||
-          e.kind === 'assistant_final' ||
-          e.kind === 'turn_end' ||
-          e.kind === 'turn_aborted' ||
-          e.kind === 'turn_start')
-      if (isRealActivity) {
-        rt.pendingTurnErrorAt = null
-        if (rt.postErrorIdle) {
-          rt.postErrorIdle = false
-          if (rt.status === 'idle') this.applyEngine(rt, { kind: 'user_prompt' })
-        }
-      }
     }
     switch (e.kind) {
       case 'usage': {
@@ -426,25 +398,7 @@ export class MonitorService {
       case 'turn_start':
         this.applyEngine(rt, { kind: 'user_prompt' })
         return
-      case 'turn_error_pending': {
-        rt.pendingTurnErrorAt = this.clock()
-        return
-      }
     }
-  }
-
-  /**
-   * stopReason=error 后若 60 秒内没有任何真实续接活动，则静默转 idle（视为回合结束但不发完成告警），
-   * 并记录 postErrorIdle：omp 可能很久之后才重试，迟到的真实活动会静默恢复 running 并正常收尾。
-   */
-  private convergePendingTurnError(rt: Runtime): void {
-    if (rt.pendingTurnErrorAt === null) return
-    if (this.clock() - rt.pendingTurnErrorAt < 60_000) return
-    rt.pendingTurnErrorAt = null
-    if (rt.status === 'running' || rt.status === 'waiting_permission') {
-      this.applyEngine(rt, { kind: 'turn_end' }, { silent: true })
-    }
-    rt.postErrorIdle = true
   }
 
   private applyEngine(rt: Runtime, e: EngineEvent, opts: { silent?: boolean } = {}): void {

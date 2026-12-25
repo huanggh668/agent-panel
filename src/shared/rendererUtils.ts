@@ -24,14 +24,14 @@ export function fmtCost(costUsd: number | null, unknown: boolean): string {
 }
 
 export const STATUS_META: Record<TaskStatus, { label: string; color: string }> = {
-  queued: { label: '排队中', color: '#8b949e' },
-  running: { label: '运行中', color: '#3fb950' },
-  waiting_permission: { label: '待确认', color: '#d29922' },
-  idle: { label: '已完成', color: '#58a6ff' },
-  closed: { label: '已结束', color: '#8b949e' },
-  interrupted: { label: '已中断', color: '#f85149' },
-  failed: { label: '失败', color: '#f85149' },
-  cancelled: { label: '已取消', color: '#8b949e' }
+  queued: { label: '排队中', color: 'var(--text-dim)' },
+  running: { label: '运行中', color: 'var(--success)' },
+  waiting_permission: { label: '待确认', color: 'var(--warning)' },
+  idle: { label: '已完成', color: 'var(--accent)' },
+  closed: { label: '已结束', color: 'var(--text-dim)' },
+  interrupted: { label: '已中断', color: 'var(--danger)' },
+  failed: { label: '失败', color: 'var(--danger)' },
+  cancelled: { label: '已取消', color: 'var(--text-dim)' }
 }
 
 export function taskElapsed(view: TaskView, now: number): number {

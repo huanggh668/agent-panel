@@ -178,6 +178,11 @@ export function parseOmpLine(line: string): ParsedEvent[] {
   }
   if (msg.role !== 'assistant') return []
 
+  const stop = terminalStopOf(msg)
+  // 真实 omp 的 error 是内部重试信号（间隔可达数分钟）：该条消息不产生任何事件、不触发收尾；
+  // 终态错误会伴随进程退出，由 stuck 告警与用户中断兜底
+  if (stop === 'error') return []
+
   const events: ParsedEvent[] = []
   const model = typeof msg.model === 'string' && msg.model ? msg.model : null
   if (model) events.push({ kind: 'model', model, ts })
@@ -193,17 +198,12 @@ export function parseOmpLine(line: string): ParsedEvent[] {
     events.push({ kind: 'tool_use', tool: name, summary: summarizeOmpTool(name, args), ts })
   }
 
-  const stop = terminalStopOf(msg)
   switch (stop) {
     case 'stop':
       events.push({ kind: 'assistant_final', ts })
       break
     case 'aborted':
       events.push({ kind: 'turn_aborted', ts })
-      break
-    case 'error':
-      // 可能随后重试；由 monitor 延迟收敛为 idle，避免重试期间误报完成
-      events.push({ kind: 'turn_error_pending', ts })
       break
     case 'toolUse':
     case 'length':

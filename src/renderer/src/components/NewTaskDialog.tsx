@@ -75,9 +75,13 @@ export function NewTaskDialog({
 
   useEffect(() => {
     const nextList = (providers?.providers ?? []).filter((p) => p.appType === agent)
-    const fallback = AGENT_META[agent].supportsDefaultSwitch
-      ? providers?.defaults[agent] ?? nextList[0]?.id ?? ''
-      : providers?.defaults[agent] ?? ''
+    const supportsDefaultSwitch = AGENT_META[agent].supportsDefaultSwitch
+    if (!supportsDefaultSwitch) {
+      // 不支持默认切换的 Agent：''（本机默认配置）视为合法选择，不自动替换为 provider；旧 Agent 的 id 回退 ''
+      setProviderId((cur) => (cur === '' || nextList.some((p) => p.id === cur) ? cur : ''))
+      return
+    }
+    const fallback = providers?.defaults[agent] ?? nextList[0]?.id ?? ''
     setProviderId((cur) => (nextList.some((p) => p.id === cur) ? cur : fallback))
   }, [agent, providers])
 

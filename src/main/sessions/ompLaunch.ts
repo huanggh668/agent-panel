@@ -13,17 +13,33 @@ function providersMapOf(cfg: Record<string, unknown>): Record<string, unknown> |
   return Object.keys(cfg.providers).length > 0 ? cfg.providers : null
 }
 
+/**
+ * 把 omp 的 models 规范化为数组：
+ * - 数组原样返回；
+ * - 纯对象键值 map → `{ ...value, id }`（value 内已有非空字符串 id 则保留，否则取 key）；
+ * - 其它 → 空数组。
+ */
+function normalizeModels(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw
+  if (!isPlainObject(raw)) return []
+  return Object.entries(raw).map(([key, value]) => {
+    const base = isPlainObject(value) ? value : {}
+    const existingId = typeof base.id === 'string' && base.id.trim() ? base.id : key
+    return { ...base, id: existingId }
+  })
+}
+
 function firstModelId(raw: unknown): string {
-  if (!Array.isArray(raw)) return ''
-  const first = raw[0]
+  const models = normalizeModels(raw)
+  const first = models[0]
   if (typeof first === 'string') return first.trim()
   if (isPlainObject(first) && typeof first.id === 'string') return first.id.trim()
   return ''
 }
 
 function mapEntryModelsContain(entry: unknown, modelId: string): boolean {
-  if (!isPlainObject(entry) || !Array.isArray(entry.models)) return false
-  for (const item of entry.models) {
+  if (!isPlainObject(entry)) return false
+  for (const item of normalizeModels(entry.models)) {
     const id =
       typeof item === 'string'
         ? item.trim()
@@ -110,7 +126,11 @@ export function writeOmpHome(
   let modelsJson: Record<string, unknown>
   if (map) {
     modelsJson = { providers: map }
-  } else if (Array.isArray(cfg.models) || typeof cfg.baseUrl === 'string') {
+  } else if (
+    Array.isArray(cfg.models) ||
+    isPlainObject(cfg.models) ||
+    typeof cfg.baseUrl === 'string'
+  ) {
     const key = ompProviderKey(provider)
     const entry: Record<string, unknown> = {
       name: typeof cfg.name === 'string' && cfg.name ? cfg.name : key
@@ -118,7 +138,7 @@ export function writeOmpHome(
     if (typeof cfg.baseUrl === 'string') entry.baseUrl = cfg.baseUrl
     if (typeof cfg.api === 'string') entry.api = cfg.api
     if (typeof cfg.apiKey === 'string') entry.apiKey = cfg.apiKey
-    if (Array.isArray(cfg.models)) entry.models = cfg.models
+    entry.models = normalizeModels(cfg.models)
     modelsJson = { providers: { [key]: entry } }
   } else {
     modelsJson = { providers: {} }

@@ -20,7 +20,16 @@ export function buildOpenCodeConfig(provider: ProviderInfo | null): Record<strin
     result = { ...cfg.config }
   }
   if (result && Object.keys(result).length === 0) result = null
-  if (!result && isPlainObject(cfg.provider)) result = { provider: cfg.provider }
+  if (isPlainObject(cfg.provider)) {
+    if (!result) {
+      result = { provider: cfg.provider }
+    } else if (isPlainObject(result.provider)) {
+      // 两边都有 provider：按 provider id 浅合并，config 内的同名条目优先
+      result = { ...result, provider: { ...cfg.provider, ...result.provider } }
+    } else {
+      result = { ...result, provider: cfg.provider }
+    }
+  }
   if (!result) return null
   if (typeof cfg.model === 'string' && cfg.model.trim() && result.model === undefined) {
     result.model = cfg.model.trim()

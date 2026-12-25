@@ -698,9 +698,12 @@ export class TaskService {
       })
     }
     if (task.agent === 'codex') {
-      return task.codexHome
-        ? locateCodexTranscript({ codexHome: task.codexHome, startedAt: task.startedAt ?? this.clock() })
-        : null
+      if (!task.codexHome) return null
+      // 恢复任务沿用旧会话文件：不按开始时间筛选（否则旧文件找不到，无法以其当前大小为基线）
+      return locateCodexTranscript({
+        codexHome: task.codexHome,
+        startedAt: task.resumeOf ? 0 : (task.startedAt ?? this.clock())
+      })
     }
     if (task.agent === 'opencode') return null
     const agentDir =

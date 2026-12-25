@@ -21,14 +21,21 @@ const SKILL_DIRS: Record<AgentKind, { user: string[]; project: string[] }> = {
     project: ['.opencode/skills', '.claude/skills', '.agents/skills']
   },
   pi: {
-    user: ['.omp/agent/skills', '.claude/skills', '.agent/skills', '.agents/skills'],
+    user: [
+      '.omp/agent/skills',
+      '.claude/skills',
+      '.agent/skills',
+      '.agents/skills',
+      '.config/opencode/skills'
+    ],
     project: [
       '.omp/skills',
       '.agent/skills',
       '.agents/skills',
       '.claude/skills',
       '.codex/skills',
-      '.opencode/skills'
+      '.opencode/skills',
+      '.github/skills'
     ]
   }
 }
@@ -64,8 +71,44 @@ function stripInlineComment(line: string): string {
   return line.replace(/[ \t]+#.*$/, '').trim()
 }
 
+/** 解码 YAML 双引号内的转义序列；未知转义保留原样（反斜杠 + 字符）。 */
+function decodeDoubleQuoteEscape(seg: string, index: number): { text: string; next: number } {
+  const ch = seg[index + 1]
+  if (ch === undefined) return { text: '\\', next: index + 1 }
+  switch (ch) {
+    case '\\':
+      return { text: '\\', next: index + 2 }
+    case '"':
+      return { text: '"', next: index + 2 }
+    case 'n':
+      return { text: '\n', next: index + 2 }
+    case 't':
+      return { text: '\t', next: index + 2 }
+    case 'r':
+      return { text: '\r', next: index + 2 }
+    case '0':
+      return { text: '\0', next: index + 2 }
+    case 'u': {
+      const hex = seg.slice(index + 2, index + 6)
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        return { text: String.fromCharCode(parseInt(hex, 16)), next: index + 6 }
+      }
+      return { text: '\\u', next: index + 2 }
+    }
+    case 'x': {
+      const hex = seg.slice(index + 2, index + 4)
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        return { text: String.fromCharCode(parseInt(hex, 16)), next: index + 4 }
+      }
+      return { text: '\\x', next: index + 2 }
+    }
+    default:
+      return { text: `\\${ch}`, next: index + 2 }
+  }
+}
+
 /**
- * 解析带引号的标量：支持跨行拼接、双引号 `\"` 与单引号 `''` 转义，
+ * 解析带引号的标量：支持跨行拼接、双引号 YAML 转义与单引号 `''` 转义，
  * 忽略闭引号之后的注释/空白；找不到闭引号返回 null（由调用方按旧逻辑兜底）。
  */
 function parseQuotedScalar(rest: string, contLines: string[]): string | null {
@@ -82,10 +125,10 @@ function parseQuotedScalar(rest: string, contLines: string[]): string | null {
     while (i < seg.length) {
       const ch = seg[i]
       if (quote === '"') {
-        if (ch === '\\' && i + 1 < seg.length) {
-          const next = seg[i + 1]
-          content += next === '"' ? '"' : ch + next
-          i += 2
+        if (ch === '\\') {
+          const decoded = decodeDoubleQuoteEscape(seg, i)
+          content += decoded.text
+          i = decoded.next
           continue
         }
         if (ch === '"') return content

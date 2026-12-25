@@ -12,6 +12,7 @@ import { listAlerts } from '../../src/main/db/alertRepo'
 import { saveAppSettings } from '../../src/main/db/settingsRepo'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
 import { resolvePiAgentDir } from '../../src/main/skills/skillScanner'
+import { locateCodexTranscript } from '../../src/main/monitor/transcriptLocator'
 import type { Alert, Task } from '../../src/shared/types'
 import type { PanelEvent } from '../../src/shared/ipc'
 
@@ -435,6 +436,42 @@ describe('TaskService', () => {
     expect([child1Status, child2Status].sort()).toEqual(['queued', 'running'])
     expect(fs.existsSync(path.join(home, 'skills', 'v1'))).toBe(false)
     expect(fs.existsSync(path.join(home, 'skills', 'v2', 'SKILL.md'))).toBe(true)
+  })
+
+  it('codex 恢复任务以旧会话文件为基线，只解析注册后追加的新内容', () => {
+    const base = Date.now()
+    const { svc, db, spawned } = makeSvc({ now: () => base })
+    const [orig] = svc.createTasks([input('codex resume baseline', { agent: 'codex' })])
+    const home = getTask(db, orig.id)!.codexHome!
+    spawned[0].emitExit(0)
+    updateTask(db, orig.id, { cliSessionId: 'sid-codex-baseline' })
+
+    const rollout = path.join(home, 'sessions', '2026', '12', '25', 'rollout-old.jsonl')
+    fs.mkdirSync(path.dirname(rollout), { recursive: true })
+    const toolLine = (cmd: string): string =>
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          item: { type: 'CommandExecution', command: ['echo', cmd] }
+        }
+      }) + '\n'
+    fs.writeFileSync(rollout, toolLine('stale'))
+    const oldTime = base - 30 * 24 * 3600 * 1000
+    fs.utimesSync(rollout, oldTime / 1000, oldTime / 1000)
+
+    // 旧文件 mtime 很旧：按当前时间筛选为 null，startedAt=0 才能命中并作为基线
+    expect(locateCodexTranscript({ codexHome: home, startedAt: base })).toBeNull()
+    expect(locateCodexTranscript({ codexHome: home, startedAt: 0 })).toBe(rollout)
+
+    const child = svc.resumeTask(orig.id, '继续')
+    expect(child).not.toBeNull()
+    expect(spawned).toHaveLength(2)
+    fs.appendFileSync(rollout, toolLine('fresh'))
+    svc.poll()
+    const summaries = listEvents(db, child!.id).map((e) => e.summary)
+    expect(summaries).toContain('运行 echo fresh')
+    expect(summaries).not.toContain('运行 echo stale')
   })
 
   it('keeps shared codexHome until the last task is deleted and refuses outside paths', () => {

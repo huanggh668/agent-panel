@@ -152,11 +152,11 @@ describe('STATUS_META', () => {
     'cancelled'
   ] as const
 
-  it('defines exactly the 8 task statuses with label and color', () => {
+  it('defines exactly the 8 task statuses with label and theme variable color', () => {
     expect(Object.keys(STATUS_META).sort()).toEqual([...statuses].sort())
     for (const s of statuses) {
       expect(STATUS_META[s].label.length).toBeGreaterThan(0)
-      expect(STATUS_META[s].color).toMatch(/^#[0-9a-f]{6}$/i)
+      expect(STATUS_META[s].color).toMatch(/^var\(--[a-z-]+\)$/)
     }
   })
 })

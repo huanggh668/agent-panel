@@ -484,13 +484,14 @@ describe('ompParser', () => {
     expect(parseOmpLine(emptyId).some((e) => e.kind === 'usage')).toBe(false)
   })
 
-  it('maps stopReason values to terminal / pending error events', () => {
+  it('maps stopReason values to terminal events; error never produces a terminal event', () => {
     const final = messageEntry('assistant', { stopReason: 'stop', content: [] })
     expect(parseOmpLine(final)).toEqual([{ kind: 'assistant_final', ts: tsMs }])
     const aborted = messageEntry('assistant', { stopReason: 'aborted', content: [] })
     expect(parseOmpLine(aborted)).toEqual([{ kind: 'turn_aborted', ts: tsMs }])
+    // 真实 omp 的 error 是内部重试信号，不产生收尾事件
     const error = messageEntry('assistant', { stopReason: 'error', content: [] })
-    expect(parseOmpLine(error)).toEqual([{ kind: 'turn_error_pending', ts: tsMs }])
+    expect(parseOmpLine(error)).toEqual([])
     const toolUse = messageEntry('assistant', { stopReason: 'toolUse', content: [] })
     expect(parseOmpLine(toolUse)).toEqual([])
     const noStop = messageEntry('assistant', { content: [] })
@@ -499,6 +500,22 @@ describe('ompParser', () => {
     expect(parseOmpLine(emptyStop)).toEqual([])
     const unknown = messageEntry('assistant', { stopReason: 'weird', content: [] })
     expect(parseOmpLine(unknown)).toEqual([])
+  })
+
+  it('error stopReason returns no events even when model, usage and tool calls are present', () => {
+    const errorWithContent = messageEntry('assistant', {
+      model: 'm',
+      stopReason: 'error',
+      usage: { input: 10, output: 2 },
+      content: [{ type: 'toolCall', name: 'read', arguments: { path: 'a.ts' } }]
+    })
+    expect(parseOmpLine(errorWithContent)).toEqual([])
+    const legacyError = messageEntry('assistant', {
+      usage: { input: 10, output: 2 },
+      stop: 'error',
+      content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'ls' } }]
+    })
+    expect(parseOmpLine(legacyError)).toEqual([])
   })
 
   it('length stopReason never produces a terminal event', () => {
@@ -523,13 +540,9 @@ describe('ompParser', () => {
     expect(parseOmpLine(messageEntry('assistant', { stop: 'aborted', content: [] }))).toEqual([
       { kind: 'turn_aborted', ts: tsMs }
     ])
-    expect(parseOmpLine(messageEntry('assistant', { stop: 'error', content: [] }))).toEqual([
-      { kind: 'turn_error_pending', ts: tsMs }
-    ])
+    expect(parseOmpLine(messageEntry('assistant', { stop: 'error', content: [] }))).toEqual([])
     // stopReason 优先于旧 stop 字段
-    expect(parseOmpLine(messageEntry('assistant', { stopReason: 'error', stop: 'stop', content: [] }))).toEqual([
-      { kind: 'turn_error_pending', ts: tsMs }
-    ])
+    expect(parseOmpLine(messageEntry('assistant', { stopReason: 'error', stop: 'stop', content: [] }))).toEqual([])
   })
 
   it('summarizes omp tool calls and truncates long values', () => {

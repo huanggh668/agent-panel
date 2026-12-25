@@ -160,6 +160,23 @@ describe('parseSkillFrontmatter', () => {
       parseSkillFrontmatter("---\nname: 'it''s' # c\ndescription: 'x # y' # tail\n---\n")
     ).toEqual({ name: "it's", description: 'x # y' })
   })
+
+  it('decodes YAML double-quoted escapes and keeps unknown escapes verbatim', () => {
+    const fm = (description: string): string =>
+      `---\nname: esc\ndescription: ${description}\n---\n`
+    expect(parseSkillFrontmatter(fm('"C:\\\\Users\\\\me"'))).toEqual({
+      name: 'esc',
+      description: 'C:\\Users\\me'
+    })
+    // 制表符转义解析后由 description 空白折叠为单空格
+    expect(parseSkillFrontmatter(fm('"a\\tb"'))).toEqual({ name: 'esc', description: 'a b' })
+    expect(parseSkillFrontmatter(fm('"a\\u0041b"'))).toEqual({ name: 'esc', description: 'aAb' })
+    expect(parseSkillFrontmatter(fm('"\\x41"'))).toEqual({ name: 'esc', description: 'A' })
+    // 未知转义原样保留，不崩溃
+    expect(parseSkillFrontmatter(fm('"a\\qb"'))).toEqual({ name: 'esc', description: 'a\\qb' })
+    // 非法十六进制转义不崩溃，保持原样
+    expect(parseSkillFrontmatter(fm('"a\\u12b"'))).toEqual({ name: 'esc', description: 'a\\u12b' })
+  })
 })
 
 describe('scanSkillsForAgent', () => {
@@ -230,12 +247,20 @@ describe('scanSkillsForAgent', () => {
     writeSkill(path.join(home, '.claude', 'skills'), 'u-claude', skillMd('u-claude', 'uc'))
     writeSkill(path.join(home, '.agent', 'skills'), 'u-agent', skillMd('u-agent', 'ua1'))
     writeSkill(path.join(home, '.agents', 'skills'), 'u-agents', skillMd('u-agents', 'ua'))
+    writeSkill(
+      path.join(home, '.config', 'opencode', 'skills'),
+      'u-opencode-config',
+      skillMd('u-opencode-config', 'uoc')
+    )
+    // omp 的 enableCodexUser 默认关闭：pi 不应列出 ~/.codex/skills
+    writeSkill(path.join(home, '.codex', 'skills'), 'u-codex-skip', skillMd('u-codex-skip', 'skip'))
     const projOmp = path.join(workdir, '.omp', 'skills')
     writeSkill(projOmp, 'p-omp', skillMd('p-omp', 'po'))
     writeFile(path.join(projOmp, 'note.md'), skillMd('note-md', 'nm'))
     writeSkill(path.join(workdir, '.agent', 'skills'), 'p-agent', skillMd('p-agent', 'pa1'))
     writeSkill(path.join(workdir, '.codex', 'skills'), 'p-codex', skillMd('p-codex', 'pc'))
     writeSkill(path.join(workdir, '.opencode', 'skills'), 'p-opencode', skillMd('p-opencode', 'po2'))
+    writeSkill(path.join(workdir, '.github', 'skills'), 'p-github', skillMd('p-github', 'pgh'))
     writeSkill(path.join(workdir, '.claude', 'skills'), 'p-claude', skillMd('p-claude', 'pcl'))
     writeSkill(path.join(workdir, '.agents', 'skills'), 'p-agents', skillMd('p-agents', 'pag'))
 
@@ -245,12 +270,14 @@ describe('scanSkillsForAgent', () => {
       { name: 'p-agents', description: 'pag', scope: 'project' },
       { name: 'p-claude', description: 'pcl', scope: 'project' },
       { name: 'p-codex', description: 'pc', scope: 'project' },
+      { name: 'p-github', description: 'pgh', scope: 'project' },
       { name: 'p-omp', description: 'po', scope: 'project' },
       { name: 'p-opencode', description: 'po2', scope: 'project' },
       { name: 'u-agent', description: 'ua1', scope: 'user' },
       { name: 'u-agents', description: 'ua', scope: 'user' },
       { name: 'u-claude', description: 'uc', scope: 'user' },
-      { name: 'u-omp', description: 'uo', scope: 'user' }
+      { name: 'u-omp', description: 'uo', scope: 'user' },
+      { name: 'u-opencode-config', description: 'uoc', scope: 'user' }
     ])
   })
 

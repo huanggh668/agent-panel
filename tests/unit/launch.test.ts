@@ -676,6 +676,53 @@ describe('ompLaunch', () => {
     expect(ompModelRef(cfgFirst, null)).toBe('p1/s1')
   })
 
+  it('normalizes keyed model maps for omp model refs and single-provider models.json', () => {
+    const provider: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      models: [],
+      settingsConfig: {
+        name: 'p',
+        baseUrl: 'https://p.example/v1',
+        api: 'openai-completions',
+        apiKey: 'dummy-key',
+        models: { m1: { name: 'M1' }, m2: {} }
+      }
+    }
+    expect(ompModelRef(provider, null)).toBe('p/m1')
+    expect(ompModelRef(provider, 'm2')).toBe('p/m2')
+
+    const home = path.join(tmp(), 'omp-map-models')
+    writeOmpHome(home, provider)
+    const written = JSON.parse(fs.readFileSync(path.join(home, 'models.json'), 'utf8'))
+    expect(written.providers.p.models).toEqual([{ name: 'M1', id: 'm1' }, { id: 'm2' }])
+
+    const providers = {
+      alpha: { name: 'Alpha', models: { a1: { name: 'A1' }, a2: {} } },
+      beta: { name: 'Beta', models: { b1: { id: 'custom-b', name: 'B1' }, b2: { name: 'B2' } } }
+    }
+    expect(resolveMapModelRef(providers, 'a1')).toBe('alpha/a1')
+    expect(resolveMapModelRef(providers, 'custom-b')).toBe('beta/custom-b')
+    expect(resolveMapModelRef(providers, 'b2')).toBe('beta/b2')
+    expect(resolveMapModelRef(providers, 'missing')).toBeNull()
+
+    const byName: ProviderInfo = {
+      ...piProvider,
+      id: 'p1',
+      models: [],
+      settingsConfig: { name: 'beta', providers }
+    }
+    expect(ompProviderKey(byName)).toBe('beta')
+    expect(ompModelRef(byName, null)).toBe('beta/custom-b')
+    expect(ompModelRef(byName, 'beta/custom-b')).toBe('beta/custom-b')
+    expect(ompModelRef(byName, 'a1')).toBe('alpha/a1')
+
+    // providers map 形态原样写入 models.json
+    const mapHome = path.join(tmp(), 'omp-providers-map-models')
+    writeOmpHome(mapHome, byName)
+    expect(JSON.parse(fs.readFileSync(path.join(mapHome, 'models.json'), 'utf8'))).toEqual({ providers })
+  })
+
   it('builds a new omp session with model, session dir, session id and prompt', () => {
     const home = path.join(tmp(), 'omp-home')
     const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\bin', EMPTY: undefined }
@@ -761,6 +808,56 @@ describe('opencodeLaunch', () => {
       },
       model: 'acme/gpt-x'
     })
+  })
+
+  it('merges cfg.provider with config.provider and supplements missing model', () => {
+    const merged = buildOpenCodeConfig({
+      ...opencodeProvider,
+      settingsConfig: {
+        config: JSON.stringify({
+          theme: 'dark',
+          provider: {
+            fromCfg: { npm: 'x' },
+            shared: { options: { baseURL: 'https://cfg.example/v1' } }
+          }
+        }),
+        provider: {
+          fromProvider: { npm: 'y' },
+          shared: { options: { baseURL: 'https://provider.example/v1' }, npm: 'provider-npm' }
+        },
+        model: ' p/m '
+      }
+    })
+    expect(merged).toEqual({
+      theme: 'dark',
+      provider: {
+        fromProvider: { npm: 'y' },
+        shared: { options: { baseURL: 'https://cfg.example/v1' } },
+        fromCfg: { npm: 'x' }
+      },
+      model: 'p/m'
+    })
+
+    // config 内已有非对象 provider：用 cfg.provider 覆盖，保留同级其它键
+    const overwritten = buildOpenCodeConfig({
+      ...opencodeProvider,
+      settingsConfig: {
+        config: { provider: 'legacy', theme: 'x' },
+        provider: { p: { npm: 'n' } },
+        model: 'keep-out'
+      }
+    })
+    expect(overwritten).toEqual({ provider: { p: { npm: 'n' } }, theme: 'x', model: 'keep-out' })
+
+    // config 无 provider 时补充 provider，其它键保留
+    const supplemented = buildOpenCodeConfig({
+      ...opencodeProvider,
+      settingsConfig: {
+        config: JSON.stringify({ theme: 'light' }),
+        provider: { p: { npm: 'n' } }
+      }
+    })
+    expect(supplemented).toEqual({ theme: 'light', provider: { p: { npm: 'n' } } })
   })
 
   it('accepts config objects, provider maps and preserves existing model', () => {

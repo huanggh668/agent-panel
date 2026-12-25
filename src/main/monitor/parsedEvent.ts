@@ -10,7 +10,6 @@ export type ParsedEvent =
   | { kind: 'assistant_final'; ts: number }
   | { kind: 'turn_end'; ts: number }
   | { kind: 'turn_aborted'; ts: number }
-  | { kind: 'turn_error_pending'; ts: number }
 
 export function eventTs(o: Record<string, unknown>): number {
   const t = typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN
