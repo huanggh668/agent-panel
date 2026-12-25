@@ -154,6 +154,7 @@ model-pricing top keys: version,modelsDevSync,models,deletedModelIds; models[0] 
 - `model_usage` 条目（judge/auto-thinking/job-widget 等辅助调用）字段 `{id,model,purpose,stopReason,usage}`，与 assistant usage 的 entry id 不重复。
 - toolCall 真实参数：`bash {command,...}`、`read {path}`、`write {path,content}`、`edit` 两种（新 `{i,input:"[path#hash]\n..."}`、旧 `{path,old_string,new_string}`）、`grep {pattern,path,...}`、`glob` 多数为 `{path}`（path 即模式）或 `{path,pattern}`、`todo {op:'init'|'done'|'view', items|list|task}`；本地日志 todo op 仅见 init/done/view。
 - `todo` toolResult 成功时 `details.phases: [{name, tasks:[{content,status}]}]`，task 状态实测仅 `pending/in_progress/completed`；`isError=true` 的结果不应用；空 phases 用于清空。解析器以此为准。
+- 解析口径：仅 `stop` 作为回合完成；`aborted` 静默回 idle；`toolUse`/`error`/`length`/未知/缺失均不直接收尾（`error` 样本全部为内部重试，保持 running 可中断且不释放并发槽；终态错误依赖进程退出、stuck 告警或用户中断）。
 
 ### OpenCode
 - 官方 CLI 文档：`opencode` 无参进入 TUI；`opencode run [message..]` 为非交互模式，在 `session.status` 变为 idle 时退出（支持 `-m/--model provider/model`、`-s/--session`、`-c/--continue`、`--format json` 等）；非交互模式权限请求默认自动拒绝（除非传 `--auto`/放宽配置），面板不自动加该参数。本机 `~/.local/share/opencode` 为空（未成功运行过）。`OPENCODE_CONFIG_CONTENT` 为内联配置（V1 采用 `provider.<id>.{npm,options:{baseURL,apiKey},models}`），模型 `-m` 需 `provider/model` 形式。

@@ -45,11 +45,11 @@ node scripts/gen-assets.mjs
 
 - **Codex 用户技能**：由于面板启动 Codex 时 `CODEX_HOME` 为任务隔离目录，启动时会把 `~/.codex/skills` 同步到隔离 home 的 `skills/`，使面板提示的 Codex 技能在任务内可用；恢复任务与其他活跃任务共享 home 时跳过重同步（原子替换，避免运行中的会话读到半套技能）。
 - **OpenCode**：`opencode run` 在会话空闲后退出，退出码 0 会触发完成告警并释放并发槽。非交互模式下权限请求默认被自动拒绝，如需放宽请在 OpenCode 自身配置中调整（面板不会自动加 `--auto`）。若 `opencode --version` 提示 postinstall 未执行（安装不完整），可执行 `npm i -g opencode-ai@latest` 重新安装。OpenCode 仍支持可选 provider 配置（`OPENCODE_CONFIG_CONTENT` 尽力从 cc-switch provider 构建）与本机默认配置。
-- **Pi（omp）**：新任务会生成小写 UUID 作为会话 ID，并把会话文件精确定位到 `<agentDir>/sessions/**/<timestamp>_<id>.jsonl`；隔离 home 下通过 `PI_CODING_AGENT_DIR` 与 `--session-dir` 控制配置与日志位置。选了 provider 时会同步本机 `<ompAgentDir>/skills` 到隔离 home 的 `skills/`（`<ompAgentDir>` 优先取环境变量 `PI_CODING_AGENT_DIR`，否则 `~/.omp/agent`）；全局 `~/.agents/skills` 与经 `skills.enableClaudeUser: true` 启用的 `~/.claude/skills` 由 omp 直接读取。真实 omp 日志中 assistant 的终止字段为 `message.stopReason`（`stop`/`toolUse`/`aborted`/`error`/`length`）：`stop` 视为回合完成；`aborted` 静默回 idle；`toolUse`/`error`/`length` 不直接收尾，其中 `error` 若 60 秒内无重试活动会静默转 idle，之后迟到的重试活动会恢复 running 并正常触发完成告警。辅助 `model_usage`（judge/auto-thinking 等）计入 token 但不覆盖主模型。版本检查执行 `omp --version`；一键升级走 `npm i -g @oh-my-pi/pi-coding-agent@latest`，若本机仍由独立安装器提供且 PATH 优先级更高，升级可能需要手动更新。
+- **Pi（omp）**：新任务会生成小写 UUID 作为会话 ID，并把会话文件精确定位到 `<agentDir>/sessions/**/<timestamp>_<id>.jsonl`；隔离 home 下通过 `PI_CODING_AGENT_DIR` 与 `--session-dir` 控制配置与日志位置。选了 provider 时会同步本机 `<ompAgentDir>/skills` 到隔离 home 的 `skills/`（`<ompAgentDir>` 优先取环境变量 `PI_CODING_AGENT_DIR`，否则 `~/.omp/agent`）；全局 `~/.agents/skills` 与经 `skills.enableClaudeUser: true` 启用的 `~/.claude/skills` 由 omp 直接读取。真实 omp 日志中 assistant 的终止字段为 `message.stopReason`（`stop`/`toolUse`/`aborted`/`error`/`length`）：只有 `stop` 判定回合完成；`aborted` 静默回 idle；`toolUse`/`error`/`length` 不直接收尾——真实 omp 会在内部重试（实测 `error` 后的重试间隔可达数分钟），因此任务保持 running、可正常中断且不提前释放并发槽，致命错误由进程退出（failed）或 stuck 告警体现。辅助 `model_usage`（judge/auto-thinking 等）计入 token 但不覆盖主模型。版本检查执行 `omp --version`；一键升级走 `npm i -g @oh-my-pi/pi-coding-agent@latest`，若本机仍由独立安装器提供且 PATH 优先级更高，升级可能需要手动更新。
 
 ## 主题
 
-顶栏 `✦` 按钮或「设置 → 通用 → 主题」可在 7 套主题间切换：`dark`（默认）、`cyberpunk`、`aurora`、`sunset`、`matrix`、`midnight`、`light`。主题选择持久化在设置中，切换时界面与终端（xterm 调色板）即时更新而无需重建会话；宫格卡片包含状态点/边框动效、provider/model 标签、终端预览、状态胶囊、todo 进度与用量胶囊，终端预览不进入 Tab 焦点序列。
+顶栏 `✦` 按钮或「设置 → 通用 → 主题」可在 7 套主题间切换：`dark`（默认）、`cyberpunk`、`aurora`、`sunset`、`matrix`、`midnight`、`light`。顶栏切换即时生效；设置页的主题下拉属于设置草稿，点击「保存」后生效（取消则丢弃）。主题选择持久化在设置中，切换时界面与终端（xterm 调色板）更新而无需重建会话；宫格卡片包含状态点/边框动效、provider/model 标签、终端预览、状态胶囊、todo 进度与用量胶囊，终端预览不进入 Tab 焦点序列。
 
 ## Skills 自动补全
 
@@ -62,7 +62,7 @@ node scripts/gen-assets.mjs
   - Claude：用户 `~/.claude/skills`；项目 `.claude/skills`
   - Codex：用户 `~/.codex/skills`、`~/.agents/skills`；项目 `.agents/skills`、`.codex/skills`
   - OpenCode：用户 `~/.config/opencode/skills`、`~/.claude/skills`、`~/.agents/skills`；项目 `.opencode/skills`、`.claude/skills`、`.agents/skills`（支持 skills 根目录下的 `*.md`，跳过 README.md）
-  - Pi（omp）：用户 `<ompAgentDir>/skills`（`PI_CODING_AGENT_DIR` 或 `~/.omp/agent`）、`~/.claude/skills`、`~/.agent/skills`、`~/.agents/skills`；项目 `.omp/skills`、`.agent/skills`、`.agents/skills`、`.claude/skills`、`.codex/skills`、`.opencode/skills`（支持 skills 根目录下的 `*.md`，跳过 README.md）
+  - Pi（omp）：用户 `<ompAgentDir>/skills`（`PI_CODING_AGENT_DIR` 或 `~/.omp/agent`）、`~/.claude/skills`、`~/.agent/skills`、`~/.agents/skills`、`~/.config/opencode/skills`；项目 `.omp/skills`、`.agent/skills`、`.agents/skills`、`.claude/skills`、`.codex/skills`、`.opencode/skills`、`.github/skills`（支持 skills 根目录下的 `*.md`，跳过 README.md）。`~/.codex/skills` 默认未在 omp 启用（需 `skills.enableCodexUser: true`），故不在 Pi 列表中显示。
   - 项目目录从工作目录向上扫描到最近的 `.git`（目录或文件）为止；无 `.git` 只扫描工作目录本身。目录内只读取一级子目录的 `SKILL.md`（符号链接/junction 会被跟随，不递归下层），忽略 `node_modules` 与 `.` 开头目录。frontmatter 支持 BOM/CRLF、引号、块标量（`>`/`|` 及 `-` 变体）、续行与未加引号标量的行内注释；description 折叠空白并截断到 240 字符。
 
 ## 数据位置
