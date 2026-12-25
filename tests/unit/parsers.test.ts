@@ -203,6 +203,56 @@ describe('claudeParser', () => {
     expect(summary.endsWith('…')).toBe(true)
     expect(summarizeToolUse('Bash', { command: 'echo   a\n b' })).toBe('运行 echo a b')
   })
+
+  it('summarizeToolUse 截断超长路径与未知工具名', () => {
+    const readSummary = summarizeToolUse('Read', { file_path: `C:\\${'a'.repeat(200)}.ts` })
+    expect(readSummary.startsWith('读取 ')).toBe(true)
+    expect(readSummary.endsWith('…')).toBe(true)
+    expect(readSummary.length).toBeLessThanOrEqual(80)
+
+    const unknownSummary = summarizeToolUse('X'.repeat(200), {})
+    expect(unknownSummary.startsWith('调用 ')).toBe(true)
+    expect(unknownSummary.endsWith('…')).toBe(true)
+    expect(unknownSummary.length).toBeLessThanOrEqual(80)
+
+    expect(summarizeToolUse('Edit', { file_path: 'a\nb.ts' })).toBe('正在编辑 a b.ts')
+  })
+
+  it('空 model、空 messageId 或空 usage 不产出 usage/model 事件', () => {
+    const mk = (message: Record<string, unknown>) =>
+      JSON.stringify({ type: 'assistant', timestamp: ts, message })
+
+    const noModel = parseClaudeLine(
+      mk({ id: 'm1', model: '', usage: { input_tokens: 1, output_tokens: 2 }, content: [] })
+    )
+    expect(noModel.some((e) => e.kind === 'model')).toBe(false)
+    expect(noModel).toContainEqual({
+      kind: 'usage',
+      messageId: 'm1',
+      model: null,
+      input: 1,
+      output: 2,
+      cacheRead: 0,
+      cacheWrite: 0,
+      ts: tsMs
+    })
+
+    const noId = parseClaudeLine(
+      mk({ id: '', model: 'claude-opus-4-5', usage: { input_tokens: 1 }, content: [] })
+    )
+    expect(noId.some((e) => e.kind === 'usage')).toBe(false)
+    expect(noId).toContainEqual({ kind: 'model', model: 'claude-opus-4-5', ts: tsMs })
+
+    const emptyUsage = parseClaudeLine(
+      mk({ id: 'm2', model: 'claude-opus-4-5', usage: {}, content: [] })
+    )
+    expect(emptyUsage.some((e) => e.kind === 'usage')).toBe(false)
+
+    const nonNumericUsage = parseClaudeLine(
+      mk({ id: 'm3', usage: { input_tokens: '10', output_tokens: null }, content: [] })
+    )
+    expect(nonNumericUsage.some((e) => e.kind === 'usage')).toBe(false)
+  })
 })
 
 describe('codexParser', () => {
@@ -310,6 +360,21 @@ describe('codexParser', () => {
     expect(
       parseCodexLine(line('event_msg', { type: 'item_completed', item: { type: 'FileChange' } }))
     ).toEqual([{ kind: 'tool_use', tool: 'file_change', summary: '修改文件', ts: tsMs }])
+  })
+
+  it('空模型不产出 model 事件，McpToolCall 名称缺失/为空时回退 mcp', () => {
+    expect(parseCodexLine(line('turn_context', { model: '' }))).toEqual([])
+    expect(
+      parseCodexLine(line('event_msg', { type: 'thread_settings_applied', thread_settings: { model: '' } }))
+    ).toEqual([])
+    expect(
+      parseCodexLine(
+        line('event_msg', {
+          type: 'item_completed',
+          item: { type: 'McpToolCall', tool: '', name: '' }
+        })
+      )
+    ).toEqual([{ kind: 'tool_use', tool: 'mcp', summary: '调用 MCP mcp', ts: tsMs }])
   })
 
   it('容错：坏行、缺 payload、未知类型', () => {
@@ -423,7 +488,7 @@ describe('LogTailer', () => {
     const expected = ['第一行中文', '第二行测试', 'abc中文def', '末尾汉字']
     fs.writeFileSync(file, `${expected.join('\n')}\n`, 'utf8')
     const lines: string[] = []
-    const tailer = new LogTailer(file, (l) => lines.push(l), 4)
+    const tailer = new LogTailer(file, (l) => lines.push(l), { chunkSize: 4 })
 
     tailer.poll()
     expect(lines).toEqual(expected)
@@ -439,7 +504,7 @@ describe('LogTailer', () => {
     }
     fs.writeFileSync(file, `${expected.join('\n')}\n`, 'utf8')
     const lines: string[] = []
-    const tailer = new LogTailer(file, (l) => lines.push(l), 16)
+    const tailer = new LogTailer(file, (l) => lines.push(l), { chunkSize: 16 })
 
     tailer.poll()
     expect(lines).toEqual(expected)
@@ -447,6 +512,97 @@ describe('LogTailer', () => {
 
     tailer.poll()
     expect(lines).toEqual(expected)
+  })
+
+  it('startAtEnd 跳过已有内容，仅读之后追加的行', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, 'old1\nold2\n', 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l), { startAtEnd: true })
+
+    tailer.poll()
+    expect(lines).toEqual([])
+
+    fs.appendFileSync(file, 'new1\nnew2\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['new1', 'new2'])
+  })
+
+  it('seekToEnd 跳过已有内容，追加后可读且清理半行状态', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, 'old1\nold2\nstale-partial', 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l))
+
+    tailer.seekToEnd()
+    tailer.poll()
+    expect(lines).toEqual([])
+
+    fs.appendFileSync(file, 'new\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['new'])
+  })
+
+  it('maxBytesPerPoll 限制单次读取预算，循环 poll 后所有行按序完整不重复', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    const expected = ['line-1', 'line-2-中文', 'line-3', 'line-4-测试', 'line-5', 'line-6-结束']
+    fs.writeFileSync(file, `${expected.join('\n')}\n`, 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l), { chunkSize: 4, maxBytesPerPoll: 12 })
+
+    tailer.poll()
+    expect(lines).toEqual(['line-1'])
+    expect(lines.length).toBeLessThan(expected.length)
+
+    for (let i = 0; i < 200 && lines.length < expected.length; i++) tailer.poll()
+    expect(lines).toEqual(expected)
+
+    tailer.poll()
+    expect(lines).toEqual(expected)
+  })
+
+  it('超过 maxLineChars 的行整行丢弃，跨 poll 丢弃且后续行正常输出', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, `ok1\n${'x'.repeat(40)}\nok2\n${'y'.repeat(100)}`, 'utf8')
+    const lines: string[] = []
+    const tailer = new LogTailer(file, (l) => lines.push(l), { chunkSize: 4, maxLineChars: 16 })
+
+    tailer.poll()
+    expect(lines).toEqual(['ok1', 'ok2'])
+
+    fs.appendFileSync(file, '\nok3\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['ok1', 'ok2', 'ok3'])
+  })
+
+  it('onLine 抛错时同一块后续行仍输出，并通过 onError 通知', () => {
+    const dir = makeTmpDir('tailer-')
+    const file = path.join(dir, 'log.jsonl')
+    fs.writeFileSync(file, 'a\nboom\nb\nc\n', 'utf8')
+    const lines: string[] = []
+    const errors: unknown[] = []
+    const tailer = new LogTailer(
+      file,
+      (l) => {
+        if (l === 'boom') throw new Error('boom')
+        lines.push(l)
+      },
+      { onError: (e) => errors.push(e) }
+    )
+
+    tailer.poll()
+    expect(lines).toEqual(['a', 'b', 'c'])
+    expect(errors).toHaveLength(1)
+    expect((errors[0] as Error).message).toBe('boom')
+
+    fs.appendFileSync(file, 'later\n', 'utf8')
+    tailer.poll()
+    expect(lines).toEqual(['a', 'b', 'c', 'later'])
+    expect(errors).toHaveLength(1)
   })
 })
 
@@ -517,6 +673,53 @@ describe('transcriptLocator', () => {
     expect(
       locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: 'missing', startedAt: now, home })
     ).toBeNull()
+  })
+
+  it('已知 sessionId 但精确文件不存在时返回 null，不回退扫描同目录其它会话', () => {
+    const home = makeTmpDir('home-')
+    const encodedDir = path.join(home, '.claude', 'projects', 'C--Projects-demo')
+    const other = path.join(encodedDir, 'other-fresh.jsonl')
+    writeFile(other, '{}\n')
+    const now = Date.now()
+    setMtime(other, now)
+
+    expect(
+      locateClaudeTranscript({
+        workdir: 'C:\\Projects\\demo',
+        sessionId: 'sess-missing',
+        startedAt: now - 5000,
+        home
+      })
+    ).toBeNull()
+  })
+
+  it('不安全的 sessionId 直接返回 null，防止路径穿越', () => {
+    const home = makeTmpDir('home-')
+    writeFile(path.join(home, '.claude', 'projects', 'evil.jsonl'), '{}\n')
+    const now = Date.now()
+    for (const bad of ['../evil', 'a/b', '..', '.', 'a\\b', 'a b']) {
+      expect(
+        locateClaudeTranscript({
+          workdir: 'C:\\Projects\\demo',
+          sessionId: bad,
+          startedAt: now - 5000,
+          home
+        })
+      ).toBeNull()
+    }
+  })
+
+  it('sessionId 为空串时回退扫描最新 jsonl', () => {
+    const home = makeTmpDir('home-')
+    const encodedDir = path.join(home, '.claude', 'projects', 'C--Projects-demo')
+    const fresh = path.join(encodedDir, 'fresh.jsonl')
+    writeFile(fresh, '{}\n')
+    const now = Date.now()
+    setMtime(fresh, now)
+
+    expect(
+      locateClaudeTranscript({ workdir: 'C:\\Projects\\demo', sessionId: '', startedAt: now - 5000, home })
+    ).toBe(fresh)
   })
 
   it('codex 日志递归 sessions 目录并筛选 sinceMs 内最新文件', () => {

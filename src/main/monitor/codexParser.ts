@@ -16,9 +16,13 @@ export function parseCodexLine(line: string): ParsedEvent[] {
   const p = o?.payload
   if (!p || typeof p !== 'object') return []
   const ts = eventTs(o)
-  if (o.type === 'turn_context' && typeof p.model === 'string') return [{ kind: 'model', model: p.model, ts }]
+  if (o.type === 'turn_context' && typeof p.model === 'string' && p.model.length > 0) return [{ kind: 'model', model: p.model, ts }]
   if (o.type === 'event_msg') {
-    if (p.type === 'thread_settings_applied' && typeof p.thread_settings?.model === 'string') {
+    if (
+      p.type === 'thread_settings_applied' &&
+      typeof p.thread_settings?.model === 'string' &&
+      p.thread_settings.model.length > 0
+    ) {
       return [{ kind: 'model', model: p.thread_settings.model, ts }]
     }
     if (p.type === 'token_count' && p.info?.total_token_usage) {
@@ -31,7 +35,12 @@ export function parseCodexLine(line: string): ParsedEvent[] {
       const item = p.item
       if (item.type === 'CommandExecution') return [{ kind: 'tool_use', tool: 'shell', summary: truncate(`运行 ${commandText(item.command)}`), ts }]
       if (item.type === 'McpToolCall') {
-        const name = String(item.tool ?? item.name ?? 'mcp')
+        const name =
+          typeof item.tool === 'string' && item.tool.length > 0
+            ? item.tool
+            : typeof item.name === 'string' && item.name.length > 0
+              ? item.name
+              : 'mcp'
         return [{ kind: 'tool_use', tool: 'mcp', summary: truncate(`调用 MCP ${name}`), ts }]
       }
       if (item.type === 'FileChange') return [{ kind: 'tool_use', tool: 'file_change', summary: '修改文件', ts }]

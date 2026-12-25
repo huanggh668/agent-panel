@@ -43,11 +43,22 @@ export function findNewestJsonl(files: Iterable<string>, sinceMs: number): strin
   return best
 }
 
+const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/
+
+function isSafeSessionId(id: string): boolean {
+  return id !== '.' && id !== '..' && SAFE_SESSION_ID.test(id)
+}
+
 export function locateClaudeTranscript(opts: { workdir: string; sessionId: string | null; startedAt: number; home?: string }): string | null {
   const home = opts.home ?? os.homedir()
   if (opts.sessionId) {
+    if (!isSafeSessionId(opts.sessionId)) return null
     const p = claudeTranscriptPath(opts.workdir, opts.sessionId, home)
-    if (fs.existsSync(p)) return p
+    try {
+      if (fs.statSync(p).isFile()) return p
+    } catch { /* 精确文件不存在或不可访问 */ }
+    // 已知 sessionId 时不回退扫描，避免误挂到同目录其它会话；后续 poll 可重试
+    return null
   }
   const dir = path.join(home, '.claude', 'projects', encodeClaudeProjectDir(opts.workdir))
   return findNewestJsonl(listTopLevelJsonl(dir), opts.startedAt - 5000)

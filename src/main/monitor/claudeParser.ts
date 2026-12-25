@@ -9,10 +9,10 @@ function truncate(s: string, n = 80): string {
 export function summarizeToolUse(tool: string, input: Record<string, unknown>): string {
   const fp = typeof input.file_path === 'string' ? input.file_path : typeof input.path === 'string' ? input.path : ''
   switch (tool) {
-    case 'Read': return `读取 ${fp}`
+    case 'Read': return truncate(`读取 ${fp}`)
     case 'Edit':
-    case 'MultiEdit': return `正在编辑 ${fp}`
-    case 'Write': return `写入 ${fp}`
+    case 'MultiEdit': return truncate(`正在编辑 ${fp}`)
+    case 'Write': return truncate(`写入 ${fp}`)
     case 'Bash':
     case 'PowerShell': return truncate(`运行 ${typeof input.command === 'string' ? input.command : ''}`)
     case 'Grep': return truncate(`搜索 ${typeof input.pattern === 'string' ? input.pattern : ''}`)
@@ -20,8 +20,19 @@ export function summarizeToolUse(tool: string, input: Record<string, unknown>): 
     case 'WebSearch': return truncate(`搜索 ${typeof input.query === 'string' ? input.query : ''}`)
     case 'WebFetch': return truncate(`访问 ${typeof input.url === 'string' ? input.url : ''}`)
     case 'TodoWrite': return '更新任务清单'
-    default: return `调用 ${tool}`
+    default: return truncate(`调用 ${tool}`)
   }
+}
+
+const USAGE_TOKEN_FIELDS = [
+  'input_tokens',
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens'
+] as const
+
+function finiteToken(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0
 }
 
 export function parseClaudeLine(line: string): ParsedEvent[] {
@@ -32,11 +43,16 @@ export function parseClaudeLine(line: string): ParsedEvent[] {
   const ts = eventTs(o)
   const events: ParsedEvent[] = []
   const usage = msg.usage
-  if (typeof msg.id === 'string' && usage && typeof usage === 'object') {
+  const hasUsage =
+    usage !== null &&
+    typeof usage === 'object' &&
+    !Array.isArray(usage) &&
+    USAGE_TOKEN_FIELDS.some((k) => typeof usage[k] === 'number' && Number.isFinite(usage[k]))
+  if (typeof msg.id === 'string' && msg.id.length > 0 && hasUsage) {
     events.push({
-      kind: 'usage', messageId: msg.id, model: typeof msg.model === 'string' ? msg.model : null,
-      input: Number(usage.input_tokens) || 0, output: Number(usage.output_tokens) || 0,
-      cacheRead: Number(usage.cache_read_input_tokens) || 0, cacheWrite: Number(usage.cache_creation_input_tokens) || 0, ts
+      kind: 'usage', messageId: msg.id, model: typeof msg.model === 'string' && msg.model ? msg.model : null,
+      input: finiteToken(usage.input_tokens), output: finiteToken(usage.output_tokens),
+      cacheRead: finiteToken(usage.cache_read_input_tokens), cacheWrite: finiteToken(usage.cache_creation_input_tokens), ts
     })
   }
   if (typeof msg.model === 'string' && msg.model) events.push({ kind: 'model', model: msg.model, ts })
