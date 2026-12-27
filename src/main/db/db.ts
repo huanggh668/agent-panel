@@ -66,6 +66,27 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS providers (
+  id TEXT PRIMARY KEY,
+  agent TEXT NOT NULL,
+  name TEXT NOT NULL,
+  default_model TEXT,
+  settings_config TEXT NOT NULL DEFAULT '{}',
+  cost_multiplier REAL NOT NULL DEFAULT 1,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_providers_agent ON providers(agent, sort_order);
+CREATE TABLE IF NOT EXISTS model_prices (
+  model_id TEXT PRIMARY KEY,
+  input_per_million REAL NOT NULL,
+  output_per_million REAL NOT NULL,
+  cache_read_per_million REAL NOT NULL DEFAULT 0,
+  cache_creation_per_million REAL NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
 `
 
 export function openDb(file: string): DB {

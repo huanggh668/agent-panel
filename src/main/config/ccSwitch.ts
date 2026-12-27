@@ -5,6 +5,9 @@ import type { DB } from '../db/db'
 import { getSetting, setSetting } from '../db/settingsRepo'
 import { AGENT_KINDS, SETTINGS_KEY_CCSWITCH } from '../../shared/defaults'
 import type { AgentKind, ProviderInfo, ProviderSnapshot } from '../../shared/types'
+import { extractModels } from './providerConfig'
+
+export { extractModels }
 
 interface ProviderRow {
   id: string
@@ -40,54 +43,6 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
-function firstNonEmptyModel(v: Record<string, unknown>): string | null {
-  for (const key of ['id', 'name', 'model']) {
-    const raw = v[key]
-    if (typeof raw === 'string' && raw.trim()) return raw.trim()
-  }
-  return null
-}
-
-/** 收集模型 id：支持字符串、字符串/对象数组（id|model|name）以及普通对象键。 */
-function collectModelIds(value: unknown, out: Set<string>): void {
-  if (typeof value === 'string') {
-    const t = value.trim()
-    if (t) out.add(t)
-    return
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (typeof item === 'string') {
-        const t = item.trim()
-        if (t) out.add(t)
-      } else if (isPlainObject(item)) {
-        const id = firstNonEmptyModel(item)
-        if (id) out.add(id)
-      }
-    }
-    return
-  }
-  if (isPlainObject(value)) {
-    for (const key of Object.keys(value)) {
-      const t = key.trim()
-      if (t) out.add(t)
-    }
-  }
-}
-
-function parseConfigRecord(v: unknown): Record<string, unknown> | null {
-  if (isPlainObject(v)) return v
-  if (typeof v === 'string') {
-    try {
-      const parsed: unknown = JSON.parse(v)
-      return isPlainObject(parsed) ? parsed : null
-    } catch {
-      return null
-    }
-  }
-  return null
-}
-
 function parseJsonObject(raw: string | null): Record<string, unknown> {
   if (!raw) return {}
   try {
@@ -114,62 +69,6 @@ function isValidSnapshot(v: unknown): v is ProviderSnapshot {
     if (val !== null && typeof val !== 'string') return false
   }
   return true
-}
-
-export function extractModels(appType: AgentKind, cfg: Record<string, unknown>): string[] {
-  const out = new Set<string>()
-  if (appType === 'claude') {
-    const env = isPlainObject(cfg.env) ? cfg.env : {}
-    for (const [k, v] of Object.entries(env)) {
-      if (typeof v === 'string' && v && k.endsWith('_MODEL')) out.add(v)
-    }
-  } else if (appType === 'codex') {
-    const catalog = cfg.modelCatalog as { models?: { model?: unknown }[] } | undefined
-    for (const m of Array.isArray(catalog?.models) ? catalog.models : []) {
-      if (m && typeof m.model === 'string' && m.model) out.add(m.model)
-    }
-    const config = typeof cfg.config === 'string' ? cfg.config : ''
-    const match = config.match(/^\s*model\s*=\s*(?:"([^"]+)"|'([^']+)')/m)
-    const model = match ? match[1] ?? match[2] : null
-    if (model) out.add(model)
-  } else if (appType === 'pi') {
-    collectModelIds(cfg.models, out)
-    if (isPlainObject(cfg.providers)) {
-      for (const [key, p] of Object.entries(cfg.providers)) {
-        if (!isPlainObject(p)) continue
-        const ids = new Set<string>()
-        collectModelIds(p.models, ids)
-        const prefix = key.trim()
-        for (const id of ids) {
-          // 多 provider map 下需用 `<key>/<id>` 标识归属；单 provider cfg.models 仍为裸 id
-          out.add(!prefix || id.startsWith(`${prefix}/`) ? id : `${prefix}/${id}`)
-        }
-      }
-    }
-  } else {
-    // opencode：尽力解析内联配置（JSON 字符串或对象）及 cfg 自身的 provider/models/model
-    const sources: Record<string, unknown>[] = []
-    const embedded = parseConfigRecord(cfg.config)
-    if (embedded) sources.push(embedded)
-    sources.push(cfg)
-    for (const src of sources) {
-      if (isPlainObject(src.provider)) {
-        for (const [key, p] of Object.entries(src.provider)) {
-          if (!isPlainObject(p)) continue
-          const ids = new Set<string>()
-          collectModelIds(p.models, ids)
-          const prefix = key.trim()
-          for (const id of ids) {
-            // provider 下的模型需带 `<key>/` 前缀；仅当已以 `<key>/` 开头时原样保留
-            out.add(!prefix || id.startsWith(`${prefix}/`) ? id : `${prefix}/${id}`)
-          }
-        }
-      }
-      collectModelIds(src.models, out)
-      if (typeof src.model === 'string' && src.model.trim()) out.add(src.model.trim())
-    }
-  }
-  return [...out]
 }
 
 export function readProviderSnapshot(ccSwitchDir: string, now = Date.now()): ProviderSnapshot {

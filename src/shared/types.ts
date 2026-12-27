@@ -137,6 +137,44 @@ export interface ProviderInfo {
   isCurrent: boolean
   endpoints: string[]
   models: string[]
+  baseUrl?: string | null
+  hasApiKey?: boolean
+  defaultModel?: string | null
+  api?: string | null
+  npm?: string | null
+  maskedConfig?: Record<string, unknown>
+}
+
+export interface ProviderInput {
+  id?: string
+  agent: AgentKind
+  name: string
+  baseUrl?: string
+  /** undefined / 空串 = 保持已有；null 或 clearApiKey = 清除；非空字符串 = 覆盖 */
+  apiKey?: string | null
+  clearApiKey?: boolean
+  defaultModel?: string
+  models?: string[]
+  /** Pi 的 api 类型 */
+  api?: string
+  /** OpenCode 适配器 npm 包 */
+  npm?: string
+  costMultiplier?: number
+  advancedConfig?: Record<string, unknown>
+  /** true 时以 advancedConfig（已脱敏）为 raw 基底 */
+  useAdvanced?: boolean
+}
+
+export interface ModelPriceInput {
+  modelId: string
+  inputPerMillion: number
+  outputPerMillion: number
+  cacheReadPerMillion: number
+  cacheCreationPerMillion: number
+}
+
+export interface ModelPriceRow extends ModelPriceInput {
+  updatedAt: number
 }
 
 export interface ProviderSnapshot {
