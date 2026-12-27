@@ -109,7 +109,7 @@ export function ProviderEditor({
       name: trimmedName,
       baseUrl: baseUrl.trim(),
       ...(clearKey ? { clearApiKey: true, apiKey: null } : keyInput ? { apiKey: keyInput } : {}),
-      defaultModel: defaultModel.trim(),
+      defaultModel: defaultModel.trim() || previewModels[0] || '',
       models: previewModels,
       ...(agent === 'pi' ? { api: api.trim() } : {}),
       ...(agent === 'opencode' ? { npm: npm.trim() } : {}),

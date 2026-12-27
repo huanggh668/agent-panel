@@ -110,6 +110,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   const [modelMsg, setModelMsg] = useState<Feedback | null>(null)
   const [defaultBusy, setDefaultBusy] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [refreshingProviders, setRefreshingProviders] = useState(false)
   const [editor, setEditor] = useState<{ agent: AgentKind; provider: ProviderInfo | null } | null>(null)
   const [checking, setChecking] = useState(false)
   const [versionMsg, setVersionMsg] = useState<Feedback | null>(null)
@@ -126,7 +127,13 @@ export const SettingsDialog = memo(function SettingsDialog({
   const providerList = providers?.providers ?? []
   const draftPalette = getTheme(draft.theme)
   const busyBlockClose =
-    saving || upgrading !== null || defaultBusy !== null || deletingId !== null || checking || testingWebhook
+    saving ||
+    upgrading !== null ||
+    defaultBusy !== null ||
+    deletingId !== null ||
+    refreshingProviders ||
+    checking ||
+    testingWebhook
 
   useEffect(() => {
     mountedRef.current = true
@@ -301,7 +308,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   }
 
   const setDefault = async (agent: AgentKind, providerId: string): Promise<void> => {
-    if (defaultBusy !== null || deletingId !== null) return
+    if (defaultBusy !== null || deletingId !== null || refreshingProviders) return
     const provider = providerList.find((p) => p.id === providerId && p.appType === agent)
     const name = provider?.name ?? providerId
     if (!window.confirm(defaultConfirmText(agent, name))) return
@@ -326,7 +333,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   }
 
   const removeProvider = async (agent: AgentKind, p: ProviderInfo): Promise<void> => {
-    if (deletingId !== null || defaultBusy !== null) return
+    if (deletingId !== null || defaultBusy !== null || refreshingProviders) return
     let confirmText = `确定删除 ${AGENT_META[agent].shortLabel} 的 Provider「${p.name}」？`
     if (p.isCurrent) confirmText += '\n该 Provider 是当前默认；删除后不会自动修改全局配置文件。'
     if (!window.confirm(confirmText)) return
@@ -341,6 +348,20 @@ export const SettingsDialog = memo(function SettingsDialog({
       if (mountedRef.current) setModelMsg({ ok: false, text: formatIpcError(e) })
     } finally {
       if (mountedRef.current) setDeletingId(null)
+    }
+  }
+
+  const refreshProviders = async (): Promise<void> => {
+    if (refreshingProviders || defaultBusy !== null || deletingId !== null) return
+    setModelMsg(null)
+    setRefreshingProviders(true)
+    try {
+      // 主进程重载快照并广播 providers-changed，App 收到后更新 providers 属性
+      await window.panel.refreshProviders()
+    } catch (e) {
+      if (mountedRef.current) setModelMsg({ ok: false, text: `刷新失败：${formatIpcError(e)}` })
+    } finally {
+      if (mountedRef.current) setRefreshingProviders(false)
     }
   }
 
@@ -567,8 +588,18 @@ export const SettingsDialog = memo(function SettingsDialog({
 
         {tab === 'models' && (
           <div>
-            <div className="dim provider-note">
-              模型配置保存在面板数据库中；设为默认会同时写入对应 Agent 的全局配置（写前自动备份，保留其它配置）。
+            <div className="row provider-note-row">
+              <div className="dim provider-note">
+                模型配置保存在面板数据库中；设为默认会同时写入对应 Agent 的全局配置（写前自动备份，保留其它配置）。编辑当前默认的{' '}
+                Provider 并保存后，会自动重新写入对应全局配置。
+              </div>
+              <button
+                className="btn"
+                disabled={refreshingProviders || defaultBusy !== null || deletingId !== null}
+                onClick={() => void refreshProviders()}
+              >
+                {refreshingProviders ? '刷新中…' : '刷新'}
+              </button>
             </div>
             {modelMsg && (
               <div
@@ -579,63 +610,69 @@ export const SettingsDialog = memo(function SettingsDialog({
                 {modelMsg.text}
               </div>
             )}
-            {AGENT_KINDS.map((agent) => {
-              const list = providerList.filter((p) => p.appType === agent)
-              const meta = AGENT_META[agent]
-              return (
-                <div key={agent} className="provider-group">
-                  <div className="section-title-row">
-                    <span className="section-title">{meta.shortLabel}</span>
-                    <button
-                      className="btn"
-                      onClick={() => setEditor({ agent, provider: null })}
-                    >
-                      新增
-                    </button>
+            {providers === null ? (
+              <div className="dim provider-empty">尚未加载 Provider，请点击刷新</div>
+            ) : (
+              AGENT_KINDS.map((agent) => {
+                const list = providerList.filter((p) => p.appType === agent)
+                const meta = AGENT_META[agent]
+                const actionsDisabled = deletingId !== null || defaultBusy !== null || refreshingProviders
+                return (
+                  <div key={agent} className="provider-group">
+                    <div className="section-title-row">
+                      <span className="section-title">{meta.shortLabel}</span>
+                      <button
+                        className="btn"
+                        disabled={actionsDisabled}
+                        onClick={() => setEditor({ agent, provider: null })}
+                      >
+                        新增
+                      </button>
+                    </div>
+                    {list.length === 0 && <div className="dim">（无可用 provider）</div>}
+                    {list.map((p) => {
+                      const busyKey = `${agent}:${p.id}`
+                      return (
+                        <div key={p.id} className="provider-row">
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div>
+                              <b>{p.name}</b> {p.isCurrent && <span className="chip">当前默认</span>}
+                            </div>
+                            <div className="dim" title={p.baseUrl ? `Base URL: ${p.baseUrl}` : undefined}>
+                              模型 {p.models.join(', ') || '—'} · 倍率 {p.costMultiplier}
+                            </div>
+                          </div>
+                          <div className="provider-actions">
+                            <button
+                              className="btn"
+                              disabled={p.isCurrent || actionsDisabled}
+                              title={p.isCurrent ? '当前默认（编辑并保存后会自动重新应用）' : undefined}
+                              onClick={() => void setDefault(agent, p.id)}
+                            >
+                              {defaultBusy === busyKey ? '处理中…' : '设为默认'}
+                            </button>
+                            <button
+                              className="btn"
+                              disabled={actionsDisabled}
+                              onClick={() => setEditor({ agent, provider: p })}
+                            >
+                              编辑
+                            </button>
+                            <button
+                              className="btn danger"
+                              disabled={actionsDisabled}
+                              onClick={() => void removeProvider(agent, p)}
+                            >
+                              {deletingId === p.id ? '删除中…' : '删除'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
                   </div>
-                  {list.length === 0 && <div className="dim">（无可用 provider）</div>}
-                  {list.map((p) => {
-                    const busyKey = `${agent}:${p.id}`
-                    const actionsDisabled = deletingId !== null || defaultBusy !== null
-                    return (
-                      <div key={p.id} className="provider-row">
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div>
-                            <b>{p.name}</b> {p.isCurrent && <span className="chip">当前默认</span>}
-                          </div>
-                          <div className="dim" title={p.baseUrl ? `Base URL: ${p.baseUrl}` : undefined}>
-                            模型 {p.models.join(', ') || '—'} · 倍率 {p.costMultiplier}
-                          </div>
-                        </div>
-                        <div className="provider-actions">
-                          <button
-                            className="btn"
-                            disabled={p.isCurrent || actionsDisabled}
-                            onClick={() => void setDefault(agent, p.id)}
-                          >
-                            {defaultBusy === busyKey ? '处理中…' : '设为默认'}
-                          </button>
-                          <button
-                            className="btn"
-                            disabled={actionsDisabled}
-                            onClick={() => setEditor({ agent, provider: p })}
-                          >
-                            编辑
-                          </button>
-                          <button
-                            className="btn danger"
-                            disabled={actionsDisabled}
-                            onClick={() => void removeProvider(agent, p)}
-                          >
-                            {deletingId === p.id ? '删除中…' : '删除'}
-                          </button>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )
-            })}
+                )
+              })
+            )}
             <PricingSection />
             {editor && (
               <ProviderEditor

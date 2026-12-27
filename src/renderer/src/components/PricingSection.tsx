@@ -296,13 +296,18 @@ export function PricingSection(): JSX.Element {
         </div>
       )}
       {loadError && (
-        <div className="price-msg" style={{ color: 'var(--danger-text)' }} role="alert">
-          加载模型价格失败：{loadError}
+        <div className="price-load-error">
+          <span style={{ color: 'var(--danger-text)' }} role="alert">
+            加载模型价格失败：{loadError}
+          </span>
+          <button className="btn" disabled={loading} onClick={() => void load()}>
+            {loading ? '重试中…' : '重试'}
+          </button>
         </div>
       )}
       {loading && rows.length === 0 ? (
         <div className="dim">加载中…</div>
-      ) : filtered.length === 0 ? (
+      ) : loadError && rows.length === 0 ? null : filtered.length === 0 ? (
         <div className="dim">{rows.length === 0 ? '（暂无模型价格）' : '（未找到匹配的模型）'}</div>
       ) : (
         <>

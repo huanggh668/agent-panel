@@ -884,7 +884,10 @@ table.matrix tbody tr:hover { background: var(--bg-hover); }
 }
 .section-title-row .section-title { margin: 0; }
 
+.provider-note-row { align-items: flex-start; justify-content: space-between; margin-bottom: 4px; }
+.provider-note-row .provider-note { flex: 1; min-width: 0; margin-bottom: 0; line-height: 1.5; }
 .provider-note { margin-bottom: 4px; line-height: 1.5; }
+.provider-empty { margin: 10px 0; }
 .provider-msg { margin: 6px 0 4px; font-size: 12px; word-break: break-all; }
 .provider-group { margin-bottom: 4px; }
 
@@ -931,6 +934,15 @@ textarea.code-area {
 .pricing-section { margin-top: 4px; }
 .pricing-toolbar { margin-bottom: 8px; }
 .price-msg { margin: 0 0 6px; font-size: 12px; word-break: break-all; }
+.price-load-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 6px;
+  font-size: 12px;
+  word-break: break-all;
+}
 .price-hint { margin-bottom: 6px; }
 .price-list { display: flex; flex-direction: column; gap: 6px; }
 .price-row {
