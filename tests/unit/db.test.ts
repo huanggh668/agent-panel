@@ -206,6 +206,34 @@ describe('usageRepo', () => {
     expect(getUsage(db, 't1')?.inputTokens).toBe(10)
     expect(getDailyTotals(db, day).totalTokens).toBe(15)
   })
+
+  it('setUsageCost attributes cost to the usage day instead of the call day', () => {
+    const db = newDb()
+    const day2Now = new Date(2026, 11, 26, 10, 0, 0).getTime()
+    const day2 = dayKey(day2Now)
+    const day3Now = new Date(2026, 11, 27, 10, 0, 0).getTime()
+    const day3 = dayKey(day3Now)
+
+    addUsageDelta(db, 't1', { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 }, now)
+    addUsageDelta(db, 't2', { input: 20, output: 0, cacheRead: 0, cacheWrite: 0 }, day2Now)
+
+    // 在次日重算历史任务：成本仍归属发生日，不污染调用日
+    setUsageCost(db, 't1', 0.5, false, day2Now)
+    expect(getDailyTotals(db, day).costUsd).toBeCloseTo(0.5)
+    expect(getDailyTotals(db, day2).costUsd).toBeCloseTo(0)
+
+    // 再往后隔日修改价格重算：两天的成本各自保留
+    setUsageCost(db, 't2', 0.25, false, day3Now)
+    setUsageCost(db, 't1', 0.9, false, day3Now)
+    expect(getDailyTotals(db, day).costUsd).toBeCloseTo(0.9)
+    expect(getDailyTotals(db, day2).costUsd).toBeCloseTo(0.25)
+    expect(getDailyTotals(db, day3).costUsd).toBeCloseTo(0)
+
+    // 清空成本后各天归零
+    setUsageCost(db, 't1', null, true, day3Now)
+    expect(getDailyTotals(db, day).costUsd).toBeCloseTo(0)
+    expect(getDailyTotals(db, day2).costUsd).toBeCloseTo(0.25)
+  })
 })
 
 describe('alertRepo', () => {

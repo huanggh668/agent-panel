@@ -5,11 +5,9 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
-/** 取 Provider 配置的 provider map key（优先 config 里的 provider，其次顶层 provider 映射）。 */
-export function openCodeProviderKey(provider: ProviderInfo): string | null {
+function openCodeProviderMap(provider: ProviderInfo): Record<string, unknown> | null {
   const cfg = provider.settingsConfig
   if (!isPlainObject(cfg)) return null
-  let map: Record<string, unknown> | null = null
   if (typeof cfg.config === 'string') {
     try {
       const parsed: unknown = JSON.parse(cfg.config)
@@ -18,7 +16,7 @@ export function openCodeProviderKey(provider: ProviderInfo): string | null {
         isPlainObject(parsed.provider) &&
         Object.keys(parsed.provider).length > 0
       ) {
-        map = parsed.provider
+        return parsed.provider
       }
     } catch {
       // 非法 config 字符串忽略，继续尝试顶层 provider 映射
@@ -28,11 +26,17 @@ export function openCodeProviderKey(provider: ProviderInfo): string | null {
     isPlainObject(cfg.config.provider) &&
     Object.keys(cfg.config.provider).length > 0
   ) {
-    map = cfg.config.provider
+    return cfg.config.provider
   }
-  if (!map && isPlainObject(cfg.provider) && Object.keys(cfg.provider).length > 0) {
-    map = cfg.provider
+  if (isPlainObject(cfg.provider) && Object.keys(cfg.provider).length > 0) {
+    return cfg.provider
   }
+  return null
+}
+
+/** 取 Provider 配置的 provider map key（优先 config 里的 provider，其次顶层 provider 映射）。 */
+export function openCodeProviderKey(provider: ProviderInfo): string | null {
+  const map = openCodeProviderMap(provider)
   if (!map) return null
   return Object.keys(map)[0] ?? null
 }
@@ -40,15 +44,24 @@ export function openCodeProviderKey(provider: ProviderInfo): string | null {
 /**
  * 把模型解析为 OpenCode 的 `<provider>/<model>` 引用：
  * - 空模型返回 null；
- * - 已带 `${key}/` 前缀时幂等返回；
+ * - 模型首段已是 provider map 中任一 key 时原样返回（多 provider 场景不叠前缀）；
+ * - 已带首个 provider key 前缀时幂等返回；
  * - 无 provider key 时原样返回。
  */
 export function resolveOpenCodeModelRef(provider: ProviderInfo, model: string | null): string | null {
   const raw = typeof model === 'string' ? model.trim() : ''
   if (!raw) return null
-  const key = openCodeProviderKey(provider)
-  if (!key) return raw
-  return raw.startsWith(`${key}/`) ? raw : `${key}/${raw}`
+  const map = openCodeProviderMap(provider)
+  if (!map) return raw
+  const keys = Object.keys(map)
+  const primaryKey = keys[0]
+  if (!primaryKey) return raw
+  const slash = raw.indexOf('/')
+  if (slash > 0) {
+    const head = raw.slice(0, slash)
+    if (keys.includes(head)) return raw
+  }
+  return raw.startsWith(`${primaryKey}/`) ? raw : `${primaryKey}/${raw}`
 }
 
 export function buildOpenCodeConfig(provider: ProviderInfo | null): Record<string, unknown> | null {

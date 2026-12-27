@@ -924,6 +924,34 @@ describe('opencodeLaunch', () => {
     expect(noProvider.args).toEqual(['run', '-m', 'acme/gpt-y', 'p'])
   })
 
+  it('does not double-prefix models that already start with any provider map key', () => {
+    const multi: ProviderInfo = {
+      ...opencodeProvider,
+      settingsConfig: {
+        config: JSON.stringify({
+          provider: {
+            acme: { options: { baseURL: 'https://acme.example/v1' } },
+            beta: {
+              options: { baseURL: 'https://beta.example/v1' },
+              models: { bm1: { name: 'BM1' } }
+            }
+          }
+        }),
+        model: 'beta/bm1'
+      }
+    }
+    expect(openCodeProviderKey(multi)).toBe('acme')
+    expect(resolveOpenCodeModelRef(multi, ' beta/bm1 ')).toBe('beta/bm1')
+    expect(resolveOpenCodeModelRef(multi, 'acme/am1')).toBe('acme/am1')
+    expect(resolveOpenCodeModelRef(multi, 'bm1')).toBe('acme/bm1')
+    expect(resolveOpenCodeModelRef(multi, 'openai/gpt-x')).toBe('acme/openai/gpt-x')
+
+    const launch = buildOpenCodeLaunch({
+      provider: multi, model: 'beta/bm1', prompt: 'p', baseEnv: {}, panelEnv: {}
+    })
+    expect(launch.args).toEqual(['run', '-m', 'beta/bm1', 'p'])
+  })
+
   it('omits config env without provider and skips empty model/prompt', () => {
     const spec = buildOpenCodeLaunch({
       provider: null, model: '  ', prompt: ' \n ', baseEnv: { PATH: 'C:\\bin' }, panelEnv: {}

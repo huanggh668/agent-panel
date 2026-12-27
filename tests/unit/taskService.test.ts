@@ -7,7 +7,7 @@ import { TaskService } from '../../src/main/queue/taskService'
 import type { PtyLike, PtySpawner } from '../../src/main/sessions/sessionManager'
 import { openDb, type DB } from '../../src/main/db/db'
 import { createTask, getTask, listEvents, updateTask } from '../../src/main/db/taskRepo'
-import { addUsageDelta, getUsage } from '../../src/main/db/usageRepo'
+import { addUsageDelta, dayKey, getDailyTotals, getUsage } from '../../src/main/db/usageRepo'
 import { listAlerts } from '../../src/main/db/alertRepo'
 import { saveAppSettings } from '../../src/main/db/settingsRepo'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
@@ -47,6 +47,7 @@ interface MakeSvcOptions {
   seed?: (db: DB) => void
   homeDir?: string
   now?: () => number
+  env?: NodeJS.ProcessEnv
 }
 
 interface SeedProviderRow {
@@ -163,7 +164,8 @@ function makeSvc(options: MakeSvcOptions = {}) {
       events.push(e)
     },
     spawnPty: spawner,
-    now: options.now ?? (() => 50_000)
+    now: options.now ?? (() => 50_000),
+    env: options.env
   })
   return { svc, db, dir, spawned, toasts, events }
 }
@@ -1384,6 +1386,62 @@ describe('TaskService', () => {
       svc.saveModelPrice({ modelId: '', inputPerMillion: 1, outputPerMillion: 1, cacheReadPerMillion: 0, cacheCreationPerMillion: 0 }).ok
     ).toBe(false)
     expect(svc.deleteModelPrice('missing').ok).toBe(false)
+  })
+
+  it('saveModelPrice 跨日重算历史成本时归属用量发生日，不计入今天', () => {
+    const day1 = new Date(2026, 11, 24, 10, 0, 0).getTime()
+    const day2 = new Date(2026, 11, 25, 10, 0, 0).getTime()
+    const { svc, db } = makeSvc({ now: () => day2 })
+    const t = createTask(
+      db,
+      { title: 'cross-day', prompt: 'p', workdir: 'C:\\demo', agent: 'claude', providerId: null, providerName: null, model: null },
+      { queueOrder: 1 }
+    )
+    addUsageDelta(db, t.id, { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, model: 'cross-day-model' }, day1)
+
+    const price = (inputPerMillion: number) =>
+      svc.saveModelPrice({
+        modelId: 'cross-day-model',
+        inputPerMillion,
+        outputPerMillion: 0,
+        cacheReadPerMillion: 0,
+        cacheCreationPerMillion: 0
+      })
+
+    expect(price(2).ok).toBe(true)
+    expect(getUsage(db, t.id)?.costUsd).toBeCloseTo(2, 6)
+    expect(getDailyTotals(db, dayKey(day1)).costUsd).toBeCloseTo(2, 6)
+    expect(getDailyTotals(db, dayKey(day2)).costUsd).toBeCloseTo(0, 6)
+
+    expect(price(5).ok).toBe(true)
+    expect(getUsage(db, t.id)?.costUsd).toBeCloseTo(5, 6)
+    expect(getDailyTotals(db, dayKey(day1)).costUsd).toBeCloseTo(5, 6)
+    expect(getDailyTotals(db, dayKey(day2)).costUsd).toBeCloseTo(0, 6)
+
+    expect(svc.deleteModelPrice('cross-day-model')).toEqual({ ok: true })
+    expect(getDailyTotals(db, dayKey(day1)).costUsd).toBeCloseTo(0, 6)
+    expect(getDailyTotals(db, dayKey(day2)).costUsd).toBeCloseTo(0, 6)
+  })
+
+  it('Pi 默认 Provider 全局写入遵循 TaskServiceDeps.env 中的 PI_CODING_AGENT_DIR', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-pi-env-'))
+    dirs.push(root)
+    const customAgentDir = path.join(root, 'custom-pi-agent')
+    const home = path.join(root, 'home')
+    const { svc } = makeSvc({ homeDir: home, env: { PI_CODING_AGENT_DIR: customAgentDir } })
+    const saved = svc.saveProvider({
+      agent: 'pi',
+      name: 'Pi Env',
+      baseUrl: 'https://pi.example/v1',
+      apiKey: 'sk-demo-pi',
+      api: 'openai-completions',
+      defaultModel: 'pm1',
+      models: ['pm1']
+    }).provider!
+    expect(svc.setDefaultProvider('pi', saved.id).ok).toBe(true)
+    expect(fs.existsSync(path.join(customAgentDir, 'models.json'))).toBe(true)
+    expect(fs.existsSync(path.join(customAgentDir, 'config.yml'))).toBe(true)
+    expect(fs.existsSync(path.join(home, '.omp'))).toBe(false)
   })
 
   it('startTask 在 task.model 为空时使用 provider.defaultModel，显式模型优先', () => {

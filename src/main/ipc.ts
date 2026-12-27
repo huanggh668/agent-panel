@@ -93,10 +93,6 @@ function parseProviderInput(raw: unknown): { ok: true; input: ProviderInput } | 
   return { ok: true, input }
 }
 
-function isSafeProviderRowId(id: unknown): id is string {
-  return typeof id === 'string' && id.length > 0 && id.length <= 64 && !CONTROL_CHAR_RE.test(id)
-}
-
 function isSafeModelId(modelId: unknown): modelId is string {
   if (typeof modelId !== 'string') return false
   const trimmed = modelId.trim()
@@ -237,9 +233,9 @@ export function registerIpc(ctx: AppContext): void {
     }
   })
   ipcMain.handle(IPC.providersDelete, (_e, id: unknown) => {
-    if (!isSafeProviderRowId(id)) return { ok: false, error: '参数无效' }
+    if (!isSafeProviderId(id)) return { ok: false, error: '参数无效' }
     try {
-      return taskService.deleteProvider(id)
+      return taskService.deleteProvider(id.trim())
     } catch (err) {
       return { ok: false, error: errMessage(err) }
     }

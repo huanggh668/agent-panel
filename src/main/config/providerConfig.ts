@@ -6,8 +6,12 @@ import { PROVIDER_SECRET_MASK } from '../../shared/defaults'
 // 通用工具
 // ---------------------------------------------------------------------------
 
-/** 匹配敏感键名：apiKey / x-api-key / token / secret / password / authorization / credential。 */
-const GENERIC_SECRET_KEY_RE = /api[-_]?key|token|secret|password|passwd|authorization|credential/i
+/**
+ * 匹配敏感键名：apiKey / x-api-key / 单数 token / secret / password / authorization / credential。
+ * 排除 MAX_THINKING_TOKENS、CLAUDE_CODE_MAX_OUTPUT_TOKENS、max_tokens 等复数 tokens 配置。
+ */
+const GENERIC_SECRET_KEY_RE =
+  /api[-_]?key|secret|password|passwd|authorization|credential|token(?!s)/i
 
 /** 环境变量额外把 `*_KEY` 视为敏感；其它普通对象仅按通用正则判断，避免误脱敏。 */
 function isSecretKey(key: string, envMode: boolean): boolean {
@@ -207,12 +211,35 @@ function firstModelFromUnknownList(value: unknown): string | null {
   return null
 }
 
+function piProvidersMapOf(cfg: Record<string, unknown>): Record<string, unknown> | null {
+  if (!isPlainObject(cfg.providers)) return null
+  return Object.keys(cfg.providers).length > 0 ? cfg.providers : null
+}
+
+function piMapSelectionKey(cfg: Record<string, unknown>, providerId?: string): string | null {
+  const map = piProvidersMapOf(cfg)
+  if (!map) return null
+  const name = typeof cfg.name === 'string' ? cfg.name.trim() : ''
+  if (name && Object.prototype.hasOwnProperty.call(map, name)) return name
+  if (providerId && Object.prototype.hasOwnProperty.call(map, providerId)) return providerId
+  return Object.keys(map)[0] ?? null
+}
+
+function piSelectedMapEntry(cfg: Record<string, unknown>, providerId?: string): Record<string, unknown> | null {
+  const map = piProvidersMapOf(cfg)
+  if (!map) return null
+  const key = piMapSelectionKey(cfg, providerId)
+  if (!key) return null
+  const entry = map[key]
+  return isPlainObject(entry) ? entry : null
+}
+
 /**
  * 从 Provider 原始配置推导默认模型（列 default_model 为空时的展示/编辑回退）：
  * - claude: env.ANTHROPIC_MODEL → 首个非空 *_MODEL env → 顶层 models[0]
  * - codex: 解析 config TOML 的顶层 model → 顶层 models[0]
  * - opencode: 解析后 config 的 model（保留完整 `${key}/${id}` 串）
- * - pi: 首个 model id（models[0] 的 id 或字符串）
+ * - pi: 首个 model id（models[0] 的 id 或字符串；providers map 形态取所选条目）
  */
 export function inferDefaultModel(agent: AgentKind, cfg: Record<string, unknown>): string | null {
   if (!isPlainObject(cfg)) return null
@@ -236,6 +263,13 @@ export function inferDefaultModel(agent: AgentKind, cfg: Record<string, unknown>
     return firstModelFromUnknownList(cfg.models)
   }
   if (agent === 'pi') {
+    if (piProvidersMapOf(cfg)) {
+      const key = piMapSelectionKey(cfg)
+      const entry = piSelectedMapEntry(cfg)
+      const rawModel = entry ? firstModelFromUnknownList(entry.models) : null
+      if (!rawModel) return null
+      return key && !rawModel.startsWith(`${key}/`) ? `${key}/${rawModel}` : rawModel
+    }
     return firstModelFromUnknownList(cfg.models)
   }
   const merged = mergedOpenCodeConfig(cfg)
@@ -308,7 +342,11 @@ function mergedOpenCodeConfig(raw: Record<string, unknown>): Record<string, unkn
   return result
 }
 
-export function extractProviderFields(agent: AgentKind, cfg: Record<string, unknown>): ProviderFields {
+export function extractProviderFields(
+  agent: AgentKind,
+  cfg: Record<string, unknown>,
+  providerId?: string
+): ProviderFields {
   const empty: ProviderFields = { baseUrl: null, hasApiKey: false, api: null, npm: null }
   if (!isPlainObject(cfg)) return empty
 
@@ -340,10 +378,11 @@ export function extractProviderFields(agent: AgentKind, cfg: Record<string, unkn
   }
 
   if (agent === 'pi') {
+    const src = piProvidersMapOf(cfg) ? (piSelectedMapEntry(cfg, providerId) ?? {}) : cfg
     return {
-      baseUrl: nonEmptyString(cfg.baseUrl),
-      hasApiKey: nonEmptyString(cfg.apiKey) !== null,
-      api: nonEmptyString(cfg.api),
+      baseUrl: nonEmptyString(src.baseUrl),
+      hasApiKey: nonEmptyString(src.apiKey) !== null,
+      api: nonEmptyString(src.api),
       npm: null
     }
   }
@@ -873,6 +912,34 @@ function buildClaudeRaw(
   return raw
 }
 
+function findCodexBearerTarget(parsed: Record<string, unknown>): Record<string, unknown> | null {
+  const modelProvider = parsed.model_provider
+  if (typeof modelProvider !== 'string' || !modelProvider) return null
+  const providers = parsed.model_providers
+  if (!isPlainObject(providers)) return null
+  const target = providers[modelProvider]
+  if (!isPlainObject(target)) return null
+  return Object.prototype.hasOwnProperty.call(target, 'experimental_bearer_token') ? target : null
+}
+
+/** 设置/清除 API Key 时同步更新/删除目标 provider 表的 experimental_bearer_token。 */
+function applyCodexBearerAction(parsed: Record<string, unknown>, action: ApiKeyAction): void {
+  if (action.kind === 'keep') return
+  const target = findCodexBearerTarget(parsed)
+  if (!target) return
+  if (action.kind === 'clear') delete target.experimental_bearer_token
+  else target.experimental_bearer_token = action.value
+}
+
+function syncCodexBearerToken(raw: Record<string, unknown>, action: ApiKeyAction): void {
+  if (action.kind === 'keep') return
+  if (typeof raw.config !== 'string') return
+  const parsed = parseTomlObjectSafe(raw.config)
+  if (!parsed) return
+  applyCodexBearerAction(parsed, action)
+  raw.config = stringifyTomlObject(parsed)
+}
+
 function buildCodexRaw(
   existing: Record<string, unknown> | null,
   input: ProviderInput
@@ -890,27 +957,40 @@ function buildCodexRaw(
   }
 
   if (input.baseUrl !== undefined) {
-    const providerName = nonEmptyString(parsed.model_provider) ?? 'custom'
-    defineOwn(parsed, 'model_provider', providerName)
-    const providers = isPlainObject(parsed.model_providers)
-      ? parsed.model_providers
-      : (parsed.model_providers = {})
-    const existingEntry = isPlainObject(providers[providerName]) ? providers[providerName] : null
-    const entry = existingEntry ?? (providers[providerName] = {} as Record<string, unknown>)
-    if (!existingEntry || Object.keys(existingEntry).length === 0) {
-      if (!Object.prototype.hasOwnProperty.call(entry, 'name')) defineOwn(entry, 'name', providerName)
-      if (!Object.prototype.hasOwnProperty.call(entry, 'requires_openai_auth')) {
-        defineOwn(entry, 'requires_openai_auth', true)
-      }
-      if (!Object.prototype.hasOwnProperty.call(entry, 'wire_api')) {
-        const wire = typeof entry.wire_api === 'string' && entry.wire_api ? entry.wire_api : 'responses'
-        defineOwn(entry, 'wire_api', wire)
-      }
-    }
     const trimmed = input.baseUrl.trim()
-    if (trimmed) defineOwn(entry, 'base_url', trimmed)
-    else delete entry.base_url
+    if (trimmed) {
+      // 仅 baseUrl 非空时创建/切换 model_provider 与条目，避免官方 OpenAI Provider 被路由到空自定义表
+      const providerName = nonEmptyString(parsed.model_provider) ?? 'custom'
+      defineOwn(parsed, 'model_provider', providerName)
+      const providers = isPlainObject(parsed.model_providers)
+        ? parsed.model_providers
+        : (parsed.model_providers = {})
+      const existingEntry = isPlainObject(providers[providerName]) ? providers[providerName] : null
+      const entry = existingEntry ?? (providers[providerName] = {} as Record<string, unknown>)
+      if (!existingEntry || Object.keys(existingEntry).length === 0) {
+        if (!Object.prototype.hasOwnProperty.call(entry, 'name')) defineOwn(entry, 'name', providerName)
+        if (!Object.prototype.hasOwnProperty.call(entry, 'requires_openai_auth')) {
+          defineOwn(entry, 'requires_openai_auth', true)
+        }
+        if (!Object.prototype.hasOwnProperty.call(entry, 'wire_api')) {
+          const wire = typeof entry.wire_api === 'string' && entry.wire_api ? entry.wire_api : 'responses'
+          defineOwn(entry, 'wire_api', wire)
+        }
+      }
+      defineOwn(entry, 'base_url', trimmed)
+    } else {
+      // baseUrl 为空：只删除已有条目的 base_url，不创建/切换 model_provider 或空表
+      const providerName = nonEmptyString(parsed.model_provider)
+      const providers = isPlainObject(parsed.model_providers) ? parsed.model_providers : null
+      const entry =
+        providerName && providers && isPlainObject(providers[providerName])
+          ? providers[providerName]
+          : null
+      if (entry) delete entry.base_url
+    }
   }
+
+  applyCodexBearerAction(parsed, action)
 
   if (input.defaultModel !== undefined) {
     const dm = input.defaultModel.trim()
@@ -1006,8 +1086,47 @@ function buildPiRaw(
 ): Record<string, unknown> {
   const raw = existing ? cloneRecord(existing) : {}
   const existingName = typeof raw.name === 'string' ? raw.name.trim() : ''
+  const selectedMapKey = piMapSelectionKey(raw, id)
   const key = existingName && isSafeProviderKey(existingName) ? existingName : providerKeyFor('pi', id, name)
   defineOwn(raw, 'name', key)
+
+  const providersMap = piProvidersMapOf(raw)
+  if (providersMap) {
+    // providers map 形态：简洁表单写回选中的 map 条目，保持与 ompLaunch/全局写入一致
+    if (!selectedMapKey) return raw
+    const entry = isPlainObject(providersMap[selectedMapKey])
+      ? providersMap[selectedMapKey]
+      : (providersMap[selectedMapKey] = {} as Record<string, unknown>)
+
+    if (input.baseUrl !== undefined) {
+      const trimmed = input.baseUrl.trim()
+      if (trimmed) defineOwn(entry, 'baseUrl', trimmed)
+      else delete entry.baseUrl
+    }
+    if (input.api !== undefined) {
+      const trimmed = input.api.trim()
+      defineOwn(entry, 'api', trimmed || 'openai-completions')
+    }
+
+    const action = apiKeyAction(input)
+    if (action.kind === 'clear') delete entry.apiKey
+    else if (action.kind === 'set') defineOwn(entry, 'apiKey', action.value)
+
+    if (input.models !== undefined) {
+      const existingById = piModelsById(entry.models)
+      const ids = cleanModelIds(input.models).map((mid) =>
+        selectedMapKey && mid.startsWith(`${selectedMapKey}/`)
+          ? mid.slice(selectedMapKey.length + 1)
+          : mid
+      )
+      defineOwn(
+        entry,
+        'models',
+        ids.map((mid) => existingById.get(mid) ?? { id: mid, name: mid })
+      )
+    }
+    return raw
+  }
 
   if (input.baseUrl !== undefined) {
     const trimmed = input.baseUrl.trim()
@@ -1225,6 +1344,7 @@ export function buildProviderConfig(opts: {
           const auth = isPlainObject(raw.auth) ? raw.auth : (raw.auth = {})
           defineOwn(auth, 'OPENAI_API_KEY', action.value)
         }
+        syncCodexBearerToken(raw, action)
       } else if (agent === 'pi') {
         if (action.kind === 'clear') delete raw.apiKey
         else defineOwn(raw, 'apiKey', action.value)

@@ -49,7 +49,7 @@ function rowToProvider(row: ProviderRow): ProviderInfo | null {
   if (!isAgentKind(row.agent)) return null
   const agent = row.agent
   const raw = parseSettingsConfigText(row.settings_config)
-  const fields = extractProviderFields(agent, raw)
+  const fields = extractProviderFields(agent, raw, row.id)
   return {
     id: row.id,
     appType: agent,

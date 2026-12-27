@@ -5,6 +5,7 @@ import { isAgentKind } from '../../shared/defaults'
 import type { AgentKind, ProviderInfo } from '../../shared/types'
 import { buildOpenCodeConfig, openCodeProviderKey, resolveOpenCodeModelRef } from '../sessions/opencodeLaunch'
 import { ompModelRef, ompProviderKey } from '../sessions/ompLaunch'
+import { resolvePiAgentDir } from '../skills/skillScanner'
 import {
   backupFiles,
   cloneValue,
@@ -83,10 +84,40 @@ function findBearerTarget(merged: Record<string, unknown>): Record<string, unkno
 }
 
 /**
+ * 合并 Codex TOML 对象：
+ * - Provider 声明的顶层 TOML 表按完整条目替换（避免 Provider 中已删除的字段残留在全局配置）；
+ * - model_providers 按 provider 名逐条目替换，保留用户其它 provider 与无关表/键；
+ * - 数组与标量整体替换。
+ */
+function mergeCodexObjects(
+  existing: Record<string, unknown>,
+  provider: Record<string, unknown>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(existing)) defineOwn(out, key, cloneValue(value))
+  for (const [key, pval] of Object.entries(provider)) {
+    if (key === 'model_providers' && isPlainObject(pval)) {
+      const existingProviders = isPlainObject(out.model_providers) ? out.model_providers : {}
+      const nextProviders: Record<string, unknown> = {}
+      for (const [name, entry] of Object.entries(existingProviders)) {
+        defineOwn(nextProviders, name, cloneValue(entry))
+      }
+      for (const [name, entry] of Object.entries(pval)) {
+        defineOwn(nextProviders, name, cloneValue(entry))
+      }
+      defineOwn(out, 'model_providers', nextProviders)
+    } else {
+      defineOwn(out, key, cloneValue(pval))
+    }
+  }
+  return out
+}
+
+/**
  * 把 provider 的 TOML 配置合并进现有的 ~/.codex/config.toml（纯函数）：
  * - 使用 smol-toml 解析与序列化，合并结果规范化输出并保证合法、无重复键、以 \n 结尾；
- * - plain object 递归按键合并，数组与标量整体替换；
- * - 现有文件中 provider 未声明的顶层键、表与表内未知键全部保留；
+ * - Provider 声明的顶层表/键整体替换（避免已删除字段残留），未声明的顶层键、表与其它 provider 保留；
+ * - 数组与标量整体替换；
  * - 合并后目标表 model_providers[model_provider] 含 experimental_bearer_token 且
  *   openaiApiKey 非空时更新为 openaiApiKey，bearerUpdated=true；否则 bearerUpdated=false。
  */
@@ -97,7 +128,7 @@ export function mergeCodexConfig(
 ): { toml: string; bearerUpdated: boolean } {
   const existing = parseTomlObject(existingToml, '现有 Codex 配置')
   const provider = parseTomlObject(providerConfig, 'provider Codex 配置')
-  const merged = deepMerge(existing, provider)
+  const merged = mergeCodexObjects(existing, provider)
 
   let bearerUpdated = false
   if (typeof openaiApiKey === 'string' && openaiApiKey.length > 0) {
@@ -218,6 +249,12 @@ export function mergeOpenCodeGlobalConfig(
 ): Record<string, unknown> {
   const config = buildOpenCodeConfig(provider)
   const merged = deepMerge(existing, config ?? {})
+  // Provider 声明的 provider map 条目按完整条目替换，保留其它 provider 与顶层键
+  if (config && isPlainObject(config.provider) && isPlainObject(merged.provider)) {
+    for (const [k, entry] of Object.entries(config.provider)) {
+      defineOwn(merged.provider, k, cloneValue(entry))
+    }
+  }
   const mergedProvider = isPlainObject(merged.provider) ? merged.provider : null
 
   const resolved =
@@ -484,6 +521,8 @@ export interface ApplyGlobalDefaultOptions {
   backupRoot: string
   homeDir: string
   now?: number
+  /** Pi agent 目录解析使用的环境变量（默认 process.env，便于测试注入） */
+  env?: NodeJS.ProcessEnv
 }
 
 interface PlannedOp {
@@ -573,7 +612,7 @@ export function applyGlobalDefault(opts: ApplyGlobalDefaultOptions): {
       backupEntries.push({ name, path: target })
       ops.push({ path: target, content: `${JSON.stringify(next, null, 2)}\n` })
     } else {
-      const agentDir = path.join(home, '.omp', 'agent')
+      const agentDir = resolvePiAgentDir(home, opts.env ?? process.env)
       const modelsFile = path.join(agentDir, 'models.json')
       const configFile = path.join(agentDir, 'config.yml')
       const ref = ompModelRef(provider, opts.defaultModel)

@@ -11,6 +11,7 @@ export interface SetDefaultProviderOptions {
   backupRoot: string
   homeDir: string
   now?: number
+  env?: NodeJS.ProcessEnv
 }
 
 export interface SetDefaultProviderResult {
@@ -39,7 +40,8 @@ export function setDefaultProvider(opts: SetDefaultProviderOptions): SetDefaultP
     defaultModel: provider.defaultModel ?? null,
     backupRoot: opts.backupRoot,
     homeDir: opts.homeDir,
-    now: opts.now
+    now: opts.now,
+    env: opts.env
   })
   if (!applied.ok) {
     return { ok: false, error: applied.error, backupDir: applied.backupDir }

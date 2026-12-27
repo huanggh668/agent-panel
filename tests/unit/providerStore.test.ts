@@ -649,3 +649,81 @@ describe('advanced (masked) config save', () => {
     expect(saved.provider!.hasApiKey).toBe(false)
   })
 })
+
+describe('Pi providers map rows', () => {
+  it('reads and updates the selected map entry while preserving other providers', () => {
+    const db = newDb()
+    const raw: Record<string, unknown> = {
+      name: 'beta',
+      providers: {
+        acme: {
+          baseUrl: 'https://acme.example/v1',
+          apiKey: 'sk-demo-acme',
+          models: [{ id: 'am1', name: 'AM1' }]
+        },
+        beta: {
+          baseUrl: 'https://beta.example/v1',
+          apiKey: 'sk-demo-beta',
+          api: 'anthropic-messages',
+          models: [{ id: 'bm1', name: 'BM1', ctx: 2 }]
+        }
+      },
+      extraTop: 'top'
+    }
+    db.prepare(
+      `INSERT INTO providers (id, agent, name, default_model, settings_config, cost_multiplier, is_default, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('pi-map-1', 'pi', 'beta', null, JSON.stringify(raw), 1, 0, 0, 1, 1)
+
+    const snap = loadProviderSnapshot(db)
+    expect(snap.providers[0]).toMatchObject({
+      baseUrl: 'https://beta.example/v1',
+      hasApiKey: true,
+      api: 'anthropic-messages',
+      defaultModel: 'beta/bm1'
+    })
+
+    const updated = saveProvider(db, {
+      id: 'pi-map-1',
+      agent: 'pi',
+      name: 'beta',
+      baseUrl: 'https://beta-new.example/v1',
+      apiKey: 'sk-demo-new',
+      models: ['beta/bm1', 'beta/bm2']
+    })
+    expect(updated.ok).toBe(true)
+    expect(updated.provider).toMatchObject({
+      baseUrl: 'https://beta-new.example/v1',
+      hasApiKey: true,
+      api: 'anthropic-messages'
+    })
+
+    const savedRaw = getProviderRaw(db, 'pi-map-1')!
+    const savedCfg = savedRaw.settingsConfig
+    expect(savedCfg.extraTop).toBe('top')
+    const providers = savedCfg.providers as Record<string, Record<string, unknown>>
+    expect(providers.acme).toEqual((raw.providers as Record<string, unknown>).acme)
+    expect(providers.beta).toMatchObject({
+      baseUrl: 'https://beta-new.example/v1',
+      apiKey: 'sk-demo-new',
+      api: 'anthropic-messages'
+    })
+    expect(providers.beta.models).toEqual([
+      { id: 'bm1', name: 'BM1', ctx: 2 },
+      { id: 'bm2', name: 'bm2' }
+    ])
+
+    const cleared = saveProvider(db, {
+      id: 'pi-map-1',
+      agent: 'pi',
+      name: 'beta',
+      apiKey: null
+    })
+    expect(cleared.ok).toBe(true)
+    expect(cleared.provider!.hasApiKey).toBe(false)
+    const clearedCfg = getProviderRaw(db, 'pi-map-1')!.settingsConfig
+    const clearedBeta = (clearedCfg.providers as Record<string, Record<string, unknown>>).beta
+    expect(clearedBeta.apiKey).toBeUndefined()
+    expect(clearedBeta.baseUrl).toBe('https://beta-new.example/v1')
+  })
+})

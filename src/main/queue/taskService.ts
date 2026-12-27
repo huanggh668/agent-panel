@@ -102,6 +102,7 @@ export interface TaskServiceDeps {
   now?: () => number
   commandResolver?: (agent: AgentKind) => string
   homeDir?: string
+  env?: NodeJS.ProcessEnv
 }
 
 export class TaskService {
@@ -211,7 +212,8 @@ export class TaskService {
         providerId: result.provider.id,
         backupRoot: this.deps.backupRoot,
         homeDir: this.homeDir(),
-        now: this.clock()
+        now: this.clock(),
+        env: this.deps.env
       })
       if (!applied.ok) {
         restoreProviderRowState(this.deps.db, beforeState)
@@ -247,7 +249,8 @@ export class TaskService {
       providerId,
       backupRoot: this.deps.backupRoot,
       homeDir: this.homeDir(),
-      now: this.clock()
+      now: this.clock(),
+      env: this.deps.env
     })
     if (!result.ok) return result
     this.snapshot = loadProviderSnapshot(this.deps.db, this.clock())

@@ -193,6 +193,10 @@ requires_openai_auth = true
 base_url = "https://two.example/v1"
 `
 
+const PROVIDER_CODEX_CONFIG_BEARER = `${PROVIDER_CODEX_CONFIG}
+experimental_bearer_token = "sk-provider"
+`
+
 const PROVIDER_CODEX_CONFIG_3 = `model = "m3"
 model_provider = "custom"
 
@@ -359,9 +363,9 @@ describe('applyGlobalDefault - Claude', () => {
 // ---------------------------------------------------------------------------
 
 describe('mergeCodexConfig / reconcileCodexCatalog (纯函数)', () => {
-  it('合并顶层与表、注入 bearer、保留未知内容，并幂等', () => {
+  it('合并顶层与表、注入 bearer、整体替换 provider 表，并幂等', () => {
     const input = `\uFEFF${CODEX_EXISTING.replace(/\n/g, '\r\n')}`
-    const provider = PROVIDER_CODEX_CONFIG.replace(/\n/g, '\r\n')
+    const provider = PROVIDER_CODEX_CONFIG_BEARER.replace(/\n/g, '\r\n')
     const r = mergeCodexConfig(input, provider, 'sk-new')
     expect(r.bearerUpdated).toBe(true)
     expect(r.toml.startsWith('\uFEFF')).toBe(false)
@@ -384,8 +388,7 @@ describe('mergeCodexConfig / reconcileCodexCatalog (纯函数)', () => {
         wire_api: 'responses',
         requires_openai_auth: true,
         base_url: 'https://two.example/v1',
-        experimental_bearer_token: 'sk-new',
-        extra_user_key: 'keep-me'
+        experimental_bearer_token: 'sk-new'
       }
     })
     expect(t.approval_policy).toBe('never')
@@ -408,7 +411,7 @@ describe('mergeCodexConfig / reconcileCodexCatalog (纯函数)', () => {
     expect(countMatches(r.toml, /^experimental_bearer_token\s*=/gm)).toBe(1)
     expect(countMatches(r.toml, /^model = "m2"$/gm)).toBe(1)
 
-    const again = mergeCodexConfig(r.toml, PROVIDER_CODEX_CONFIG, 'sk-new')
+    const again = mergeCodexConfig(r.toml, PROVIDER_CODEX_CONFIG_BEARER, 'sk-new')
     expect(again.bearerUpdated).toBe(true)
     expect(plainToml(again.toml)).toEqual(t)
     expect(again.toml).toBe(r.toml)
@@ -432,12 +435,18 @@ describe('mergeCodexConfig / reconcileCodexCatalog (纯函数)', () => {
     expect(t.mcp_servers).toEqual({ x: { command: 'x' } })
   })
 
-  it('无 apiKey 时保留原 bearer，空 provider 保留现有内容', () => {
+  it('无 apiKey 时 provider 表整体替换（旧 bearer/未知键移除），空 provider 保留现有内容', () => {
     const r = mergeCodexConfig(CODEX_EXISTING, PROVIDER_CODEX_CONFIG)
     expect(r.bearerUpdated).toBe(false)
     const t = plainToml(r.toml)
-    expect(asObj(asObj(t.model_providers).custom).experimental_bearer_token).toBe('sk-old')
-    expect(asObj(asObj(t.model_providers).custom).extra_user_key).toBe('keep-me')
+    expect(asObj(asObj(t.model_providers).custom).experimental_bearer_token).toBeUndefined()
+    expect(asObj(asObj(t.model_providers).custom).extra_user_key).toBeUndefined()
+    expect(asObj(t.model_providers).custom).toEqual({
+      name: 'New',
+      wire_api: 'responses',
+      requires_openai_auth: true,
+      base_url: 'https://two.example/v1'
+    })
 
     const existing = `\uFEFF${CODEX_EXISTING.replace(/\n/g, '\r\n')}`
     const empty = mergeCodexConfig(existing, '')
@@ -449,7 +458,7 @@ describe('mergeCodexConfig / reconcileCodexCatalog (纯函数)', () => {
     expect(asObj(asObj(plainToml(withKey.toml).model_providers).custom).experimental_bearer_token).toBe('sk-z')
   })
 
-  it('空输入、无 model_provider 表、表内未知键合并与特殊字符值', () => {
+  it('空输入、无 model_provider 表、provider 表整体替换与特殊字符值', () => {
     expect(mergeCodexConfig('', '')).toEqual({ toml: '', bearerUpdated: false })
     expect(mergeCodexConfig('  \n\t\r\n', '')).toEqual({ toml: '', bearerUpdated: false })
     expect(mergeCodexConfig('', 'model = "m2"\n')).toEqual({ toml: 'model = "m2"\n', bearerUpdated: false })
@@ -478,13 +487,22 @@ name = "New"
 base_url = "https://new.example"
 `
     const merged = mergeCodexConfig(existing, provider, 'sk-injected')
-    expect(merged.bearerUpdated).toBe(true)
+    expect(merged.bearerUpdated).toBe(false)
     expect(plainToml(merged.toml).model_providers).toEqual({
       custom: {
         name: 'New',
+        base_url: 'https://new.example'
+      }
+    })
+
+    const providerWithBearer = `${provider}experimental_bearer_token = "sk-provider"\n`
+    const mergedBearer = mergeCodexConfig(existing, providerWithBearer, 'sk-injected')
+    expect(mergedBearer.bearerUpdated).toBe(true)
+    expect(plainToml(mergedBearer.toml).model_providers).toEqual({
+      custom: {
+        name: 'New',
         base_url: 'https://new.example',
-        experimental_bearer_token: 'sk-injected',
-        custom_flag: true
+        experimental_bearer_token: 'sk-injected'
       }
     })
 
@@ -562,7 +580,7 @@ describe('applyGlobalDefault - Codex', () => {
 
     const provider = makeProvider('codex', {
       auth: { OPENAI_API_KEY: 'sk-new' },
-      config: PROVIDER_CODEX_CONFIG,
+      config: PROVIDER_CODEX_CONFIG_BEARER,
       modelCatalog: X2_CATALOG
     })
     const r = applyGlobalDefault({
@@ -597,8 +615,7 @@ describe('applyGlobalDefault - Codex', () => {
       wire_api: 'responses',
       requires_openai_auth: true,
       base_url: 'https://two.example/v1',
-      experimental_bearer_token: 'sk-new',
-      extra_user_key: 'keep-me'
+      experimental_bearer_token: 'sk-new'
     })
     expect(t.approval_policy).toBe('never')
     expect(t.sandbox_mode).toBe('workspace-write')
@@ -628,7 +645,7 @@ describe('applyGlobalDefault - Codex', () => {
       agent: 'codex',
       provider: makeProvider('codex', {
         auth: { OPENAI_API_KEY: 'sk-new' },
-        config: PROVIDER_CODEX_CONFIG,
+        config: PROVIDER_CODEX_CONFIG_BEARER,
         modelCatalog: X2_CATALOG
       }),
       defaultModel: null,
@@ -639,6 +656,36 @@ describe('applyGlobalDefault - Codex', () => {
     expect(r.ok).toBe(true)
     expect(fs.readFileSync(codexAuth, 'utf8')).toBe(existingAuth)
     expect(fs.readFileSync(path.join(backupRoot, 'config-6', 'codex-auth.json'), 'utf8')).toBe(existingAuth)
+  })
+
+  it('provider 移除 base_url / bearer 后全局 TOML 不再残留旧字段', () => {
+    const { home, backupRoot } = tmpRoot()
+    const codexConfig = path.join(home, '.codex', 'config.toml')
+    writeText(codexConfig, CODEX_EXISTING)
+    const r = applyGlobalDefault({
+      agent: 'codex',
+      provider: makeProvider('codex', {
+        auth: { OPENAI_API_KEY: 'sk-new' },
+        config: `model = "m2"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Clean"
+`
+      }),
+      defaultModel: null,
+      backupRoot,
+      homeDir: home,
+      now: 12
+    })
+    expect(r.ok).toBe(true)
+    const t = plainToml(fs.readFileSync(codexConfig, 'utf8'))
+    expect(asObj(t.model_providers).custom).toEqual({ name: 'Clean' })
+    const toml = fs.readFileSync(codexConfig, 'utf8')
+    expect(toml).not.toContain('sk-old')
+    expect(toml).not.toContain('extra_user_key')
+    expect(countMatches(toml, /^base_url\s*=/gm)).toBe(0)
+    expect(readJsonFile(path.join(home, '.codex', 'auth.json'))).toEqual({ OPENAI_API_KEY: 'sk-new' })
   })
 
   it('非 bearer 场景合并已有 auth.json（支持 BOM）：保留 tokens/last_refresh，更新 OPENAI_API_KEY', () => {
@@ -1102,6 +1149,54 @@ describe('mergeOpenCodeGlobalConfig / applyGlobalDefault - OpenCode', () => {
     expect(out.model).toBe('acme/oc-m1')
   })
 
+  it('provider 清理 apiKey/baseURL 后写回全局文件不残留旧字段，其它 provider 保持', () => {
+    const { home, backupRoot } = tmpRoot()
+    const file = path.join(home, '.config', 'opencode', 'opencode.json')
+    writeText(file, JSON.stringify({
+      theme: 'demo',
+      provider: {
+        acme: {
+          npm: '@ai-sdk/openai-compatible',
+          options: { baseURL: 'https://old.example/v1', apiKey: 'sk-old-oc', timeout: 1000 },
+          models: { old: { name: 'Old' } },
+          extra: 'stale'
+        },
+        other: { options: { baseURL: 'https://other.example/v1' } }
+      }
+    }, null, 2))
+    const cleared = makeProvider('opencode', {
+      config: JSON.stringify({
+        provider: {
+          acme: {
+            options: { baseURL: 'https://new.example/v1' },
+            models: { 'oc-m1': { name: 'oc-m1' } }
+          }
+        }
+      })
+    })
+    const r = applyGlobalDefault({
+      agent: 'opencode',
+      provider: cleared,
+      defaultModel: 'acme/oc-m1',
+      backupRoot,
+      homeDir: home,
+      now: 26
+    })
+    expect(r.ok).toBe(true)
+    const out = readJsonFile(file)
+    expect(out.theme).toBe('demo')
+    expect(asObj(out.provider).other).toEqual({ options: { baseURL: 'https://other.example/v1' } })
+    expect(asObj(out.provider).acme).toEqual({
+      options: { baseURL: 'https://new.example/v1' },
+      models: { 'oc-m1': { name: 'oc-m1' } }
+    })
+    const text = fs.readFileSync(file, 'utf8')
+    expect(text).not.toContain('sk-old-oc')
+    expect(text).not.toContain('apiKey')
+    expect(text).not.toContain('"extra"')
+    expect(text).not.toContain('"timeout"')
+  })
+
   it('已有 opencode.jsonc 时写 jsonc，支持注释与尾随逗号并保持 json 不变', () => {
     const { home, backupRoot } = tmpRoot()
     const dir = path.join(home, '.config', 'opencode')
@@ -1333,7 +1428,8 @@ modelRoles:\r
       defaultModel: provider.defaultModel ?? null,
       backupRoot,
       homeDir: home,
-      now: 31
+      now: 31,
+      env: {}
     })
     expect(r.ok).toBe(true)
     expect(r.backupDir).toBe(path.join(backupRoot, 'config-31'))
@@ -1373,7 +1469,8 @@ modelRoles:
       defaultModel: 'pi-m1',
       backupRoot: created.backupRoot,
       homeDir: created.home,
-      now: 32
+      now: 32,
+      env: {}
     })
     expect(ok.ok).toBe(true)
     const modelsFile = path.join(created.home, '.omp', 'agent', 'models.json')
@@ -1390,7 +1487,8 @@ modelRoles:
       defaultModel: null,
       backupRoot: empty.backupRoot,
       homeDir: empty.home,
-      now: 33
+      now: 33,
+      env: {}
     })
     expect(fail.ok).toBe(false)
     expect(fail.error).toContain('请先为该 Provider 设置默认模型或模型列表')
@@ -1411,7 +1509,8 @@ modelRoles:
       defaultModel: provider.defaultModel ?? null,
       backupRoot,
       homeDir: home,
-      now: 34
+      now: 34,
+      env: {}
     })
     expect(fail.ok).toBe(false)
     expect(fail.error).toContain('不是合法 JSON')
@@ -1442,7 +1541,8 @@ modelRoles:
         defaultModel: provider.defaultModel ?? null,
         backupRoot,
         homeDir: home,
-        now: 35
+        now: 35,
+        env: {}
       })
       expect(r.ok).toBe(false)
       expect(r.error).toContain('已恢复原配置')
@@ -1454,6 +1554,29 @@ modelRoles:
     } finally {
       spy.mockRestore()
     }
+  })
+
+  it('遵循注入环境中的 PI_CODING_AGENT_DIR 写入自定义目录而不写 home/.omp', () => {
+    const { root, home, backupRoot } = tmpRoot()
+    const customAgentDir = path.join(root, 'custom-pi-agent')
+    const provider = makePiProviderFromStore({ models: ['pi-m1'], defaultModel: 'pi-m1' })
+    const r = applyGlobalDefault({
+      agent: 'pi',
+      provider,
+      defaultModel: 'pi-m1',
+      backupRoot,
+      homeDir: home,
+      now: 36,
+      env: { PI_CODING_AGENT_DIR: customAgentDir }
+    })
+    expect(r.ok).toBe(true)
+    expect(fs.existsSync(path.join(customAgentDir, 'models.json'))).toBe(true)
+    expect(fs.existsSync(path.join(customAgentDir, 'config.yml'))).toBe(true)
+    expect(asObj(readJsonFile(path.join(customAgentDir, 'models.json')).providers)['my-pi']).toBeTruthy()
+    expect(fs.readFileSync(path.join(customAgentDir, 'config.yml'), 'utf8')).toBe(
+      'modelRoles:\n  default: my-pi/pi-m1\n'
+    )
+    expect(fs.existsSync(path.join(home, '.omp'))).toBe(false)
   })
 })
 
@@ -1634,5 +1757,35 @@ describe('defaultProviderService.setDefaultProvider', () => {
         homeDir: home
       })
     ).toEqual({ ok: false, error: '参数无效' })
+  })
+
+  it('Pi 默认全局配置遵循注入的 PI_CODING_AGENT_DIR', () => {
+    const { root, home, backupRoot } = tmpRoot()
+    const db = openDb(':memory:')
+    const saved = saveProvider(db, {
+      agent: 'pi',
+      name: 'Pi Env',
+      baseUrl: 'https://pi.example/v1',
+      apiKey: 'sk-demo-pi',
+      api: 'openai-completions',
+      defaultModel: 'pm1',
+      models: ['pm1']
+    })
+    expect(saved.ok).toBe(true)
+    const customAgentDir = path.join(root, 'pi-env-agent')
+    const r = setDefaultProvider({
+      db,
+      agent: 'pi',
+      providerId: saved.provider!.id,
+      backupRoot,
+      homeDir: home,
+      now: 9,
+      env: { PI_CODING_AGENT_DIR: customAgentDir }
+    })
+    expect(r.ok).toBe(true)
+    expect(fs.existsSync(path.join(customAgentDir, 'models.json'))).toBe(true)
+    expect(fs.existsSync(path.join(customAgentDir, 'config.yml'))).toBe(true)
+    expect(fs.existsSync(path.join(home, '.omp'))).toBe(false)
+    expect(loadProviderSnapshot(db).defaults.pi).toBe(saved.provider!.id)
   })
 })

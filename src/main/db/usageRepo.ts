@@ -81,27 +81,41 @@ export function addUsageDelta(db: DB, taskId: string, d: UsageDelta, now = Date.
 }
 
 /**
- * Records the total cost of a task and adjusts the daily cost total accordingly.
+ * Records the total cost of a task and rebuilds per-day cost totals from the usage table.
  *
- * Precondition: the task must already have a `usage` row (created by `addUsageDelta`);
- * otherwise the per-task update is a no-op while the daily total still changes.
- *
- * Known limitation: the cost delta is attributed to the day of `now` (the call time).
- * If the cost is lowered on a later day, the historical day's total is not reversed.
+ * Cost is attributed to the day each usage row was last updated (usage.updated_at), so
+ * recomputing historical task costs after price edits adjusts the historical day's total
+ * instead of attributing the delta to the day of the call.
  */
-export function setUsageCost(db: DB, taskId: string, costUsd: number | null, costUnknown: boolean, now = Date.now()): void {
+export function setUsageCost(
+  db: DB,
+  taskId: string,
+  costUsd: number | null,
+  costUnknown: boolean,
+  _now = Date.now()
+): void {
   const tx = db.transaction(() => {
-    const prev = db.prepare<[string], { cost_usd: number | null }>('SELECT cost_usd FROM usage WHERE task_id = ?').get(taskId)
-    const prevCost = prev?.cost_usd ?? 0
-    const nextCost = costUsd ?? 0
     db.prepare<[number | null, number, string]>(
       'UPDATE usage SET cost_usd = ?, cost_unknown = ? WHERE task_id = ?'
     ).run(costUsd, costUnknown ? 1 : 0, taskId)
-    const day = dayKey(now)
-    db.prepare<[string, number, number, number]>(
+    const costRows = db
+      .prepare<[], { cost_usd: number; updated_at: number }>(
+        'SELECT cost_usd, updated_at FROM usage WHERE cost_usd IS NOT NULL'
+      )
+      .all()
+    const totals = new Map<string, number>()
+    for (const row of costRows) {
+      const day = dayKey(row.updated_at)
+      totals.set(day, (totals.get(day) ?? 0) + row.cost_usd)
+    }
+    db.prepare('UPDATE usage_daily SET cost_usd = 0').run()
+    const upsert = db.prepare<[string, number]>(
       `INSERT INTO usage_daily (day, cost_usd) VALUES (?, ?)
-       ON CONFLICT(day) DO UPDATE SET cost_usd = MAX(0, cost_usd - ? + ?)`
-    ).run(day, nextCost, prevCost, nextCost)
+       ON CONFLICT(day) DO UPDATE SET cost_usd = excluded.cost_usd`
+    )
+    for (const [day, total] of totals) {
+      upsert.run(day, Math.max(0, total))
+    }
   })
   tx()
 }

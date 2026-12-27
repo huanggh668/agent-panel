@@ -221,6 +221,71 @@ describe('extractProviderFields', () => {
       npm: null
     })
   })
+
+  it('extracts fields from the selected pi providers map entry', () => {
+    const raw: Record<string, unknown> = {
+      providers: {
+        acme: { baseUrl: 'https://acme.example/v1', apiKey: 'sk-demo-acme', api: 'openai-completions' },
+        beta: { baseUrl: 'https://beta.example/v1', models: [] }
+      }
+    }
+    expect(extractProviderFields('pi', raw, 'beta')).toEqual({
+      baseUrl: 'https://beta.example/v1',
+      hasApiKey: false,
+      api: null,
+      npm: null
+    })
+    // name 命中 map 键时优先于 providerId
+    expect(extractProviderFields('pi', { ...raw, name: 'acme' }, 'beta')).toEqual({
+      baseUrl: 'https://acme.example/v1',
+      hasApiKey: true,
+      api: 'openai-completions',
+      npm: null
+    })
+  })
+
+  it('does not treat plural token limit env vars as claude secrets', () => {
+    const raw: Record<string, unknown> = {
+      env: {
+        ANTHROPIC_BASE_URL: 'https://api.example.com',
+        MAX_THINKING_TOKENS: '1024',
+        CLAUDE_CODE_MAX_OUTPUT_TOKENS: '32000',
+        ANTHROPIC_AUTH_TOKEN: 'test-token-6'
+      }
+    }
+    expect(extractProviderFields('claude', raw)).toEqual({
+      baseUrl: 'https://api.example.com',
+      hasApiKey: true,
+      api: null,
+      npm: null
+    })
+    expect(
+      extractProviderFields('claude', {
+        env: { MAX_THINKING_TOKENS: '1024', CLAUDE_CODE_MAX_OUTPUT_TOKENS: '32000' }
+      }).hasApiKey
+    ).toBe(false)
+
+    const masked = maskSecrets('claude', raw)
+    const maskedEnv = (masked as { env: Record<string, string> }).env
+    expect(maskedEnv.MAX_THINKING_TOKENS).toBe('1024')
+    expect(maskedEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('32000')
+    expect(maskedEnv.ANTHROPIC_AUTH_TOKEN).toBe(MASK)
+    expect(restoreSecrets('claude', masked, raw)).toEqual(raw)
+
+    const cleared = buildProviderConfig({
+      agent: 'claude',
+      id: 'id-1',
+      name: 'Claude',
+      existing: raw,
+      input: { agent: 'claude', name: 'Claude', apiKey: null }
+    })
+    const clearedEnv = cleared.env as Record<string, string>
+    expect(clearedEnv.MAX_THINKING_TOKENS).toBe('1024')
+    expect(clearedEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('32000')
+    expect(clearedEnv.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+    expect(clearedEnv.ANTHROPIC_BASE_URL).toBe('https://api.example.com')
+    expect(extractProviderFields('claude', cleared).hasApiKey).toBe(false)
+  })
 })
 
 describe('inferDefaultModel', () => {
@@ -646,6 +711,31 @@ describe('maskSecrets / restoreSecrets', () => {
     expect(noExisting.config as string).not.toContain(MASK)
     expect(noExisting.config as string).not.toContain('sk-demo-123')
   })
+
+  it('masks singular bearer token but leaves plural max_tokens untouched in codex TOML', () => {
+    const cfg = [
+      'model = "gpt-demo"',
+      '',
+      '[model_providers.custom]',
+      'max_tokens = 4096',
+      'max_output_tokens = 8192',
+      'experimental_bearer_token = "test-secret-token-1"'
+    ].join('\n')
+    const masked = maskSecrets('codex', { config: cfg }) as { config: string }
+    const parsed = parseToml(masked.config)
+    const custom = (parsed.model_providers as Record<string, Record<string, unknown>>).custom
+    expect(custom.max_tokens).toBe(4096)
+    expect(custom.max_output_tokens).toBe(8192)
+    expect(custom.experimental_bearer_token).toBe(MASK)
+    expect(masked.config).not.toContain('test-secret-token-1')
+
+    const restored = restoreSecrets('codex', masked, { config: cfg })
+    const restoredCustom = (
+      parseToml(restored.config as string).model_providers as Record<string, Record<string, unknown>>
+    ).custom
+    expect(restoredCustom.experimental_bearer_token).toBe('test-secret-token-1')
+    expect(restoredCustom.max_tokens).toBe(4096)
+  })
 })
 
 describe('validateProviderInput', () => {
@@ -1035,6 +1125,112 @@ describe('buildProviderConfig', () => {
         (parsedBad.model_providers as Record<string, Record<string, unknown>>).custom.base_url
       ).toBe('https://fresh.example.com/v1')
     })
+
+    it('syncs experimental_bearer_token when apiKey is set or cleared', () => {
+      const existing: Record<string, unknown> = {
+        auth: { OPENAI_API_KEY: 'sk-old-1' },
+        config: [
+          'model = "gpt-demo"',
+          'model_provider = "custom"',
+          '',
+          '[model_providers.custom]',
+          'name = "custom"',
+          'base_url = "https://old.example.com/v1"',
+          'experimental_bearer_token = "test-old-bearer"'
+        ].join('\n')
+      }
+      const updated = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'Codex',
+        existing,
+        input: { agent: 'codex', name: 'Codex', baseUrl: 'https://new.example.com/v1', apiKey: 'sk-new-1' }
+      })
+      expect(updated.auth).toEqual({ OPENAI_API_KEY: 'sk-new-1' })
+      const updatedCustom = (
+        parseToml(updated.config).model_providers as Record<string, Record<string, unknown>>
+      ).custom
+      expect(updatedCustom.base_url).toBe('https://new.example.com/v1')
+      expect(updatedCustom.experimental_bearer_token).toBe('sk-new-1')
+      expect(extractProviderFields('codex', updated).hasApiKey).toBe(true)
+
+      const cleared = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'Codex',
+        existing: updated,
+        input: { agent: 'codex', name: 'Codex', apiKey: null }
+      })
+      expect(cleared.auth ?? {}).toEqual({})
+      const clearedParsed = parseToml(cleared.config)
+      const clearedCustom = (clearedParsed.model_providers as Record<string, Record<string, unknown>>).custom
+      expect(Object.prototype.hasOwnProperty.call(clearedCustom, 'experimental_bearer_token')).toBe(false)
+      expect(clearedCustom.base_url).toBe('https://new.example.com/v1')
+      expect(extractProviderFields('codex', cleared).hasApiKey).toBe(false)
+    })
+
+    it('syncs experimental_bearer_token in advanced config when apiKey is cleared', () => {
+      const raw: Record<string, unknown> = {
+        auth: { OPENAI_API_KEY: 'sk-old-1' },
+        config: [
+          'model = "gpt-demo"',
+          'model_provider = "custom"',
+          '',
+          '[model_providers.custom]',
+          'experimental_bearer_token = "test-secret-token-1"'
+        ].join('\n')
+      }
+      const masked = maskSecrets('codex', raw)
+      const cleared = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'Codex',
+        existing: raw,
+        input: { agent: 'codex', name: 'Codex', useAdvanced: true, advancedConfig: masked, apiKey: null }
+      })
+      expect(cleared.auth ?? {}).toEqual({})
+      const parsed = parseToml(cleared.config)
+      const custom = (parsed.model_providers as Record<string, Record<string, unknown>>).custom
+      expect(Object.prototype.hasOwnProperty.call(custom, 'experimental_bearer_token')).toBe(false)
+      expect(extractProviderFields('codex', cleared).hasApiKey).toBe(false)
+    })
+
+    it('does not inject model_provider or an empty custom table when baseUrl is empty', () => {
+      const fresh = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'Codex',
+        existing: null,
+        input: { agent: 'codex', name: 'Codex', baseUrl: '   ', defaultModel: 'gpt-demo' }
+      })
+      const freshParsed = parseToml(fresh.config)
+      expect(freshParsed.model).toBe('gpt-demo')
+      expect(freshParsed.model_provider).toBeUndefined()
+      expect(freshParsed.model_providers).toBeUndefined()
+
+      const existing: Record<string, unknown> = {
+        config: [
+          'model = "old-model"',
+          'model_provider = "custom"',
+          '',
+          '[model_providers.custom]',
+          'name = "custom"',
+          'base_url = "https://old.example.com/v1"'
+        ].join('\n')
+      }
+      const cleared = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'Codex',
+        existing,
+        input: { agent: 'codex', name: 'Codex', baseUrl: '' }
+      })
+      const parsed = parseToml(cleared.config)
+      const providers = parsed.model_providers as Record<string, Record<string, unknown>>
+      expect(Object.keys(providers)).toEqual(['custom'])
+      expect(Object.prototype.hasOwnProperty.call(providers.custom, 'base_url')).toBe(false)
+      expect(providers.custom.name).toBe('custom')
+    })
   })
 
   describe('pi', () => {
@@ -1128,6 +1324,73 @@ describe('buildProviderConfig', () => {
         { id: 'pi-a', name: 'Pi A', ctx: 1 },
         { id: 'pi-b', name: 'B' },
         { id: 'pi-c', name: 'pi-c' }
+      ])
+    })
+
+    it('updates the selected pi providers map entry and preserves other entries', () => {
+      const existing: Record<string, unknown> = {
+        name: 'beta',
+        providers: {
+          acme: {
+            baseUrl: 'https://acme.example/v1',
+            apiKey: 'sk-demo-acme',
+            models: [{ id: 'am1', name: 'AM1', ctx: 1 }]
+          },
+          beta: {
+            baseUrl: 'https://old-beta.example/v1',
+            apiKey: 'sk-demo-beta',
+            api: 'anthropic-messages',
+            models: [
+              { id: 'bm1', name: 'BM1', ctx: 2 },
+              'bm2'
+            ],
+            extra: 'keep'
+          }
+        },
+        extraTop: 'top'
+      }
+      const updated = buildProviderConfig({
+        agent: 'pi',
+        id: 'row-1',
+        name: 'beta',
+        existing,
+        input: {
+          agent: 'pi',
+          name: 'beta',
+          baseUrl: 'https://new-beta.example/v1',
+          apiKey: 'sk-demo-new',
+          api: '',
+          models: ['beta/bm1', 'bm3']
+        }
+      })
+      expect(updated.name).toBe('beta')
+      expect(updated.extraTop).toBe('top')
+      const providers = updated.providers as Record<string, Record<string, unknown>>
+      expect(providers.acme).toEqual((existing.providers as Record<string, unknown>).acme)
+      expect(providers.beta).toMatchObject({
+        baseUrl: 'https://new-beta.example/v1',
+        apiKey: 'sk-demo-new',
+        api: 'openai-completions',
+        extra: 'keep'
+      })
+      expect(providers.beta.models).toEqual([
+        { id: 'bm1', name: 'BM1', ctx: 2 },
+        { id: 'bm3', name: 'bm3' }
+      ])
+
+      const cleared = buildProviderConfig({
+        agent: 'pi',
+        id: 'row-1',
+        name: 'beta',
+        existing: updated,
+        input: { agent: 'pi', name: 'beta', baseUrl: '', apiKey: null }
+      })
+      const clearedBeta = (cleared.providers as Record<string, Record<string, unknown>>).beta
+      expect(clearedBeta.baseUrl).toBeUndefined()
+      expect(clearedBeta.apiKey).toBeUndefined()
+      expect(clearedBeta.models).toEqual([
+        { id: 'bm1', name: 'BM1', ctx: 2 },
+        { id: 'bm3', name: 'bm3' }
       ])
     })
 
@@ -1635,7 +1898,7 @@ describe('buildProviderConfig', () => {
       expect(
         (parsed.model_providers as Record<string, Record<string, unknown>>).custom
           .experimental_bearer_token
-      ).toBe('test-secret-token-1')
+      ).toBe('sk-new-2')
 
       const piExisting: Record<string, unknown> = {
         name: 'pi-key',
