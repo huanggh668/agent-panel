@@ -874,6 +874,98 @@ table.matrix tbody tr:hover { background: var(--bg-hover); }
 .todo { font-size: 12px; padding: 3px 0; color: var(--text); }
 .form-error { color: var(--danger-text); font-size: 12px; margin-top: 8px; }
 
+/* ---------- 模型配置（Provider 管理 / 价格编辑） ---------- */
+.section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 14px 0 6px;
+}
+.section-title-row .section-title { margin: 0; }
+
+.provider-note { margin-bottom: 4px; line-height: 1.5; }
+.provider-msg { margin: 6px 0 4px; font-size: 12px; word-break: break-all; }
+.provider-group { margin-bottom: 4px; }
+
+.provider-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.provider-actions .btn { padding: 4px 9px; }
+
+.provider-editor { width: 640px; }
+.provider-check { font-size: 12px; color: var(--text-dim); }
+.provider-models-preview { line-height: 1.5; word-break: break-all; }
+.provider-advanced {
+  margin: 10px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel-2);
+}
+.provider-advanced summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-bright);
+  user-select: none;
+}
+.provider-advanced-note { margin: 8px 0; line-height: 1.6; }
+textarea.code-area {
+  width: 100%;
+  min-height: 180px;
+  resize: vertical;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+.provider-editor-actions { justify-content: flex-end; margin-top: 14px; }
+
+.pricing-section { margin-top: 4px; }
+.pricing-toolbar { margin-bottom: 8px; }
+.price-msg { margin: 0 0 6px; font-size: 12px; word-break: break-all; }
+.price-hint { margin-bottom: 6px; }
+.price-list { display: flex; flex-direction: column; gap: 6px; }
+.price-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel-2);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.price-row:hover { border-color: var(--border-strong); background: var(--bg-elevated); }
+.price-row-main { flex: 1 1 220px; min-width: 0; }
+.price-row-main b { color: var(--text-bright); word-break: break-all; }
+.price-form {
+  margin: 0 0 8px;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-panel-2);
+}
+.price-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+.price-form .field { margin-bottom: 8px; min-width: 0; }
+.price-form .input { width: 100%; min-width: 0; }
+.price-form-actions { justify-content: flex-end; }
+@media (max-width: 520px) {
+  .price-form-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* ---------- 主题切换面板 ---------- */
 .theme-picker { position: relative; display: inline-flex; align-items: center; flex: 0 0 auto; }
 .theme-btn { color: var(--accent); font-size: 14px; }

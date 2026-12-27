@@ -149,15 +149,20 @@ export function NewTaskDialog({
   }, [busy, onClose])
 
   const selected = list.find((p) => p.id === providerId)
+  const modelCandidates = Array.from(
+    new Set([...(selected?.defaultModel ? [selected.defaultModel] : []), ...(selected?.models ?? [])])
+  )
   const promptCount = (batch ? prompt.split('\n') : [prompt]).map((s) => s.trim()).filter(Boolean).length
 
   const submit = async (): Promise<void> => {
     const prompts = (batch ? prompt.split('\n') : [prompt]).map((s) => s.trim()).filter(Boolean)
     if (!workdir.trim()) return setError('请填写工作目录')
     if (allowsNoProvider) {
-      if (providerId && !list.some((p) => p.id === providerId)) return setError('请选择 Provider')
+      if (providerId && !list.some((p) => p.id === providerId)) {
+        return setError('请选择 Provider（可到 设置 → 模型配置 中添加）')
+      }
     } else if (!providerId || !list.some((p) => p.id === providerId)) {
-      return setError('请选择 Provider')
+      return setError('请选择 Provider（可到 设置 → 模型配置 中添加）')
     }
     if (prompts.length === 0) return setError('请填写 prompt')
     if (prompts.length > 100) return setError('一次最多创建 100 条任务')
@@ -338,12 +343,12 @@ export function NewTaskDialog({
                 }
               }}
             >
-              {refreshing ? '刷新中…' : '刷新配置'}
+              {refreshing ? '刷新中…' : '刷新'}
             </button>
           </div>
         </div>
         <div className="field">
-          <label>Provider（来自 cc-switch）</label>
+          <label>Provider（面板模型配置）</label>
           <select
             className="input"
             value={providerId}
@@ -356,7 +361,7 @@ export function NewTaskDialog({
             {allowsNoProvider ? (
               <option value="">（使用本机默认配置）</option>
             ) : (
-              list.length === 0 && <option value="">（无可用 provider）</option>
+              list.length === 0 && <option value="">（无可用 provider，请到 设置 → 模型配置 添加）</option>
             )}
             {list.map((p) => (
               <option key={p.id} value={p.id}>
@@ -367,7 +372,7 @@ export function NewTaskDialog({
           </select>
         </div>
         <div className="field">
-          <label>模型（可留空用 provider 默认）</label>
+          <label>模型（可留空用 Provider 默认）</label>
           <input
             className="input"
             list="model-options"
@@ -377,11 +382,13 @@ export function NewTaskDialog({
               setError(null)
             }}
             placeholder={
-              selected?.models[0] ?? (allowsNoProvider ? '留空使用默认模型' : '')
+              selected?.defaultModel ??
+              selected?.models[0] ??
+              (allowsNoProvider ? '留空使用默认模型' : '')
             }
           />
           <datalist id="model-options">
-            {(selected?.models ?? []).map((m) => (
+            {modelCandidates.map((m) => (
               <option key={m} value={m} />
             ))}
           </datalist>

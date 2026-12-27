@@ -7,10 +7,13 @@ import type {
   AlertType,
   AppInfo,
   AppSettings,
+  ProviderInfo,
   ProviderSnapshot,
   VersionInfo
 } from '../../../shared/types'
 import { formatIpcError, isImeComposing, isValidWebhookUrl, parseClampedInt } from '../utils'
+import { ProviderEditor } from './ProviderEditor'
+import { PricingSection } from './PricingSection'
 
 const ALERT_TYPES: { key: AlertType; label: string }[] = [
   { key: 'interrupted', label: '异常中断（强）' },
@@ -61,6 +64,19 @@ function parseWebhookType(value: string): AppSettings['webhook']['type'] {
   return value === 'dingtalk' || value === 'feishu' || value === 'wecom' ? value : null
 }
 
+function defaultConfirmText(agent: AgentKind, name: string): string {
+  switch (agent) {
+    case 'claude':
+      return `确定将 Claude 的默认配置设为「${name}」？\n将写入全局 ~/.claude/settings.json（先备份，保留未知键与既有 hooks）。`
+    case 'codex':
+      return `确定将 Codex 的默认配置设为「${name}」？\n将写入全局 ~/.codex 配置（config.toml / auth.json / 模型目录），先备份并保留其它配置。`
+    case 'opencode':
+      return `确定将 OpenCode 的默认配置设为「${name}」？\n将写入全局 ~/.config/opencode/opencode.json（已有 .jsonc 则写该文件），先备份并保留其它配置。`
+    case 'pi':
+      return `确定将 Pi 的默认配置设为「${name}」？\n将写入全局 ~/.omp/agent/models.json 与 config.yml 的 modelRoles.default，先备份并保留其它配置。`
+  }
+}
+
 export const SettingsDialog = memo(function SettingsDialog({
   settings,
   providers,
@@ -93,7 +109,8 @@ export const SettingsDialog = memo(function SettingsDialog({
   const [upgradeError, setUpgradeError] = useState<string | null>(null)
   const [modelMsg, setModelMsg] = useState<Feedback | null>(null)
   const [defaultBusy, setDefaultBusy] = useState<string | null>(null)
-  const [refreshingProviders, setRefreshingProviders] = useState(false)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [editor, setEditor] = useState<{ agent: AgentKind; provider: ProviderInfo | null } | null>(null)
   const [checking, setChecking] = useState(false)
   const [versionMsg, setVersionMsg] = useState<Feedback | null>(null)
   const [revealError, setRevealError] = useState<string | null>(null)
@@ -109,7 +126,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   const providerList = providers?.providers ?? []
   const draftPalette = getTheme(draft.theme)
   const busyBlockClose =
-    saving || upgrading !== null || defaultBusy !== null || refreshingProviders || checking || testingWebhook
+    saving || upgrading !== null || defaultBusy !== null || deletingId !== null || checking || testingWebhook
 
   useEffect(() => {
     mountedRef.current = true
@@ -153,6 +170,7 @@ export const SettingsDialog = memo(function SettingsDialog({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented) return
       if (e.key !== 'Escape') return
       if (isImeComposing({ isComposing: e.isComposing, keyCode: e.keyCode })) return
       if (busyBlockClose) return
@@ -283,15 +301,10 @@ export const SettingsDialog = memo(function SettingsDialog({
   }
 
   const setDefault = async (agent: AgentKind, providerId: string): Promise<void> => {
-    if (defaultBusy !== null || providers?.fromCache) return
-    if (!AGENT_META[agent].supportsDefaultSwitch) return
+    if (defaultBusy !== null || deletingId !== null) return
     const provider = providerList.find((p) => p.id === providerId && p.appType === agent)
     const name = provider?.name ?? providerId
-    const confirmText =
-      agent === 'claude'
-        ? `确定将 Claude 的默认配置设为「${name}」？\n将修改 cc-switch 与全局 ~/.claude/settings.json，原配置会自动备份。`
-        : `确定将 Codex 的默认配置设为「${name}」？\n将修改 cc-switch 与全局 ~/.codex 配置（config.toml / auth.json / 模型目录），原配置会自动备份。`
-    if (!window.confirm(confirmText)) return
+    if (!window.confirm(defaultConfirmText(agent, name))) return
     setModelMsg(null)
     setDefaultBusy(`${agent}:${providerId}`)
     try {
@@ -301,27 +314,33 @@ export const SettingsDialog = memo(function SettingsDialog({
         r.ok
           ? {
               ok: true,
-              text: r.backupDir ? `已设为默认（原配置已备份至 ${r.backupDir}）` : '已设为默认（原配置已备份）'
+              text: r.backupDir ? `已设为默认（原配置已备份至 ${r.backupDir}）` : '已设为默认'
             }
-          : { ok: false, text: `失败：${r.error ?? '未知错误'}` }
+          : { ok: false, text: r.error ?? '设为默认失败' }
       )
     } catch (e) {
-      if (mountedRef.current) setModelMsg({ ok: false, text: `失败：${formatIpcError(e)}` })
+      if (mountedRef.current) setModelMsg({ ok: false, text: formatIpcError(e) })
     } finally {
       if (mountedRef.current) setDefaultBusy(null)
     }
   }
 
-  const refreshProviders = async (): Promise<void> => {
-    if (refreshingProviders) return
+  const removeProvider = async (agent: AgentKind, p: ProviderInfo): Promise<void> => {
+    if (deletingId !== null || defaultBusy !== null) return
+    let confirmText = `确定删除 ${AGENT_META[agent].shortLabel} 的 Provider「${p.name}」？`
+    if (p.isCurrent) confirmText += '\n该 Provider 是当前默认；删除后不会自动修改全局配置文件。'
+    if (!window.confirm(confirmText)) return
     setModelMsg(null)
-    setRefreshingProviders(true)
+    setDeletingId(p.id)
     try {
-      await window.panel.refreshProviders()
+      const r = await window.panel.deleteProvider(p.id)
+      if (!mountedRef.current) return
+      if (r.ok) setModelMsg({ ok: true, text: '已删除' })
+      else setModelMsg({ ok: false, text: r.error ?? '删除失败' })
     } catch (e) {
-      if (mountedRef.current) setModelMsg({ ok: false, text: `刷新失败：${formatIpcError(e)}` })
+      if (mountedRef.current) setModelMsg({ ok: false, text: formatIpcError(e) })
     } finally {
-      if (mountedRef.current) setRefreshingProviders(false)
+      if (mountedRef.current) setDeletingId(null)
     }
   }
 
@@ -548,67 +567,87 @@ export const SettingsDialog = memo(function SettingsDialog({
 
         {tab === 'models' && (
           <div>
-            <div className="row" style={{ marginBottom: 8 }}>
-              <span className="dim">
-                {providers
-                  ? providers.fromCache
-                    ? '来自缓存（cc-switch 暂不可用）'
-                    : `实时读取自 cc-switch${providers.fetchedAt ? ' · ' + new Date(providers.fetchedAt).toLocaleTimeString() : ''}`
-                  : '尚未读取 Provider 信息'}
-              </span>
-              <button
-                className="btn"
-                style={{ marginLeft: 'auto' }}
-                disabled={refreshingProviders}
-                onClick={() => void refreshProviders()}
-              >
-                {refreshingProviders ? '刷新中…' : '刷新'}
-              </button>
+            <div className="dim provider-note">
+              模型配置保存在面板数据库中；设为默认会同时写入对应 Agent 的全局配置（写前自动备份，保留其它配置）。
             </div>
+            {modelMsg && (
+              <div
+                className="provider-msg"
+                style={{ color: modelMsg.ok ? 'var(--success)' : 'var(--danger-text)' }}
+                role={modelMsg.ok ? undefined : 'alert'}
+              >
+                {modelMsg.text}
+              </div>
+            )}
             {AGENT_KINDS.map((agent) => {
               const list = providerList.filter((p) => p.appType === agent)
               const meta = AGENT_META[agent]
-              const unsupportedTitle = '该 Agent 暂不支持在面板中设为默认，请在 cc-switch 中切换'
               return (
-                <div key={agent}>
-                  <div className="section-title">{meta.shortLabel}</div>
+                <div key={agent} className="provider-group">
+                  <div className="section-title-row">
+                    <span className="section-title">{meta.shortLabel}</span>
+                    <button
+                      className="btn"
+                      onClick={() => setEditor({ agent, provider: null })}
+                    >
+                      新增
+                    </button>
+                  </div>
                   {list.length === 0 && <div className="dim">（无可用 provider）</div>}
                   {list.map((p) => {
                     const busyKey = `${agent}:${p.id}`
+                    const actionsDisabled = deletingId !== null || defaultBusy !== null
                     return (
                       <div key={p.id} className="provider-row">
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div>
                             <b>{p.name}</b> {p.isCurrent && <span className="chip">当前默认</span>}
                           </div>
-                          <div className="dim">
-                            倍率 {p.costMultiplier} · 模型 {p.models.join(', ') || '—'}
+                          <div className="dim" title={p.baseUrl ? `Base URL: ${p.baseUrl}` : undefined}>
+                            模型 {p.models.join(', ') || '—'} · 倍率 {p.costMultiplier}
                           </div>
                         </div>
-                        <button
-                          className="btn"
-                          disabled={
-                            !meta.supportsDefaultSwitch || p.isCurrent || defaultBusy !== null || !!providers?.fromCache
-                          }
-                          title={
-                            !meta.supportsDefaultSwitch
-                              ? unsupportedTitle
-                              : providers?.fromCache
-                                ? '配置来自缓存，请先刷新恢复连接'
-                                : undefined
-                          }
-                          onClick={() => void setDefault(agent, p.id)}
-                        >
-                          {defaultBusy === busyKey ? '处理中…' : '设为默认'}
-                        </button>
+                        <div className="provider-actions">
+                          <button
+                            className="btn"
+                            disabled={p.isCurrent || actionsDisabled}
+                            onClick={() => void setDefault(agent, p.id)}
+                          >
+                            {defaultBusy === busyKey ? '处理中…' : '设为默认'}
+                          </button>
+                          <button
+                            className="btn"
+                            disabled={actionsDisabled}
+                            onClick={() => setEditor({ agent, provider: p })}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            className="btn danger"
+                            disabled={actionsDisabled}
+                            onClick={() => void removeProvider(agent, p)}
+                          >
+                            {deletingId === p.id ? '删除中…' : '删除'}
+                          </button>
+                        </div>
                       </div>
                     )
                   })}
                 </div>
               )
             })}
-            {modelMsg && (
-              <div style={{ marginTop: 6, color: modelMsg.ok ? 'var(--success)' : 'var(--danger-text)' }}>{modelMsg.text}</div>
+            <PricingSection />
+            {editor && (
+              <ProviderEditor
+                key={editor.provider?.id ?? 'new-' + editor.agent}
+                agent={editor.agent}
+                provider={editor.provider}
+                onClose={() => setEditor(null)}
+                onSaved={() => {
+                  setEditor(null)
+                  setModelMsg({ ok: true, text: '已保存' })
+                }}
+              />
             )}
           </div>
         )}
@@ -729,8 +768,8 @@ export const SettingsDialog = memo(function SettingsDialog({
               <span>每个会话独立 CODEX_HOME + notify</span>
             </div>
             <div className="kv">
-              <span>cc-switch</span>
-              <span>{providers ? (providers.fromCache ? '缓存快照' : '已连接') : '—'}</span>
+              <span>模型配置</span>
+              <span>面板内管理（{providerList.length} 个 Provider）</span>
             </div>
             <div className="kv">
               <span>Node.js</span>
