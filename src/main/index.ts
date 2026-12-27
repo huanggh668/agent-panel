@@ -12,6 +12,7 @@ import { VersionManager } from './version/versionManager'
 import { ALERT_TITLES } from './alerts/alertService'
 import { sendWebhook, type WebhookMessage } from './alerts/webhook'
 import { ensureGlobalClaudeHooks } from './sessions/hooksSettings'
+import { ensureCcSwitchMigrated } from './config/ccSwitchImport'
 import { isNodeAvailable, registerIpc } from './ipc'
 import { createTray } from './tray'
 import type { PanelEvent } from '../shared/ipc'
@@ -63,13 +64,18 @@ if (!gotLock) {
       const dbFile = path.join(appData, 'panel.db')
       const db = openDb(dbFile)
       const homeDir = os.homedir()
+      // 首次启动一次性只读导入旧 cc-switch Provider/默认/价格；之后不再访问
+      try {
+        const migrated = ensureCcSwitchMigrated(db, path.join(homeDir, '.cc-switch'), Date.now())
+        if (migrated.error) console.warn('[config] 旧配置导入未完成，已跳过本次导入')
+      } catch {
+        console.warn('[config] 旧配置导入失败，已跳过本次导入')
+      }
       const resourcesDir = app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'resources')
       const paths = {
         appData,
         dbFile,
         hookReporterPath: path.join(resourcesDir, 'hook-reporter.cjs'),
-        pricingFallbackPath: path.join(resourcesDir, 'pricing-fallback.json'),
-        ccSwitchDir: path.join(homeDir, '.cc-switch'),
         homeDir
       }
 
@@ -105,9 +111,8 @@ if (!gotLock) {
       taskService = new TaskService({
         db,
         appData,
+        backupRoot: path.join(appData, 'backups'),
         hookReporterPath: paths.hookReporterPath,
-        pricingFallbackPath: paths.pricingFallbackPath,
-        ccSwitchDir: paths.ccSwitchDir,
         homeDir: paths.homeDir,
         hookUrl: hookServer.url,
         hookToken: hookServer.token,

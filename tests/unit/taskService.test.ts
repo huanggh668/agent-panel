@@ -1,13 +1,12 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import Database from 'better-sqlite3'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TaskService } from '../../src/main/queue/taskService'
 import type { PtyLike, PtySpawner } from '../../src/main/sessions/sessionManager'
-import { openDb } from '../../src/main/db/db'
+import { openDb, type DB } from '../../src/main/db/db'
 import { createTask, getTask, listEvents, updateTask } from '../../src/main/db/taskRepo'
-import { getUsage } from '../../src/main/db/usageRepo'
+import { addUsageDelta, getUsage } from '../../src/main/db/usageRepo'
 import { listAlerts } from '../../src/main/db/alertRepo'
 import { saveAppSettings } from '../../src/main/db/settingsRepo'
 import { DEFAULT_SETTINGS } from '../../src/shared/defaults'
@@ -27,7 +26,7 @@ afterEach(() => {
 interface SpawnRec {
   file: string
   args: string[]
-  opts: any
+  opts: { cwd: string; env: Record<string, string>; cols: number; rows: number }
   writes: string[]
   killed: boolean
   emitExit: (c: number | null) => void
@@ -43,41 +42,41 @@ interface MakeSvcOptions {
   syncExitOnKill?: boolean
   /** pty.onExit 注册回调后抛错，模拟 spawn 成功但 SessionManager.start 回调注册阶段失败 */
   failOnExitRegister?: (attempt: number) => boolean
-  ccSwitchDir?: string
+  /** 构造 TaskService 之前向面板数据库写入夹具 */
+  seed?: (db: DB) => void
   homeDir?: string
   now?: () => number
 }
 
-interface CcProviderRow {
+interface SeedProviderRow {
   id: string
-  appType: string
+  appType: 'claude' | 'codex' | 'opencode' | 'pi'
   name: string
-  config: unknown
+  config: Record<string, unknown>
+  defaultModel?: string | null
+  isDefault?: boolean
+  costMultiplier?: number
 }
 
-function makeCcSwitchDir(rows: CcProviderRow[]): string {
-  const ccDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-cc-'))
-  dirs.push(ccDir)
-  const db = new Database(path.join(ccDir, 'cc-switch.db'))
-  try {
-    db.exec(`CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, website_url TEXT, category TEXT, notes TEXT, cost_multiplier TEXT, is_current INTEGER);
-             CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)`)
-    for (const row of rows) {
-      db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?)').run(
-        row.id, row.appType, row.name, JSON.stringify(row.config), null, null, null, '1', 0
-      )
-    }
-  } finally {
-    db.close()
-  }
-  fs.writeFileSync(
-    path.join(ccDir, 'settings.json'),
-    JSON.stringify({ currentProviderPi: 'p1', currentProviderOpenCode: 'o1' })
+function seedProvider(db: DB, row: SeedProviderRow): void {
+  db.prepare(
+    `INSERT INTO providers (id, agent, name, default_model, settings_config, cost_multiplier, is_default, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    row.id,
+    row.appType,
+    row.name,
+    row.defaultModel ?? null,
+    JSON.stringify(row.config),
+    row.costMultiplier ?? 1,
+    row.isDefault ? 1 : 0,
+    0,
+    50_000,
+    50_000
   )
-  return ccDir
 }
 
-function piProviderRow(): CcProviderRow {
+function piProviderRow(): SeedProviderRow {
   return {
     id: 'p1',
     appType: 'pi',
@@ -92,10 +91,15 @@ function piProviderRow(): CcProviderRow {
   }
 }
 
+function seedPiProvider(db: DB): void {
+  seedProvider(db, piProviderRow())
+}
+
 function makeSvc(options: MakeSvcOptions = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-'))
   dirs.push(dir)
   const db = openDb(':memory:')
+  options.seed?.(db)
   const spawned: SpawnRec[] = []
   let spawnAttempts = 0
   const spawner: PtySpawner = (file, args, opts) => {
@@ -139,9 +143,8 @@ function makeSvc(options: MakeSvcOptions = {}) {
   const svc = new TaskService({
     db,
     appData: dir,
+    backupRoot: path.join(dir, 'backups'),
     hookReporterPath: 'C:\\app\\hook-reporter.cjs',
-    pricingFallbackPath: path.join(dir, 'none-pricing.json'),
-    ccSwitchDir: options.ccSwitchDir ?? path.join(dir, 'no-ccswitch'),
     homeDir: options.homeDir ?? path.join(dir, 'home'),
     hookUrl: 'http://127.0.0.1:1/hook',
     hookToken: 'tok',
@@ -852,8 +855,7 @@ describe('TaskService', () => {
   })
 
   it('pi 新任务：启动 omp、写入隔离目录并持久化 cliSessionId/codexHome', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
-    const { svc, db, dir, spawned } = makeSvc({ ccSwitchDir })
+    const { svc, db, dir, spawned } = makeSvc({ seed: seedPiProvider })
     const saved = process.env.PI_CODING_AGENT_DIR
     delete process.env.PI_CODING_AGENT_DIR
     try {
@@ -895,7 +897,6 @@ describe('TaskService', () => {
   })
 
   it('pi 启动：复制 homeDir/.omp/agent/skills 到 omp-homes/<taskId>/skills，源缺失时清理旧副本', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
     dirs.push(homeDir)
     const userSkills = path.join(homeDir, '.omp', 'agent', 'skills')
@@ -907,7 +908,7 @@ describe('TaskService', () => {
     const saved = process.env.PI_CODING_AGENT_DIR
     delete process.env.PI_CODING_AGENT_DIR
     try {
-      const { svc, db, dir, spawned } = makeSvc({ ccSwitchDir, homeDir })
+      const { svc, db, dir, spawned } = makeSvc({ seed: seedPiProvider, homeDir })
       const [t] = svc.createTasks([input('pi skills', { agent: 'pi', providerId: 'p1' })])
       expect(spawned).toHaveLength(1)
       const persisted = getTask(db, t.id)!
@@ -932,7 +933,6 @@ describe('TaskService', () => {
   })
 
   it('pi 启动：共享 home 的兄弟任务未终止时跳过 skills 同步，无共享时正常同步', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-home-'))
     dirs.push(homeDir)
     const userSkills = path.join(homeDir, '.omp', 'agent', 'skills')
@@ -944,7 +944,7 @@ describe('TaskService', () => {
     const saved = process.env.PI_CODING_AGENT_DIR
     delete process.env.PI_CODING_AGENT_DIR
     try {
-      const { svc, db, spawned } = makeSvc({ ccSwitchDir, homeDir })
+      const { svc, db, spawned } = makeSvc({ seed: seedPiProvider, homeDir })
       const [orig] = svc.createTasks([input('pi shared', { agent: 'pi', providerId: 'p1' })])
       const home = getTask(db, orig.id)!.codexHome!
       expect(fs.existsSync(path.join(home, 'skills', 'v1', 'SKILL.md'))).toBe(true)
@@ -976,7 +976,6 @@ describe('TaskService', () => {
   })
 
   it('pi 启动：优先使用 PI_CODING_AGENT_DIR 下的 skills 作为源', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
     const envAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasksvc-env-omp-'))
     dirs.push(envAgentDir)
     const envSkills = path.join(envAgentDir, 'skills')
@@ -987,7 +986,7 @@ describe('TaskService', () => {
     try {
       // 复制源与扫描器共用同一个目录解析函数
       expect(resolvePiAgentDir(path.join(envAgentDir, 'unused-home'), process.env)).toBe(envAgentDir)
-      const { svc, db } = makeSvc({ ccSwitchDir })
+      const { svc, db } = makeSvc({ seed: seedPiProvider })
       const [t] = svc.createTasks([input('pi env skills', { agent: 'pi', providerId: 'p1' })])
       const persisted = getTask(db, t.id)!
       expect(
@@ -1051,8 +1050,7 @@ describe('TaskService', () => {
   })
 
   it('pi 恢复任务：复用原 cliSessionId 与 omp home，传入 --resume', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
-    const { svc, db, spawned } = makeSvc({ ccSwitchDir })
+    const { svc, db, spawned } = makeSvc({ seed: seedPiProvider })
     const [orig] = svc.createTasks([input('pi orig', { agent: 'pi', providerId: 'p1' })])
     const origTask = getTask(db, orig.id)!
     const origHome = origTask.codexHome!
@@ -1073,8 +1071,7 @@ describe('TaskService', () => {
   })
 
   it('pi 恢复时 provider 已不存在：复用原目录且跳过 models 重写', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
-    const { svc, db, spawned } = makeSvc({ ccSwitchDir })
+    const { svc, db, spawned } = makeSvc({ seed: seedPiProvider })
     const [orig] = svc.createTasks([input('pi orig', { agent: 'pi', providerId: 'p1' })])
     const origHome = getTask(db, orig.id)!.codexHome!
     fs.writeFileSync(path.join(origHome, 'models.json'), '{"keep":true}')
@@ -1114,20 +1111,21 @@ describe('TaskService', () => {
   })
 
   it('opencode 带 provider 时注入 OPENCODE_CONFIG_CONTENT 与模型参数', () => {
-    const ccSwitchDir = makeCcSwitchDir([
-      {
-        id: 'o1',
-        appType: 'opencode',
-        name: 'demo-oc',
-        config: {
-          config: JSON.stringify({
-            provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' }, models: { m1: {} } } }
-          }),
-          model: 'acme/m1'
-        }
+    const { svc, spawned } = makeSvc({
+      seed: (db) => {
+        seedProvider(db, {
+          id: 'o1',
+          appType: 'opencode',
+          name: 'demo-oc',
+          config: {
+            config: JSON.stringify({
+              provider: { acme: { options: { baseURL: 'https://oc.example/v1', apiKey: 'dummy-key' }, models: { m1: {} } } }
+            }),
+            model: 'acme/m1'
+          }
+        })
       }
-    ])
-    const { svc, spawned } = makeSvc({ ccSwitchDir })
+    })
     const provider = svc.getSnapshot().providers.find((p) => p.id === 'o1')!
     // provider.models 限定后与 -m 一致
     expect(provider.models).toEqual(['acme/m1'])
@@ -1197,8 +1195,7 @@ describe('TaskService', () => {
   })
 
   it('pi 忽略越界 codexHome 并生成任务专属 omp-homes 目录', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
-    const { svc, db, dir, spawned } = makeSvc({ ccSwitchDir })
+    const { svc, db, dir, spawned } = makeSvc({ seed: seedPiProvider })
     saveAppSettings(db, { ...DEFAULT_SETTINGS, maxConcurrent: 0 })
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'omp-outside-'))
     dirs.push(outside)
@@ -1221,8 +1218,7 @@ describe('TaskService', () => {
   })
 
   it('pi 恢复任务共享 omp-homes，删除子任务保留直到最后一个删除', () => {
-    const ccSwitchDir = makeCcSwitchDir([piProviderRow()])
-    const { svc, db, spawned } = makeSvc({ ccSwitchDir })
+    const { svc, db, spawned } = makeSvc({ seed: seedPiProvider })
     const [orig] = svc.createTasks([input('pi orig', { agent: 'pi', providerId: 'p1' })])
     const origHome = getTask(db, orig.id)!.codexHome!
     const marker = path.join(origHome, 'models.json')
@@ -1251,5 +1247,160 @@ describe('TaskService', () => {
     expect(() => svc.logFilePath('../secret')).toThrow()
     expect(() => svc.logFilePath('a/b')).toThrow()
     expect(() => svc.logFilePath('')).toThrow()
+  })
+
+  it('saveProvider/deleteProvider 更新快照、脱敏并广播 providers-changed', () => {
+    const { svc, db, events } = makeSvc()
+    const saved = svc.saveProvider({
+      agent: 'claude',
+      name: 'Demo',
+      baseUrl: 'https://demo.example',
+      apiKey: 'sk-demo-secret',
+      defaultModel: 'claude-demo',
+      models: ['claude-demo']
+    })
+    expect(saved.ok).toBe(true)
+    const provider = saved.provider!
+    expect(provider.defaultModel).toBe('claude-demo')
+    expect(provider.settingsConfig).toEqual({})
+    expect(provider.maskedConfig).toBeDefined()
+    expect(JSON.stringify(saved)).not.toContain('sk-demo-secret')
+    expect(svc.getSnapshot().providers.find((p) => p.id === provider.id)?.settingsConfig).toMatchObject({
+      env: { ANTHROPIC_AUTH_TOKEN: 'sk-demo-secret' }
+    })
+
+    const firstEvent = events.filter((e) => e.type === 'providers-changed').at(-1)
+    expect(firstEvent?.type).toBe('providers-changed')
+    if (firstEvent?.type === 'providers-changed') {
+      expect(firstEvent.snapshot.providers.map((p) => p.id)).toContain(provider.id)
+      expect(JSON.stringify(firstEvent.snapshot)).not.toContain('sk-demo-secret')
+    }
+
+    const updated = svc.saveProvider({ id: provider.id, agent: 'claude', name: 'Renamed', defaultModel: 'claude-2' })
+    expect(updated.ok).toBe(true)
+    expect(updated.provider!.name).toBe('Renamed')
+    expect(svc.getSnapshot().providers.find((p) => p.id === provider.id)?.name).toBe('Renamed')
+
+    const countBeforeDelete = events.filter((e) => e.type === 'providers-changed').length
+    expect(svc.deleteProvider(provider.id)).toEqual({ ok: true })
+    expect(svc.getSnapshot().providers.some((p) => p.id === provider.id)).toBe(false)
+    expect(events.filter((e) => e.type === 'providers-changed').length).toBe(countBeforeDelete + 1)
+
+    expect(svc.deleteProvider(provider.id).ok).toBe(false)
+    expect(svc.saveProvider({ agent: 'claude', name: '' }).ok).toBe(false)
+    expect((db.prepare('SELECT COUNT(*) AS c FROM providers').get() as { c: number }).c).toBe(0)
+  })
+
+  it('setDefaultProvider 写入全局配置、更新默认并广播，失败时默认不变', () => {
+    const { svc, dir, events } = makeSvc()
+    const saved = svc.saveProvider({
+      agent: 'claude',
+      name: 'Demo',
+      baseUrl: 'https://demo.example',
+      apiKey: 'sk-demo-key',
+      defaultModel: 'claude-demo',
+      models: ['claude-demo']
+    }).provider!
+    const settingsPath = path.join(dir, 'home', '.claude', 'settings.json')
+    expect(fs.existsSync(settingsPath)).toBe(false)
+
+    const r = svc.setDefaultProvider('claude', saved.id)
+    expect(r.ok).toBe(true)
+    expect(r.backupDir).toBe(path.join(dir, 'backups', 'config-50000'))
+    expect(fs.existsSync(r.backupDir!)).toBe(true)
+    const claude = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { env: Record<string, string> }
+    expect(claude.env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://demo.example',
+      ANTHROPIC_AUTH_TOKEN: 'sk-demo-key',
+      ANTHROPIC_MODEL: 'claude-demo'
+    })
+    expect(svc.getSnapshot().defaults.claude).toBe(saved.id)
+    const changedEvent = events.filter((e) => e.type === 'providers-changed').at(-1)
+    expect(changedEvent?.type).toBe('providers-changed')
+    if (changedEvent?.type === 'providers-changed') {
+      expect(changedEvent.snapshot.defaults.claude).toBe(saved.id)
+    }
+
+    // 全局配置为坏 JSON：写全局失败 → 返回错误、面板默认不变、不广播
+    fs.writeFileSync(settingsPath, '{ broken json')
+    const other = svc.saveProvider({
+      agent: 'claude',
+      name: 'Other',
+      baseUrl: 'https://other.example',
+      apiKey: 'sk-demo-2'
+    }).provider!
+    const eventsBefore = events.filter((e) => e.type === 'providers-changed').length
+    const bad = svc.setDefaultProvider('claude', other.id)
+    expect(bad.ok).toBe(false)
+    expect(bad.error).toContain('不是合法 JSON')
+    expect(svc.getSnapshot().defaults.claude).toBe(saved.id)
+    expect(events.filter((e) => e.type === 'providers-changed').length).toBe(eventsBefore)
+
+    expect(svc.setDefaultProvider('claude', 'missing').ok).toBe(false)
+    expect(svc.setDefaultProvider('codex', saved.id).ok).toBe(false)
+  })
+
+  it('saveModelPrice/deleteModelPrice 按新价格重算已有用量成本并广播 tasks-changed', () => {
+    const { svc, db, events } = makeSvc()
+    const t = createTask(
+      db,
+      { title: 'price', prompt: 'p', workdir: 'C:\\demo', agent: 'claude', providerId: null, providerName: null, model: null },
+      { queueOrder: 1 }
+    )
+    addUsageDelta(db, t.id, { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, model: 'demo-model' }, 1000)
+    expect(getUsage(db, t.id)?.costUsd).toBeNull()
+    expect(svc.listModelPrices()).toEqual([])
+
+    const changedBefore = events.filter((e) => e.type === 'tasks-changed').length
+    const saved = svc.saveModelPrice({
+      modelId: 'demo-model',
+      inputPerMillion: 2,
+      outputPerMillion: 3,
+      cacheReadPerMillion: 0,
+      cacheCreationPerMillion: 0
+    })
+    expect(saved.ok).toBe(true)
+    expect(svc.listModelPrices()).toHaveLength(1)
+    expect(getUsage(db, t.id)).toMatchObject({ costUsd: 2, costUnknown: false })
+    expect(events.filter((e) => e.type === 'tasks-changed').length).toBe(changedBefore + 1)
+
+    const updated = svc.saveModelPrice({
+      modelId: 'demo-model',
+      inputPerMillion: 5,
+      outputPerMillion: 0,
+      cacheReadPerMillion: 0,
+      cacheCreationPerMillion: 0
+    })
+    expect(updated.ok).toBe(true)
+    expect(getUsage(db, t.id)?.costUsd).toBeCloseTo(5, 6)
+
+    const del = svc.deleteModelPrice('demo-model')
+    expect(del).toEqual({ ok: true })
+    expect(getUsage(db, t.id)).toMatchObject({ costUsd: null, costUnknown: true })
+    expect(events.filter((e) => e.type === 'tasks-changed').length).toBe(changedBefore + 3)
+
+    expect(
+      svc.saveModelPrice({ modelId: '', inputPerMillion: 1, outputPerMillion: 1, cacheReadPerMillion: 0, cacheCreationPerMillion: 0 }).ok
+    ).toBe(false)
+    expect(svc.deleteModelPrice('missing').ok).toBe(false)
+  })
+
+  it('startTask 在 task.model 为空时使用 provider.defaultModel，显式模型优先', () => {
+    const { svc, spawned } = makeSvc()
+    const saved = svc.saveProvider({
+      agent: 'claude',
+      name: 'Demo',
+      baseUrl: 'https://demo.example',
+      apiKey: 'sk-demo-key',
+      defaultModel: 'claude-default-model'
+    }).provider!
+    svc.createTasks([input('use default', { providerId: saved.id })])
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].args).toContain('--model')
+    expect(spawned[0].args[spawned[0].args.indexOf('--model') + 1]).toBe('claude-default-model')
+
+    svc.createTasks([input('override', { providerId: saved.id, model: 'explicit-model' })])
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].args[spawned[1].args.indexOf('--model') + 1]).toBe('explicit-model')
   })
 })

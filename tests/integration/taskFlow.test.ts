@@ -208,9 +208,9 @@ async function setupHarness(opts: { reporterPath: string | null }): Promise<Harn
   svc = new TaskService({
     db,
     appData: dir,
+    backupRoot: path.join(dir, 'backups'),
     hookReporterPath: reporter,
-    pricingFallbackPath: path.join(dir, 'none.json'),
-    ccSwitchDir: path.join(dir, 'no-cc'),
+    homeDir: path.join(dir, 'home'),
     hookUrl: hookServer.url,
     hookToken: hookServer.token,
     notifier: {

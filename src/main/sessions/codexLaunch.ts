@@ -24,7 +24,7 @@ export function buildCodexHome(
   fs.mkdirSync(homeDir, { recursive: true })
   syncUserSkillsDir(path.join(homeDir, 'skills'), userSkillsDir)
   const authPath = path.join(homeDir, 'auth.json')
-  const catalogPath = path.join(homeDir, 'cc-switch-model-catalog.json')
+  const catalogPath = path.join(homeDir, 'agent-panel-model-catalog.json')
   // Resume / rerun reuses the same CODEX_HOME: drop files managed here so stale
   // credentials or catalog from a previous provider never leak into this launch.
   removeFileIfExists(authPath)
@@ -37,7 +37,7 @@ export function buildCodexHome(
   // TOML 顶层键必须写在任何 [table] 之前，否则会被归入最后一个表
   const topLines: string[] = []
   if (cfg.modelCatalog) {
-    topLines.push('model_catalog_json = "cc-switch-model-catalog.json"')
+    topLines.push('model_catalog_json = "agent-panel-model-catalog.json"')
     const firstTable = lines.findIndex((l) => /^\s*\[/.test(l))
     const topEnd = firstTable === -1 ? lines.length : firstTable
     lines = [

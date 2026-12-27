@@ -94,14 +94,18 @@ export function loadProviderSnapshot(db: DB, now = Date.now()): ProviderSnapshot
   return { fetchedAt: now, fromCache: false, providers, defaults }
 }
 
+export function redactProvider(provider: ProviderInfo): ProviderInfo {
+  return {
+    ...provider,
+    settingsConfig: {},
+    maskedConfig: maskSecrets(provider.appType, provider.settingsConfig)
+  }
+}
+
 export function redactSnapshot(snapshot: ProviderSnapshot): ProviderSnapshot {
   return {
     ...snapshot,
-    providers: snapshot.providers.map((p) => ({
-      ...p,
-      settingsConfig: {},
-      maskedConfig: maskSecrets(p.appType, p.settingsConfig)
-    })),
+    providers: snapshot.providers.map(redactProvider),
     defaults: { ...snapshot.defaults }
   }
 }

@@ -90,8 +90,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
 }
 
 export const SETTINGS_KEY_APP = 'app'
-export const SETTINGS_KEY_CCSWITCH = 'ccswitch_snapshot'
-export const SETTINGS_KEY_CCSWITCH_MIGRATED = 'ccswitch_migrated'
 
 /** 发往渲染层的 Provider 配置中，敏感值的固定占位符。 */
 export const PROVIDER_SECRET_MASK = '••••••••'

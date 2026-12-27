@@ -4,11 +4,11 @@ import { randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import type { DB } from '../db/db'
 import { getSetting, setSetting } from '../db/settingsRepo'
-import { AGENT_KINDS, SETTINGS_KEY_CCSWITCH_MIGRATED, isAgentKind } from '../../shared/defaults'
+import { AGENT_KINDS, isAgentKind } from '../../shared/defaults'
 import type { AgentKind } from '../../shared/types'
 import { parsePricing, type ModelPrice } from './pricing'
 
-export const CCSWITCH_MIGRATED_KEY = SETTINGS_KEY_CCSWITCH_MIGRATED
+export const CCSWITCH_MIGRATED_KEY = 'ccswitch_migrated'
 
 const DEFAULT_SETTING_KEYS: Record<AgentKind, string> = {
   claude: 'currentProviderClaude',

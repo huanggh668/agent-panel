@@ -235,8 +235,6 @@ export interface AppInfo {
     appData: string
     dbFile: string
     hookReporterPath: string
-    pricingFallbackPath: string
-    ccSwitchDir: string
     homeDir: string
   }
   hookUrl: string

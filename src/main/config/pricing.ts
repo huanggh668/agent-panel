@@ -1,6 +1,3 @@
-import fs from 'node:fs'
-import path from 'node:path'
-
 export interface ModelPrice {
   inputPerMillion: number
   outputPerMillion: number
@@ -105,19 +102,4 @@ export function computeCost(
     1_000_000
   const mult = Number.isFinite(costMultiplier) && costMultiplier > 0 ? costMultiplier : 1
   return { costUsd: base * mult, costUnknown: false }
-}
-
-export function loadPricing(ccSwitchDir: string, fallbackPath: string): Map<string, ModelPrice> {
-  const file = path.join(ccSwitchDir, 'model-pricing.json')
-  for (const f of [file, fallbackPath]) {
-    if (!f) continue
-    try {
-      if (!fs.existsSync(f)) continue
-      const parsed = parsePricing(JSON.parse(fs.readFileSync(f, 'utf8')))
-      if (parsed.size > 0) return parsed
-    } catch {
-      // try next
-    }
-  }
-  return new Map()
 }

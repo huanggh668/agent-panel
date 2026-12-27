@@ -1,15 +1,13 @@
-import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { app, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import { IPC } from '../shared/ipc'
 import { isAgentKind } from '../shared/defaults'
-import type { AppInfo, AppSettings, SkillInfo } from '../shared/types'
+import type { AppInfo, AppSettings, ProviderInput, SkillInfo } from '../shared/types'
 import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
 import { getDailyTotals, dayKey } from './db/usageRepo'
 import { sendWebhook } from './alerts/webhook'
-import { setDefaultProvider } from './config/ccSwitchWriter'
-import { redactSnapshot } from './config/ccSwitch'
+import { redactSnapshot } from './config/providerStore'
 import { defaultVersionDeps } from './version/versionManager'
 import { scanSkillsForAgent } from './skills/skillScanner'
 import { ensureGlobalClaudeHooks } from './sessions/hooksSettings'
@@ -28,28 +26,81 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-/**
- * 检查 cc-switch 是否正在运行（仅 Windows）。
- * 通过 tasklist 过滤 cc-switch.exe；未匹配任务时输出不含 cc-switch，视为未运行。
- */
-export function isCcSwitchRunning(): boolean {
-  if (process.platform !== 'win32') return false
-  try {
-    const tasklist = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tasklist.exe')
-    const out = execFileSync(
-      tasklist,
-      ['/FI', 'IMAGENAME eq cc-switch.exe', '/NH'],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 3000
-      }
-    )
-    const lower = out.toLowerCase()
-    return lower.includes('cc-switch') && !lower.includes('no tasks')
-  } catch {
-    return false
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+/** 仅透传已知 ProviderInput 字段并做基本类型校验，避免异常类型导致主进程崩溃。 */
+function parseProviderInput(raw: unknown): { ok: true; input: ProviderInput } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) return { ok: false, error: '参数无效' }
+  if (!isAgentKind(raw.agent)) return { ok: false, error: 'agent 无效' }
+  if (typeof raw.name !== 'string') return { ok: false, error: 'name 必须为字符串' }
+
+  const input: ProviderInput = { agent: raw.agent, name: raw.name }
+  if (raw.id !== undefined) {
+    if (typeof raw.id !== 'string') return { ok: false, error: 'id 必须为字符串' }
+    input.id = raw.id
   }
+  if (raw.baseUrl !== undefined) {
+    if (typeof raw.baseUrl !== 'string') return { ok: false, error: 'baseUrl 必须为字符串' }
+    input.baseUrl = raw.baseUrl
+  }
+  if (raw.apiKey !== undefined) {
+    if (raw.apiKey !== null && typeof raw.apiKey !== 'string') {
+      return { ok: false, error: 'apiKey 必须为字符串' }
+    }
+    input.apiKey = raw.apiKey
+  }
+  if (raw.clearApiKey !== undefined) {
+    if (typeof raw.clearApiKey !== 'boolean') return { ok: false, error: 'clearApiKey 必须为布尔值' }
+    input.clearApiKey = raw.clearApiKey
+  }
+  if (raw.defaultModel !== undefined) {
+    if (typeof raw.defaultModel !== 'string') return { ok: false, error: 'defaultModel 必须为字符串' }
+    input.defaultModel = raw.defaultModel
+  }
+  if (raw.models !== undefined) {
+    if (!Array.isArray(raw.models)) return { ok: false, error: 'models 必须为字符串数组' }
+    const models: string[] = []
+    for (const item of raw.models) {
+      if (typeof item !== 'string') return { ok: false, error: 'models 每项必须为字符串' }
+      models.push(item)
+    }
+    input.models = models
+  }
+  if (raw.api !== undefined) {
+    if (typeof raw.api !== 'string') return { ok: false, error: 'api 必须为字符串' }
+    input.api = raw.api
+  }
+  if (raw.npm !== undefined) {
+    if (typeof raw.npm !== 'string') return { ok: false, error: 'npm 必须为字符串' }
+    input.npm = raw.npm
+  }
+  if (raw.costMultiplier !== undefined) {
+    if (typeof raw.costMultiplier !== 'number') return { ok: false, error: 'costMultiplier 必须为有限数' }
+    input.costMultiplier = raw.costMultiplier
+  }
+  if (raw.advancedConfig !== undefined) {
+    if (!isPlainObject(raw.advancedConfig)) return { ok: false, error: 'advancedConfig 必须为 JSON 对象' }
+    input.advancedConfig = raw.advancedConfig
+  }
+  if (raw.useAdvanced !== undefined) {
+    if (typeof raw.useAdvanced !== 'boolean') return { ok: false, error: 'useAdvanced 必须为布尔值' }
+    input.useAdvanced = raw.useAdvanced
+  }
+  return { ok: true, input }
+}
+
+function isSafeProviderRowId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= 64 && !CONTROL_CHAR_RE.test(id)
+}
+
+function isSafeModelId(modelId: unknown): modelId is string {
+  if (typeof modelId !== 'string') return false
+  const trimmed = modelId.trim()
+  return trimmed.length > 0 && trimmed.length <= 128 && !CONTROL_CHAR_RE.test(modelId)
 }
 
 let npmRegistryCache: string | null = null
@@ -171,16 +222,43 @@ export function registerIpc(ctx: AppContext): void {
       return { ok: false, error: '参数无效' }
     }
     try {
-      const r = setDefaultProvider({
-        ccSwitchDir: ctx.paths.ccSwitchDir,
-        agent,
-        providerId: providerId.trim(),
-        backupRoot: path.join(ctx.paths.appData, 'backups'),
-        homeDir: ctx.paths.homeDir,
-        assertNotRunning: () => (isCcSwitchRunning() ? '请先关闭 cc-switch 再操作' : null)
-      })
-      if (r.ok) taskService.refreshProviders()
-      return r
+      return taskService.setDefaultProvider(agent, providerId.trim())
+    } catch (err) {
+      return { ok: false, error: errMessage(err) }
+    }
+  })
+  ipcMain.handle(IPC.providersSave, (_e, raw: unknown) => {
+    try {
+      const parsed = parseProviderInput(raw)
+      if (!parsed.ok) return parsed
+      return taskService.saveProvider(parsed.input)
+    } catch (err) {
+      return { ok: false, error: errMessage(err) }
+    }
+  })
+  ipcMain.handle(IPC.providersDelete, (_e, id: unknown) => {
+    if (!isSafeProviderRowId(id)) return { ok: false, error: '参数无效' }
+    try {
+      return taskService.deleteProvider(id)
+    } catch (err) {
+      return { ok: false, error: errMessage(err) }
+    }
+  })
+
+  // ---- pricing ----
+  ipcMain.handle(IPC.pricingList, () => taskService.listModelPrices())
+  ipcMain.handle(IPC.pricingSave, (_e, raw: unknown) => {
+    if (!isPlainObject(raw)) return { ok: false, error: '参数无效' }
+    try {
+      return taskService.saveModelPrice(raw)
+    } catch (err) {
+      return { ok: false, error: errMessage(err) }
+    }
+  })
+  ipcMain.handle(IPC.pricingDelete, (_e, modelId: unknown) => {
+    if (!isSafeModelId(modelId)) return { ok: false, error: '参数无效' }
+    try {
+      return taskService.deleteModelPrice(modelId)
     } catch (err) {
       return { ok: false, error: errMessage(err) }
     }

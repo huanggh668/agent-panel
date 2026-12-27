@@ -7,7 +7,11 @@ import type {
   AppInfo,
   AppSettings,
   DailyTotals,
+  ModelPriceInput,
+  ModelPriceRow,
   NewTaskInput,
+  ProviderInfo,
+  ProviderInput,
   ProviderSnapshot,
   SkillInfo,
   Task,
@@ -63,6 +67,21 @@ const api = {
     providerId: string
   ): Promise<{ ok: boolean; error?: string; backupDir?: string }> =>
     invoke(IPC.providersSetDefault, agent, providerId),
+  saveProvider: (
+    input: ProviderInput
+  ): Promise<{ ok: boolean; error?: string; provider?: ProviderInfo }> =>
+    invoke(IPC.providersSave, input),
+  deleteProvider: (id: string): Promise<{ ok: boolean; error?: string }> =>
+    invoke(IPC.providersDelete, id),
+
+  // pricing
+  listModelPrices: (): Promise<ModelPriceRow[]> => invoke(IPC.pricingList),
+  saveModelPrice: (
+    input: ModelPriceInput
+  ): Promise<{ ok: boolean; error?: string; row?: ModelPriceRow }> =>
+    invoke(IPC.pricingSave, input),
+  deleteModelPrice: (modelId: string): Promise<{ ok: boolean; error?: string }> =>
+    invoke(IPC.pricingDelete, modelId),
 
   // settings
   getSettings: (): Promise<AppSettings> => invoke(IPC.settingsGet),

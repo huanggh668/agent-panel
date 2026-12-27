@@ -226,9 +226,9 @@ describe('codexLaunch', () => {
     expect(firstTable).toBeGreaterThanOrEqual(0)
     expect(notifyLine).toBeLessThan(firstTable)
     expect(catalogLine).toBeLessThan(firstTable)
-    expect(config).toContain('model_catalog_json = "cc-switch-model-catalog.json"')
+    expect(config).toContain('model_catalog_json = "agent-panel-model-catalog.json"')
     expect(JSON.parse(fs.readFileSync(path.join(home, 'auth.json'), 'utf8'))).toEqual({ OPENAI_API_KEY: 'sk-x' })
-    expect(JSON.parse(fs.readFileSync(path.join(home, 'cc-switch-model-catalog.json'), 'utf8'))).toEqual({ models: [{ model: 'deepseek-flash' }] })
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'agent-panel-model-catalog.json'), 'utf8'))).toEqual({ models: [{ model: 'deepseek-flash' }] })
   })
 
   it('normalizes top-level model_catalog_json and replaces stale notify lines', () => {
@@ -243,7 +243,7 @@ describe('codexLaunch', () => {
     buildCodexHome(home, provider, 'C:\\app\\hook-reporter.cjs')
     const config = fs.readFileSync(path.join(home, 'config.toml'), 'utf8')
     expect(config.match(/^\s*model_catalog_json\s*=/gm)).toHaveLength(1)
-    expect(config).toContain('model_catalog_json = "cc-switch-model-catalog.json"')
+    expect(config).toContain('model_catalog_json = "agent-panel-model-catalog.json"')
     expect(config).not.toContain('/other/catalog.json')
     expect(config.match(/^\s*notify\s*=/gm)).toHaveLength(1)
     expect(config).toContain('notify = ["node", "C:\\\\app\\\\hook-reporter.cjs", "codex"]')
@@ -266,13 +266,13 @@ describe('codexLaunch', () => {
     }
     buildCodexHome(home, emptyAuthProvider, 'C:\\app\\hook-reporter.cjs')
     expect(fs.existsSync(path.join(home, 'auth.json'))).toBe(false)
-    expect(fs.existsSync(path.join(home, 'cc-switch-model-catalog.json'))).toBe(false)
+    expect(fs.existsSync(path.join(home, 'agent-panel-model-catalog.json'))).toBe(false)
     expect(fs.readFileSync(path.join(sessionsDir, 'keep.jsonl'), 'utf8')).toBe('{}')
 
     buildCodexHome(home, codexProvider, 'C:\\app\\hook-reporter.cjs')
     buildCodexHome(home, null, 'C:\\app\\hook-reporter.cjs')
     expect(fs.existsSync(path.join(home, 'auth.json'))).toBe(false)
-    expect(fs.existsSync(path.join(home, 'cc-switch-model-catalog.json'))).toBe(false)
+    expect(fs.existsSync(path.join(home, 'agent-panel-model-catalog.json'))).toBe(false)
     expect(fs.readFileSync(path.join(sessionsDir, 'keep.jsonl'), 'utf8')).toBe('{}')
   })
 
@@ -945,7 +945,7 @@ describe('null provider', () => {
     const config = fs.readFileSync(path.join(home, 'config.toml'), 'utf8')
     expect(config).toBe('notify = ["node", "C:\\\\app\\\\hook-reporter.cjs", "codex"]\n')
     expect(fs.existsSync(path.join(home, 'auth.json'))).toBe(false)
-    expect(fs.existsSync(path.join(home, 'cc-switch-model-catalog.json'))).toBe(false)
+    expect(fs.existsSync(path.join(home, 'agent-panel-model-catalog.json'))).toBe(false)
 
     const spec = buildCodexLaunch({
       provider: null, model: null, prompt: 'hello', codexHome: home, baseEnv: {}, panelEnv: {}

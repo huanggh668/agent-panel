@@ -28,8 +28,21 @@ import { buildOpenCodeLaunch } from '../sessions/opencodeLaunch'
 import { writeClaudeHooksSettings } from '../sessions/hooksSettings'
 import { resolvePiAgentDir } from '../skills/skillScanner'
 import type { LaunchSpec } from '../sessions/launchTypes'
-import { loadProviderSnapshot, redactSnapshot } from '../config/ccSwitch'
-import { computeCost, loadPricing, type ModelPrice } from '../config/pricing'
+import {
+  deleteProvider as deleteProviderRecord,
+  loadProviderSnapshot,
+  redactProvider,
+  redactSnapshot,
+  saveProvider as saveProviderRecord
+} from '../config/providerStore'
+import {
+  deleteModelPrice as deleteModelPriceRecord,
+  listModelPrices as listModelPricesFromDb,
+  loadPricingFromDb,
+  saveModelPrice as saveModelPriceRecord
+} from '../config/pricingRepo'
+import { setDefaultProvider as applyDefaultProvider } from '../config/defaultProviderService'
+import { computeCost, type ModelPrice } from '../config/pricing'
 import {
   locateClaudeTranscript,
   locateCodexTranscript,
@@ -41,7 +54,10 @@ import type {
   AgentKind,
   AlertType,
   AppSettings,
+  ModelPriceRow,
   NewTaskInput,
+  ProviderInfo,
+  ProviderInput,
   ProviderSnapshot,
   Task,
   TaskStatus,
@@ -73,9 +89,8 @@ function skipUtf8ContinuationBytes(buf: Buffer, start: number): number {
 export interface TaskServiceDeps {
   db: DB
   appData: string
+  backupRoot: string
   hookReporterPath: string
-  pricingFallbackPath: string
-  ccSwitchDir: string
   hookUrl: string
   hookToken: string
   notifier: NotifierHooks
@@ -102,8 +117,8 @@ export class TaskService {
 
   constructor(private deps: TaskServiceDeps) {
     this.clock = deps.now ?? (() => Date.now())
-    this.snapshot = loadProviderSnapshot(deps.db, deps.ccSwitchDir, this.clock())
-    this.pricing = loadPricing(deps.ccSwitchDir, deps.pricingFallbackPath)
+    this.snapshot = loadProviderSnapshot(deps.db, this.clock())
+    this.pricing = loadPricingFromDb(deps.db)
     this.alerts = new AlertService({
       db: deps.db,
       getSettings: () => loadAppSettings(deps.db),
@@ -165,12 +180,70 @@ export class TaskService {
   }
 
   refreshProviders(): ProviderSnapshot {
-    this.snapshot = loadProviderSnapshot(this.deps.db, this.deps.ccSwitchDir, this.clock())
-    this.pricing = loadPricing(this.deps.ccSwitchDir, this.deps.pricingFallbackPath)
+    this.snapshot = loadProviderSnapshot(this.deps.db, this.clock())
+    this.pricing = loadPricingFromDb(this.deps.db)
     // 发给渲染层的快照必须脱敏（去掉 settingsConfig 里的凭证）；主进程内部仍保留完整快照
     const redacted = redactSnapshot(this.snapshot)
     this.safeEmit({ type: 'providers-changed', snapshot: redacted })
     return redacted
+  }
+
+  saveProvider(input: ProviderInput): { ok: boolean; error?: string; provider?: ProviderInfo } {
+    const result = saveProviderRecord(this.deps.db, input, this.clock())
+    if (!result.ok || !result.provider) {
+      return { ok: false, error: result.error ?? 'Provider 不存在' }
+    }
+    this.snapshot = loadProviderSnapshot(this.deps.db, this.clock())
+    this.emitProvidersChanged()
+    return { ok: true, provider: redactProvider(result.provider) }
+  }
+
+  deleteProvider(id: string): { ok: boolean; error?: string } {
+    const result = deleteProviderRecord(this.deps.db, id)
+    if (!result.ok) return result
+    this.snapshot = loadProviderSnapshot(this.deps.db, this.clock())
+    this.emitProvidersChanged()
+    return { ok: true }
+  }
+
+  setDefaultProvider(
+    agent: AgentKind,
+    providerId: string
+  ): { ok: boolean; error?: string; backupDir?: string } {
+    const result = applyDefaultProvider({
+      db: this.deps.db,
+      agent,
+      providerId,
+      backupRoot: this.deps.backupRoot,
+      homeDir: this.homeDir(),
+      now: this.clock()
+    })
+    if (!result.ok) return result
+    this.snapshot = loadProviderSnapshot(this.deps.db, this.clock())
+    this.emitProvidersChanged()
+    return result
+  }
+
+  listModelPrices(): ModelPriceRow[] {
+    return listModelPricesFromDb(this.deps.db)
+  }
+
+  saveModelPrice(input: unknown): { ok: boolean; error?: string; row?: ModelPriceRow } {
+    const result = saveModelPriceRecord(this.deps.db, input, this.clock())
+    if (!result.ok) return result
+    this.pricing = loadPricingFromDb(this.deps.db)
+    this.recomputeAllCosts()
+    this.emitTasksChanged()
+    return result
+  }
+
+  deleteModelPrice(modelId: string): { ok: boolean; error?: string } {
+    const result = deleteModelPriceRecord(this.deps.db, modelId)
+    if (!result.ok) return result
+    this.pricing = loadPricingFromDb(this.deps.db)
+    this.recomputeAllCosts()
+    this.emitTasksChanged()
+    return { ok: true }
   }
 
   listTaskViews(): TaskView[] {
@@ -550,6 +623,7 @@ export class TaskService {
     try {
       const settings = this.getSettings()
       const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent) ?? null
+      const effectiveModel = task.model ?? provider?.defaultModel ?? null
       const panelEnv: Record<string, string> = {
         AGENT_PANEL_TASK_ID: task.id,
         AGENT_PANEL_HOOK_URL: this.deps.hookUrl,
@@ -567,7 +641,7 @@ export class TaskService {
         }
         spec = buildClaudeLaunch({
           provider,
-          model: task.model,
+          model: effectiveModel,
           prompt: task.prompt,
           hooksSettingsPath: hooksPath,
           baseEnv: process.env,
@@ -591,7 +665,7 @@ export class TaskService {
         buildCodexHome(codexHome, provider, this.deps.hookReporterPath, codexSkillsArg)
         spec = buildCodexLaunch({
           provider,
-          model: task.model,
+          model: effectiveModel,
           prompt: task.prompt,
           codexHome,
           baseEnv: process.env,
@@ -601,7 +675,7 @@ export class TaskService {
       } else if (task.agent === 'opencode') {
         spec = buildOpenCodeLaunch({
           provider,
-          model: task.model,
+          model: effectiveModel,
           prompt: task.prompt,
           baseEnv: process.env,
           panelEnv,
@@ -633,7 +707,7 @@ export class TaskService {
         if (isResume && !cliSessionId) throw new Error('恢复任务缺少会话 ID')
         spec = buildOmpLaunch({
           provider: piProvider,
-          model: task.model,
+          model: effectiveModel,
           prompt: task.prompt,
           ompHome,
           baseEnv: process.env,
@@ -728,6 +802,13 @@ export class TaskService {
       provider?.costMultiplier ?? 1
     )
     setUsageCost(this.deps.db, taskId, r.costUsd, r.costUnknown, this.clock())
+  }
+
+  /** 价格表变化后，对已产生用量的全部任务按当前价格重算成本。 */
+  private recomputeAllCosts(): void {
+    for (const task of listTasks(this.deps.db)) {
+      if (getUsage(this.deps.db, task.id)) this.recomputeCost(task.id)
+    }
   }
 
   private handleTerminalData(taskId: string, data: string): void {
@@ -832,5 +913,9 @@ export class TaskService {
 
   private emitTasksChanged(): void {
     this.safeEmit({ type: 'tasks-changed' })
+  }
+
+  private emitProvidersChanged(): void {
+    this.safeEmit({ type: 'providers-changed', snapshot: redactSnapshot(this.snapshot) })
   }
 }
