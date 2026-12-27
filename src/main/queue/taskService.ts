@@ -30,9 +30,12 @@ import { resolvePiAgentDir } from '../skills/skillScanner'
 import type { LaunchSpec } from '../sessions/launchTypes'
 import {
   deleteProvider as deleteProviderRecord,
+  getProviderRaw,
+  getProviderRowState,
   loadProviderSnapshot,
   redactProvider,
   redactSnapshot,
+  restoreProviderRowState,
   saveProvider as saveProviderRecord
 } from '../config/providerStore'
 import {
@@ -189,10 +192,38 @@ export class TaskService {
   }
 
   saveProvider(input: ProviderInput): { ok: boolean; error?: string; provider?: ProviderInfo } {
+    const existing =
+      input && typeof input === 'object' && typeof input.id === 'string'
+        ? getProviderRaw(this.deps.db, input.id)
+        : null
+    const updatesDefault = !!existing && existing.appType === input.agent && existing.isCurrent
+    const beforeState = updatesDefault && existing ? getProviderRowState(this.deps.db, existing.id) : null
+
     const result = saveProviderRecord(this.deps.db, input, this.clock())
     if (!result.ok || !result.provider) {
       return { ok: false, error: result.error ?? 'Provider 不存在' }
     }
+
+    if (updatesDefault && beforeState) {
+      const applied = applyDefaultProvider({
+        db: this.deps.db,
+        agent: result.provider.appType,
+        providerId: result.provider.id,
+        backupRoot: this.deps.backupRoot,
+        homeDir: this.homeDir(),
+        now: this.clock()
+      })
+      if (!applied.ok) {
+        restoreProviderRowState(this.deps.db, beforeState)
+        this.snapshot = loadProviderSnapshot(this.deps.db, this.clock())
+        this.emitProvidersChanged()
+        return {
+          ok: false,
+          error: `保存失败，已恢复原配置：${applied.error ?? '写入全局配置失败'}`
+        }
+      }
+    }
+
     this.snapshot = loadProviderSnapshot(this.deps.db, this.clock())
     this.emitProvidersChanged()
     return { ok: true, provider: redactProvider(result.provider) }
@@ -623,7 +654,7 @@ export class TaskService {
     try {
       const settings = this.getSettings()
       const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent) ?? null
-      const effectiveModel = task.model ?? provider?.defaultModel ?? null
+      const effectiveModel = task.model ?? provider?.defaultModel ?? provider?.models[0] ?? null
       const panelEnv: Record<string, string> = {
         AGENT_PANEL_TASK_ID: task.id,
         AGENT_PANEL_HOOK_URL: this.deps.hookUrl,
@@ -794,10 +825,14 @@ export class TaskService {
     if (!task) return
     const u = getUsage(this.deps.db, taskId)
     if (!u) return
-    const provider = this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent)
+    const provider =
+      task.providerId !== null
+        ? this.snapshot.providers.find((p) => p.id === task.providerId && p.appType === task.agent)
+        : undefined
+    const model = u.model ?? task.model ?? provider?.defaultModel ?? provider?.models[0] ?? null
     const r = computeCost(
       { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, cacheWrite: u.cacheWriteTokens },
-      u.model ?? task.model,
+      model,
       this.pricing,
       provider?.costMultiplier ?? 1
     )

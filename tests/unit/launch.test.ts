@@ -18,7 +18,12 @@ import {
   resolveMapModelRef,
   writeOmpHome
 } from '../../src/main/sessions/ompLaunch'
-import { buildOpenCodeConfig, buildOpenCodeLaunch } from '../../src/main/sessions/opencodeLaunch'
+import {
+  buildOpenCodeConfig,
+  buildOpenCodeLaunch,
+  openCodeProviderKey,
+  resolveOpenCodeModelRef
+} from '../../src/main/sessions/opencodeLaunch'
 import type { ProviderInfo } from '../../src/shared/types'
 
 const dirs: string[] = []
@@ -896,6 +901,27 @@ describe('opencodeLaunch', () => {
     expect(spec.env).not.toHaveProperty('EMPTY')
     expect(spec.codexHome).toBeNull()
     expect(baseEnv).toEqual({ PATH: 'C:\\bin', EMPTY: undefined })
+  })
+
+  it('prepends provider key to unprefixed models and keeps prefixed models unchanged', () => {
+    expect(openCodeProviderKey(opencodeProvider)).toBe('acme')
+    expect(resolveOpenCodeModelRef(opencodeProvider, 'gpt-y')).toBe('acme/gpt-y')
+    expect(resolveOpenCodeModelRef(opencodeProvider, ' acme/gpt-y ')).toBe('acme/gpt-y')
+    expect(resolveOpenCodeModelRef(opencodeProvider, '')).toBeNull()
+    expect(resolveOpenCodeModelRef({ ...opencodeProvider, settingsConfig: {} }, 'm')).toBe('m')
+
+    const unprefixed = buildOpenCodeLaunch({
+      provider: opencodeProvider, model: 'gpt-y', prompt: 'p', baseEnv: {}, panelEnv: {}
+    })
+    expect(unprefixed.args).toEqual(['run', '-m', 'acme/gpt-y', 'p'])
+    const explicit = buildOpenCodeLaunch({
+      provider: opencodeProvider, model: 'acme/gpt-y', prompt: 'p', baseEnv: {}, panelEnv: {}
+    })
+    expect(explicit.args).toEqual(['run', '-m', 'acme/gpt-y', 'p'])
+    const noProvider = buildOpenCodeLaunch({
+      provider: null, model: 'acme/gpt-y', prompt: 'p', baseEnv: {}, panelEnv: {}
+    })
+    expect(noProvider.args).toEqual(['run', '-m', 'acme/gpt-y', 'p'])
   })
 
   it('omits config env without provider and skips empty model/prompt', () => {

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { parse as parseToml } from 'smol-toml'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TaskService } from '../../src/main/queue/taskService'
 import type { PtyLike, PtySpawner } from '../../src/main/sessions/sessionManager'
@@ -1402,5 +1403,253 @@ describe('TaskService', () => {
     svc.createTasks([input('override', { providerId: saved.id, model: 'explicit-model' })])
     expect(spawned).toHaveLength(2)
     expect(spawned[1].args[spawned[1].args.indexOf('--model') + 1]).toBe('explicit-model')
+  })
+
+  it('更新默认 Provider 自动重写全局配置；写全局失败时回滚 DB 与快照；非默认不写全局', () => {
+    let now = 50_000
+    const { svc, db, dir, events } = makeSvc({ now: () => now })
+    const saved = svc.saveProvider({
+      agent: 'claude',
+      name: 'Default One',
+      baseUrl: 'https://one.example',
+      apiKey: 'sk-demo-one',
+      defaultModel: 'model-one',
+      models: ['model-one']
+    }).provider!
+    const settingsPath = path.join(dir, 'home', '.claude', 'settings.json')
+    const backupsRoot = path.join(dir, 'backups')
+    const backupDirs = (): string[] => (fs.existsSync(backupsRoot) ? fs.readdirSync(backupsRoot) : [])
+
+    expect(svc.setDefaultProvider('claude', saved.id).ok).toBe(true)
+    expect(backupDirs()).toEqual(['config-50000'])
+    const claudeBefore = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { env: Record<string, string> }
+    expect(claudeBefore.env.ANTHROPIC_BASE_URL).toBe('https://one.example')
+
+    now = 60_000
+    const updated = svc.saveProvider({
+      id: saved.id,
+      agent: 'claude',
+      name: 'Default One',
+      baseUrl: 'https://two.example',
+      apiKey: 'sk-demo-two',
+      defaultModel: 'model-two',
+      models: ['model-one', 'model-two']
+    })
+    expect(updated.ok).toBe(true)
+    expect(updated.provider?.defaultModel).toBe('model-two')
+    const claudeAfter = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { env: Record<string, string> }
+    expect(claudeAfter.env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://two.example',
+      ANTHROPIC_AUTH_TOKEN: 'sk-demo-two',
+      ANTHROPIC_MODEL: 'model-two'
+    })
+    expect(backupDirs()).toEqual(['config-50000', 'config-60000'])
+    expect(svc.getSnapshot().providers.find((p) => p.id === saved.id)?.defaultModel).toBe('model-two')
+
+    // 非默认 provider 保存不写全局配置、不新增备份
+    const backupsBefore = backupDirs().length
+    const settingsRawBefore = fs.readFileSync(settingsPath, 'utf8')
+    const other = svc.saveProvider({
+      agent: 'claude',
+      name: 'Other',
+      baseUrl: 'https://other.example',
+      apiKey: 'sk-demo-other',
+      defaultModel: 'other-model'
+    })
+    expect(other.ok).toBe(true)
+    expect(backupDirs().length).toBe(backupsBefore)
+    expect(fs.readFileSync(settingsPath, 'utf8')).toBe(settingsRawBefore)
+
+    // 全局写入失败：回滚 DB 原值并广播恢复后的快照
+    fs.writeFileSync(settingsPath, '{ broken json')
+    now = 70_000
+    const eventsBefore = events.filter((e) => e.type === 'providers-changed').length
+    const failed = svc.saveProvider({
+      id: saved.id,
+      agent: 'claude',
+      name: 'Default Should Rollback',
+      baseUrl: 'https://broken.example',
+      apiKey: 'sk-demo-broken',
+      defaultModel: 'model-broken'
+    })
+    expect(failed.ok).toBe(false)
+    expect(failed.error).toContain('保存失败，已恢复原配置')
+    expect(failed.error).not.toContain('sk-demo-broken')
+    expect(failed.provider).toBeUndefined()
+    expect(backupDirs()).toEqual(['config-50000', 'config-60000'])
+
+    const raw = db.prepare('SELECT * FROM providers WHERE id = ?').get(saved.id) as {
+      name: string
+      default_model: string
+      settings_config: string
+      cost_multiplier: number
+      is_default: number
+      updated_at: number
+    }
+    expect(raw.name).toBe('Default One')
+    expect(raw.default_model).toBe('model-two')
+    expect(raw.settings_config).toContain('https://two.example')
+    expect(raw.settings_config).toContain('sk-demo-two')
+    expect(raw.settings_config).not.toContain('broken.example')
+    expect(raw.is_default).toBe(1)
+    expect(raw.updated_at).toBe(60_000)
+    const snapProvider = svc.getSnapshot().providers.find((p) => p.id === saved.id)!
+    expect(snapProvider.name).toBe('Default One')
+    expect(snapProvider.baseUrl).toBe('https://two.example')
+    expect(snapProvider.defaultModel).toBe('model-two')
+    expect(snapProvider.settingsConfig).toMatchObject({ env: { ANTHROPIC_AUTH_TOKEN: 'sk-demo-two' } })
+    expect(events.filter((e) => e.type === 'providers-changed').length).toBe(eventsBefore + 1)
+    expect(fs.readFileSync(settingsPath, 'utf8')).toBe('{ broken json')
+  })
+
+  it('recomputeCost 在 usage.model 与 task.model 均为空时回退到 provider.defaultModel', () => {
+    const { svc, db } = makeSvc({
+      seed: (db) =>
+        seedProvider(db, {
+          id: 'c1',
+          appType: 'claude',
+          name: 'Claude Default',
+          config: {
+            env: { ANTHROPIC_BASE_URL: 'https://demo.example', ANTHROPIC_AUTH_TOKEN: 'sk-demo' }
+          },
+          defaultModel: 'claude-fallback',
+          isDefault: true,
+          costMultiplier: 2
+        })
+    })
+    const t = createTask(
+      db,
+      {
+        title: 'fallback',
+        prompt: 'p',
+        workdir: 'C:\\demo',
+        agent: 'claude',
+        providerId: 'c1',
+        providerName: 'Claude Default',
+        model: null
+      },
+      { queueOrder: 1 }
+    )
+    addUsageDelta(db, t.id, { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }, 1000)
+    const r = svc.saveModelPrice({
+      modelId: 'claude-fallback',
+      inputPerMillion: 3,
+      outputPerMillion: 0,
+      cacheReadPerMillion: 0,
+      cacheCreationPerMillion: 0
+    })
+    expect(r.ok).toBe(true)
+    expect(getUsage(db, t.id)).toMatchObject({ costUsd: 6, costUnknown: false })
+  })
+
+  it('opencode 使用 provider.defaultModel 并自动补全 provider key 前缀', () => {
+    const { svc, spawned } = makeSvc()
+    const saved = svc.saveProvider({
+      agent: 'opencode',
+      name: 'Acme',
+      baseUrl: 'https://oc.example/v1',
+      apiKey: 'sk-demo-oc',
+      npm: '@ai-sdk/openai-compatible',
+      defaultModel: 'oc-m1',
+      models: ['oc-m1']
+    }).provider!
+    svc.createTasks([input('oc default', { agent: 'opencode', providerId: saved.id })])
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].args).toEqual(['run', '-m', 'acme/oc-m1', 'oc default'])
+
+    svc.createTasks([input('oc explicit prefixed', { agent: 'opencode', providerId: saved.id, model: 'acme/oc-m2' })])
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1].args).toEqual(['run', '-m', 'acme/oc-m2', 'oc explicit prefixed'])
+
+    svc.createTasks([input('oc explicit bare', { agent: 'opencode', providerId: saved.id, model: 'oc-m3' })])
+    expect(spawned).toHaveLength(3)
+    expect(spawned[2].args).toEqual(['run', '-m', 'acme/oc-m3', 'oc explicit bare'])
+  })
+
+  it('codex models 清空后保存默认 Provider 会移除 catalog 引用与文件', () => {
+    const { svc, dir } = makeSvc()
+    const saved = svc.saveProvider({
+      agent: 'codex',
+      name: 'Codex One',
+      baseUrl: 'https://codex.example/v1',
+      apiKey: 'sk-demo-codex',
+      defaultModel: 'gpt-m1',
+      models: ['gpt-m1']
+    }).provider!
+    const configPath = path.join(dir, 'home', '.codex', 'config.toml')
+    const catalogPath = path.join(dir, 'home', '.codex', 'agent-panel-model-catalog.json')
+    expect(svc.setDefaultProvider('codex', saved.id).ok).toBe(true)
+    expect(JSON.parse(fs.readFileSync(catalogPath, 'utf8'))).toEqual({
+      models: [{ model: 'gpt-m1', displayName: 'gpt-m1' }]
+    })
+    const first = parseToml(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(first.model_catalog_json).toBe('agent-panel-model-catalog.json')
+
+    const updated = svc.saveProvider({
+      id: saved.id,
+      agent: 'codex',
+      name: 'Codex One',
+      defaultModel: '',
+      models: []
+    })
+    expect(updated.ok).toBe(true)
+    expect(updated.provider).toBeDefined()
+    const snapshotProvider = svc.getSnapshot().providers.find((p) => p.id === saved.id)!
+    expect(snapshotProvider.models).toEqual([])
+    expect(snapshotProvider.settingsConfig.modelCatalog).toBeUndefined()
+
+    const second = parseToml(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(second.model_catalog_json).toBeUndefined()
+    expect(fs.existsSync(catalogPath)).toBe(false)
+    expect(
+      fs.readFileSync(path.join(dir, 'backups', 'config-50000-1', 'codex-model-catalog.json'), 'utf8')
+    ).toContain('gpt-m1')
+  })
+
+  it('startTask/recomputeCost 在 defaultModel 为空时回退到 provider.models[0]', () => {
+    const { svc, db, spawned } = makeSvc({
+      seed: (db) => {
+        // opencode raw config 只有 provider models、无 model 字段：列与推导 defaultModel 均为 null
+        seedProvider(db, {
+          id: 'o1',
+          appType: 'opencode',
+          name: 'foo',
+          config: {
+            config: JSON.stringify({
+              provider: {
+                foo: {
+                  options: { baseURL: 'https://oc.example/v1' },
+                  models: { m1: { name: 'M1' } }
+                }
+              }
+            })
+          },
+          isDefault: true
+        })
+      }
+    })
+    const seeded = svc.getSnapshot().providers.find((p) => p.id === 'o1')!
+    expect(seeded.defaultModel).toBeNull()
+    expect(seeded.models).toEqual(['foo/m1'])
+
+    svc.createTasks([input('oc list fallback', { agent: 'opencode', providerId: 'o1' })])
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0].args).toEqual(['run', '-m', 'foo/m1', 'oc list fallback'])
+
+    const t = createTask(
+      db,
+      { title: 'oc cost', prompt: 'p', workdir: 'C:\\demo', agent: 'opencode', providerId: 'o1', providerName: 'foo', model: null },
+      { queueOrder: 10 }
+    )
+    addUsageDelta(db, t.id, { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }, 1000)
+    const priced = svc.saveModelPrice({
+      modelId: 'foo/m1',
+      inputPerMillion: 4,
+      outputPerMillion: 0,
+      cacheReadPerMillion: 0,
+      cacheCreationPerMillion: 0
+    })
+    expect(priced.ok).toBe(true)
+    expect(getUsage(db, t.id)).toMatchObject({ costUsd: 4, costUnknown: false })
   })
 })

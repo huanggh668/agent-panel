@@ -268,6 +268,218 @@ describe('providerStore CRUD', () => {
     expect(snap.providers[0].baseUrl).toBeNull()
     expect(snap.providers[0].hasApiKey).toBe(false)
   })
+
+  it('infers defaultModel from raw config when column is NULL and keeps raw hidden after redaction', () => {
+    const db = newDb()
+    const insert = db.prepare(
+      `INSERT INTO providers (id, agent, name, default_model, settings_config, cost_multiplier, is_default, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    insert.run(
+      'c-imp',
+      'claude',
+      'Imported Claude',
+      null,
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: 'https://claude.example.com',
+          ANTHROPIC_AUTH_TOKEN: 'test-secret-token-1',
+          ANTHROPIC_MODEL: 'claude-imported'
+        }
+      }),
+      1,
+      0,
+      0,
+      1,
+      1
+    )
+    insert.run(
+      'o-imp',
+      'opencode',
+      'Imported OC',
+      null,
+      JSON.stringify({
+        config: JSON.stringify({
+          provider: {
+            acme: {
+              options: { baseURL: 'https://oc.example.com/v1', apiKey: 'sk-demo-oc' },
+              models: { 'oc-m1': {} }
+            }
+          },
+          model: 'acme/oc-m1'
+        })
+      }),
+      1,
+      0,
+      1,
+      1,
+      1
+    )
+    insert.run(
+      'x-imp',
+      'codex',
+      'Imported Codex',
+      null,
+      JSON.stringify({
+        auth: { OPENAI_API_KEY: 'sk-demo-codex' },
+        config: 'model = "gpt-imported"\nmodel_provider = "custom"\n'
+      }),
+      1,
+      0,
+      2,
+      1,
+      1
+    )
+    insert.run(
+      'p-imp',
+      'pi',
+      'Imported Pi',
+      null,
+      JSON.stringify({
+        name: 'pi-one',
+        baseUrl: 'https://pi.example.com/v1',
+        apiKey: 'sk-demo-pi',
+        models: [{ id: 'pi-m1', name: 'Pi M1' }]
+      }),
+      1,
+      0,
+      3,
+      1,
+      1
+    )
+
+    const snap = loadProviderSnapshot(db, 5)
+    const byId = new Map(snap.providers.map((p) => [p.id, p]))
+    expect(byId.get('c-imp')?.defaultModel).toBe('claude-imported')
+    expect(byId.get('o-imp')?.defaultModel).toBe('acme/oc-m1')
+    expect(byId.get('x-imp')?.defaultModel).toBe('gpt-imported')
+    expect(byId.get('p-imp')?.defaultModel).toBe('pi-m1')
+
+    const redacted = redactSnapshot(snap)
+    const text = JSON.stringify(redacted)
+    for (const secret of ['test-secret-token-1', 'sk-demo-oc', 'sk-demo-codex', 'sk-demo-pi']) {
+      expect(text).not.toContain(secret)
+    }
+    for (const p of redacted.providers) expect(p.settingsConfig).toEqual({})
+    expect(redacted.providers.find((p) => p.id === 'c-imp')?.defaultModel).toBe('claude-imported')
+    expect(redacted.providers.find((p) => p.id === 'o-imp')?.defaultModel).toBe('acme/oc-m1')
+
+    // 编辑导入 Provider（带推导出的默认模型）后写入列并保留 raw 模型
+    const imported = byId.get('c-imp')!
+    const saved = saveProvider(db, {
+      id: imported.id,
+      agent: 'claude',
+      name: 'Edited Claude',
+      baseUrl: 'https://new.example.com',
+      defaultModel: imported.defaultModel ?? ''
+    })
+    expect(saved.ok).toBe(true)
+    expect(saved.provider?.defaultModel).toBe('claude-imported')
+    expect(saved.provider?.settingsConfig).toMatchObject({
+      env: {
+        ANTHROPIC_BASE_URL: 'https://new.example.com',
+        ANTHROPIC_AUTH_TOKEN: 'test-secret-token-1',
+        ANTHROPIC_MODEL: 'claude-imported'
+      }
+    })
+    const row = db.prepare('SELECT default_model FROM providers WHERE id = ?').get('c-imp') as {
+      default_model: string | null
+    }
+    expect(row.default_model).toBe('claude-imported')
+  })
+
+  it('falls back to first listed model when defaultModel is blank across agents', () => {
+    const db = newDb()
+    const claude = saveProvider(db, {
+      agent: 'claude',
+      name: 'C',
+      baseUrl: 'https://c.example',
+      apiKey: 'sk-demo-c',
+      models: [' m1 ', 'm2'],
+      defaultModel: ''
+    }).provider!
+    expect(claude.defaultModel).toBe('m1')
+    expect(claude.settingsConfig.env).toMatchObject({ ANTHROPIC_MODEL: 'm1' })
+
+    const codex = saveProvider(db, {
+      agent: 'codex',
+      name: 'X',
+      baseUrl: 'https://x.example/v1',
+      apiKey: 'sk-demo-x',
+      models: ['gpt-a'],
+      defaultModel: '  '
+    }).provider!
+    expect(codex.defaultModel).toBe('gpt-a')
+    expect(codex.settingsConfig.config).toContain('model = "gpt-a"')
+
+    const oc = saveProvider(db, {
+      agent: 'opencode',
+      name: 'foo',
+      baseUrl: 'https://oc.example/v1',
+      apiKey: 'sk-demo-oc',
+      models: ['foo/m1'],
+      defaultModel: ''
+    }).provider!
+    expect(oc.defaultModel).toBe('foo/m1')
+    const ocConfig = JSON.parse(oc.settingsConfig.config as string) as {
+      model: string
+      provider: Record<string, { models: Record<string, unknown> }>
+    }
+    expect(ocConfig.model).toBe('foo/m1')
+    expect(Object.keys(ocConfig.provider.foo.models)).toEqual(['m1'])
+    expect(oc.models).toEqual(['foo/m1'])
+
+    const pi = saveProvider(db, {
+      agent: 'pi',
+      name: 'P',
+      baseUrl: 'https://pi.example/v1',
+      apiKey: 'sk-demo-pi',
+      models: ['pi-a'],
+      defaultModel: ''
+    }).provider!
+    expect(pi.defaultModel).toBe('pi-a')
+  })
+
+  it('round-trips opencode prefixed models when editing', () => {
+    const db = newDb()
+    const created = saveProvider(db, {
+      agent: 'opencode',
+      name: 'foo',
+      baseUrl: 'https://foo.example/v1',
+      apiKey: 'sk-demo-foo',
+      models: ['m1'],
+      defaultModel: 'm1'
+    }).provider!
+    const raw1 = JSON.parse(created.settingsConfig.config as string) as {
+      provider: Record<string, { models: Record<string, unknown> }>
+      model: string
+    }
+    expect(Object.keys(raw1.provider.foo.models)).toEqual(['m1'])
+    expect(raw1.model).toBe('foo/m1')
+    expect(created.models).toEqual(['foo/m1'])
+    expect(created.defaultModel).toBe('m1')
+
+    const snapProvider = loadProviderSnapshot(db).providers[0]
+    expect(snapProvider.models).toEqual(['foo/m1'])
+    const edited = saveProvider(db, {
+      id: snapProvider.id,
+      agent: 'opencode',
+      name: 'Renamed',
+      costMultiplier: 2,
+      models: snapProvider.models,
+      defaultModel: snapProvider.models[0]
+    }).provider!
+    expect(edited.name).toBe('Renamed')
+    expect(edited.costMultiplier).toBe(2)
+    expect(edited.defaultModel).toBe('foo/m1')
+    const raw2 = JSON.parse(edited.settingsConfig.config as string) as {
+      provider: Record<string, { models: Record<string, unknown> }>
+      model: string
+    }
+    expect(Object.keys(raw2.provider.foo.models)).toEqual(['m1'])
+    expect(raw2.model).toBe('foo/m1')
+    expect(edited.models).toEqual(['foo/m1'])
+  })
 })
 
 describe('redactSnapshot', () => {

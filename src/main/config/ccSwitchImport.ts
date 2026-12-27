@@ -140,6 +140,14 @@ function safeErrorMessage(err: unknown): string {
   return `导入 cc-switch 配置失败：${msg.slice(0, 300)}`
 }
 
+function markMigrated(db: DB): void {
+  try {
+    setSetting(db, CCSWITCH_MIGRATED_KEY, '1')
+  } catch {
+    // 迁移标记写入失败不影响本次导入结果，也不抛出
+  }
+}
+
 export function ensureCcSwitchMigrated(
   db: DB,
   ccSwitchDir: string,
@@ -158,27 +166,44 @@ export function ensureCcSwitchMigrated(
     const existing = db.prepare('SELECT COUNT(*) AS c FROM providers').get() as { c: number } | undefined
     if (existing && existing.c > 0) {
       // 已有面板 Provider 数据：不导入，避免覆盖用户配置
+      markMigrated(db)
       return { imported: false, providers: 0, prices: 0 }
     }
 
     const dbFile = path.join(ccSwitchDir, 'cc-switch.db')
-    if (!fs.existsSync(dbFile)) return { imported: false, providers: 0, prices: 0 }
+    if (!fs.existsSync(dbFile)) {
+      // 无 cc-switch 数据库属于确定无需导入的情形，写标记避免每次启动重复检查
+      markMigrated(db)
+      return { imported: false, providers: 0, prices: 0 }
+    }
 
     // 读取 cc-switch 在事务外完成，避免长时间持有写锁
     const data = readCcSwitchData(ccSwitchDir, dbFile)
     if (data.providers.length === 0 && data.prices.size === 0) {
+      markMigrated(db)
       return { imported: false, providers: 0, prices: 0 }
     }
+
+    const existingProviderIds = new Set<string>()
+    for (const row of db.prepare('SELECT id FROM providers').all() as { id: string }[]) {
+      existingProviderIds.add(row.id)
+    }
+    const idCounts = new Map<string, number>()
+    for (const p of data.providers) idCounts.set(p.ccId, (idCounts.get(p.ccId) ?? 0) + 1)
 
     const counts = db.transaction(() => {
       const insertProvider = db.prepare(
         `INSERT INTO providers (id, agent, name, default_model, settings_config, cost_multiplier, is_default, sort_order, created_at, updated_at)
          VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
       )
+      const inserted: { row: NormalizedCcProvider; newId: string }[] = []
       let providerCount = 0
       for (const p of data.providers) {
+        // 唯一且不冲突的 cc-switch id 保留原值，便于历史任务 provider_id 直接对应
+        const keepOldId = !existingProviderIds.has(p.ccId) && (idCounts.get(p.ccId) ?? 0) === 1
+        const newId = keepOldId ? p.ccId : randomUUID()
         insertProvider.run(
-          randomUUID(),
+          newId,
           p.agent,
           p.name,
           p.settingsConfig,
@@ -188,7 +213,16 @@ export function ensureCcSwitchMigrated(
           now,
           now
         )
+        inserted.push({ row: p, newId })
         providerCount += 1
+      }
+
+      // 先插 providers 再按 agent 把旧 id 的历史任务指向新 id（保留的行无需改动）
+      const remapTasks = db.prepare(
+        'UPDATE tasks SET provider_id = ?, provider_name = ? WHERE provider_id = ? AND agent = ?'
+      )
+      for (const { row, newId } of inserted) {
+        if (newId !== row.ccId) remapTasks.run(newId, row.name, row.ccId, row.agent)
       }
 
       const insertPrice = db.prepare(
@@ -210,18 +244,14 @@ export function ensureCcSwitchMigrated(
       return { providerCount, priceCount }
     })()
 
+    markMigrated(db)
     return {
       imported: counts.providerCount > 0 || counts.priceCount > 0,
       providers: counts.providerCount,
       prices: counts.priceCount
     }
   } catch (err) {
+    // 读取/写入异常（锁定、损坏、缺表等）不写迁移标记，下次启动可重试
     return { imported: false, providers: 0, prices: 0, error: safeErrorMessage(err) }
-  } finally {
-    try {
-      setSetting(db, CCSWITCH_MIGRATED_KEY, '1')
-    } catch {
-      // 迁移标记写入失败不影响本次导入结果，也不抛出
-    }
   }
 }

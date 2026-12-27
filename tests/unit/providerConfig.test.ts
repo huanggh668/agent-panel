@@ -4,6 +4,7 @@ import {
   buildProviderConfig,
   extractModels,
   extractProviderFields,
+  inferDefaultModel,
   maskSecrets,
   providerKeyFor,
   restoreSecrets,
@@ -222,6 +223,44 @@ describe('extractProviderFields', () => {
   })
 })
 
+describe('inferDefaultModel', () => {
+  it('infers default models from raw config for all four agents', () => {
+    expect(
+      inferDefaultModel('claude', {
+        env: { ANTHROPIC_MODEL: ' m-direct ', ANTHROPIC_DEFAULT_SONNET_MODEL: 'm-sonnet' }
+      })
+    ).toBe('m-direct')
+    expect(
+      inferDefaultModel('claude', {
+        env: { ANTHROPIC_BASE_URL: 'https://x', ANTHROPIC_DEFAULT_SONNET_MODEL: 'm-sonnet' }
+      })
+    ).toBe('m-sonnet')
+    expect(
+      inferDefaultModel('claude', { env: { ANTHROPIC_MODEL: '  ' }, models: [{ id: 'm-list' }] })
+    ).toBe('m-list')
+    expect(inferDefaultModel('claude', { env: 'nope' })).toBeNull()
+
+    expect(inferDefaultModel('codex', { config: 'model = "gpt-toml"\n' })).toBe('gpt-toml')
+    expect(inferDefaultModel('codex', { config: 'model = "  "\n', models: ['gpt-list'] })).toBe('gpt-list')
+    expect(inferDefaultModel('codex', { config: 'not = [', models: ['gpt-list'] })).toBe('gpt-list')
+    expect(inferDefaultModel('codex', {})).toBeNull()
+
+    expect(
+      inferDefaultModel('opencode', {
+        config: JSON.stringify({ provider: { acme: {} }, model: 'acme/oc-m1' })
+      })
+    ).toBe('acme/oc-m1')
+    expect(inferDefaultModel('opencode', { config: { model: 'beta/oc-m2' } })).toBe('beta/oc-m2')
+    expect(
+      inferDefaultModel('opencode', { config: JSON.stringify({ provider: { acme: {} } }) })
+    ).toBeNull()
+
+    expect(inferDefaultModel('pi', { models: [{ id: 'pi-a', name: 'A' }, 'pi-b'] })).toBe('pi-a')
+    expect(inferDefaultModel('pi', { models: ['pi-s'] })).toBe('pi-s')
+    expect(inferDefaultModel('pi', { models: [] })).toBeNull()
+  })
+})
+
 describe('providerKeyFor', () => {
   it('generates safe slugs from names', () => {
     expect(providerKeyFor('pi', 'id-1', 'My Provider')).toBe('my-provider')
@@ -357,8 +396,9 @@ describe('maskSecrets / restoreSecrets', () => {
     expect(maskedConfig).toContain('base_url = "https://api.example.com/v1"')
 
     const restored = restoreSecrets('codex', masked, raw)
-    expect(restored).toEqual(raw)
-    const parsed = parseToml(restored.config)
+    expect(restored.auth).toEqual(raw.auth)
+    expect(restored.modelCatalog).toEqual(raw.modelCatalog)
+    const parsed = parseToml(restored.config as string)
     const providers = parsed.model_providers as Record<string, Record<string, unknown>>
     expect(providers.custom.experimental_bearer_token).toBe('test-secret-token-1')
     expect(providers.other.experimental_bearer_token).toBe('test-secret-token-2')
@@ -367,7 +407,7 @@ describe('maskSecrets / restoreSecrets', () => {
     const edited = JSON.parse(JSON.stringify(masked)) as { config: string; auth: Record<string, unknown> }
     edited.config = edited.config.replace('model = "gpt-demo"', 'model = "gpt-new"')
     const restoredEdit = restoreSecrets('codex', edited, raw)
-    const parsedEdit = parseToml(restoredEdit.config)
+    const parsedEdit = parseToml(restoredEdit.config as string)
     expect(parsedEdit.model).toBe('gpt-new')
     expect(
       (parsedEdit.model_providers as Record<string, Record<string, unknown>>).custom.experimental_bearer_token
@@ -377,7 +417,7 @@ describe('maskSecrets / restoreSecrets', () => {
     const replaced = JSON.parse(JSON.stringify(masked)) as { config: string }
     replaced.config = replaced.config.replace(`"${MASK}"`, '"new-bearer-token-3"')
     const restoredNew = restoreSecrets('codex', replaced, raw)
-    const parsedNew = parseToml(restoredNew.config)
+    const parsedNew = parseToml(restoredNew.config as string)
     expect(
       (parsedNew.model_providers as Record<string, Record<string, unknown>>).custom.experimental_bearer_token
     ).toBe('new-bearer-token-3')
@@ -386,33 +426,144 @@ describe('maskSecrets / restoreSecrets', () => {
     const noMask = 'model = "gpt-demo"\n'
     expect(restoreSecrets('codex', { config: noMask }, raw)).toEqual({ config: noMask })
 
-    // 找不到 existing 时替换为空字符串，保持 TOML 合法
+    // 找不到 existing 时删除敏感键，保持 TOML 合法
     const missing = restoreSecrets(
       'codex',
       { config: `model_provider = "custom"\n[model_providers.custom]\nexperimental_bearer_token = "${MASK}"\n` },
       null
     )
-    const parsedMissing = parseToml(missing.config)
-    expect(
-      (parsedMissing.model_providers as Record<string, Record<string, unknown>>).custom
-        .experimental_bearer_token
-    ).toBe('')
+    const parsedMissing = parseToml(missing.config as string)
+    const missingCustom = (parsedMissing.model_providers as Record<string, Record<string, unknown>>).custom
+    expect(missingCustom).toEqual({})
+    expect(Object.prototype.hasOwnProperty.call(missingCustom, 'experimental_bearer_token')).toBe(false)
 
-    // 单引号与 dotted key 同样脱敏/还原
+    // 单引号与 dotted key 同样结构化脱敏/还原
     const single: Record<string, unknown> = {
       config: "model_provider = 'custom'\n[model_providers.custom]\nexperimental_bearer_token = 'single-token-1'\n"
     }
     const singleMasked = maskSecrets('codex', single)
-    expect(singleMasked.config).toContain(`experimental_bearer_token = '${MASK}'`)
+    const singleMaskedToml = parseToml(singleMasked.config as string)
+    expect(
+      (singleMaskedToml.model_providers as Record<string, Record<string, unknown>>).custom
+        .experimental_bearer_token
+    ).toBe(MASK)
     expect(JSON.stringify(singleMasked)).not.toContain('single-token-1')
-    expect(restoreSecrets('codex', singleMasked, single).config).toBe(single.config)
+    const singleRestored = restoreSecrets('codex', singleMasked, single)
+    expect(parseToml(singleRestored.config as string)).toEqual(parseToml(single.config as string))
 
     const dotted: Record<string, unknown> = {
       config: 'model_provider = "custom"\nmodel_providers.custom.experimental_bearer_token = "dotted-token-1"\n'
     }
     const dottedMasked = maskSecrets('codex', dotted)
     expect(JSON.stringify(dottedMasked)).not.toContain('dotted-token-1')
-    expect(restoreSecrets('codex', dottedMasked, dotted).config).toBe(dotted.config)
+    const dottedRestored = restoreSecrets('codex', dottedMasked, dotted)
+    expect(parseToml(dottedRestored.config as string)).toEqual(parseToml(dotted.config as string))
+  })
+
+  it('structurally masks/restores codex TOML inline tables, arrays and array-of-tables', () => {
+    const rawConfig =
+      [
+        'model = "gpt-demo"',
+        'note = "keep •••••••• inside"',
+        '',
+        '[model_providers.custom]',
+        'base_url = "https://api.example.com/v1"',
+        'headers = { Authorization = "Bearer test-secret-token-1", "X-Custom" = "keep" }',
+        'api_keys = ["key-one", "key-two"]',
+        'extra = { token = "inline-token", label = "keep-label" }',
+        '',
+        '[[profiles]]',
+        'name = "work"',
+        'api_key = "profile-secret-1"',
+        'nested = { password = "pw-secret", note = "visible" }',
+        '',
+        '[[profiles]]',
+        'name = "personal"',
+        'api_key = "profile-secret-2"',
+        'models = [{ model = "m1", apiKey = "array-table-secret" }]'
+      ].join('\n') + '\n'
+    const raw: Record<string, unknown> = {
+      auth: { OPENAI_API_KEY: 'sk-demo-123' },
+      config: rawConfig,
+      modelCatalog: { models: [{ model: 'gpt-demo' }] }
+    }
+    const masked = maskSecrets('codex', raw)
+    const text = JSON.stringify(masked)
+    for (const secret of [
+      'test-secret-token-1',
+      'key-one',
+      'key-two',
+      'inline-token',
+      'profile-secret-1',
+      'pw-secret',
+      'profile-secret-2',
+      'array-table-secret',
+      'sk-demo-123',
+      'Bearer'
+    ]) {
+      expect(text).not.toContain(secret)
+    }
+    expect(text).toContain('keep-label')
+    expect(text).toContain('visible')
+
+    const maskedToml = parseToml(masked.config as string) as {
+      model: string
+      note: string
+      model_providers: {
+        custom: {
+          base_url: string
+          headers: Record<string, string>
+          api_keys: string[]
+          extra: Record<string, string>
+        }
+      }
+      profiles: {
+        name: string
+        api_key: string
+        nested?: Record<string, string>
+        models?: Record<string, string>[]
+      }[]
+    }
+    expect(maskedToml.model).toBe('gpt-demo')
+    expect(maskedToml.note).toBe('keep •••••••• inside')
+    expect(maskedToml.model_providers.custom.base_url).toBe('https://api.example.com/v1')
+    expect(maskedToml.model_providers.custom.headers).toEqual({
+      Authorization: MASK,
+      'X-Custom': 'keep'
+    })
+    expect(maskedToml.model_providers.custom.api_keys).toEqual([MASK, MASK])
+    expect(maskedToml.model_providers.custom.extra).toEqual({ token: MASK, label: 'keep-label' })
+    expect(maskedToml.profiles[0].api_key).toBe(MASK)
+    expect(maskedToml.profiles[0].nested).toEqual({ password: MASK, note: 'visible' })
+    expect(maskedToml.profiles[1].models?.[0]).toEqual({ model: 'm1', apiKey: MASK })
+
+    const restored = restoreSecrets('codex', masked, raw)
+    expect(restored.auth).toEqual(raw.auth)
+    expect(restored.modelCatalog).toEqual(raw.modelCatalog)
+    expect(parseToml(restored.config as string)).toEqual(parseToml(rawConfig))
+  })
+
+  it('does not reintroduce old TOML secrets for removed keys and blanks missing array entries', () => {
+    const existing: Record<string, unknown> = {
+      config:
+        'model_provider = "custom"\n[model_providers.custom]\nbase_url = "https://old.example/v1"\nexperimental_bearer_token = "old-token"\n[extra]\napi_key = "old-extra"\n'
+    }
+    const submitted: Record<string, unknown> = {
+      config:
+        'model_provider = "custom"\n[model_providers.custom]\nbase_url = "https://new.example/v1"\nexperimental_bearer_token = "••••••••"\n'
+    }
+    const restored = restoreSecrets('codex', submitted, existing)
+    const parsed = parseToml(restored.config as string) as {
+      model_providers: { custom: { base_url: string; experimental_bearer_token: string } }
+      extra?: unknown
+    }
+    expect(parsed.model_providers.custom.base_url).toBe('https://new.example/v1')
+    expect(parsed.model_providers.custom.experimental_bearer_token).toBe('old-token')
+    expect(parsed.extra).toBeUndefined()
+    expect(JSON.stringify(restored)).not.toContain('old-extra')
+
+    const missingArray = restoreSecrets('codex', { config: `api_keys = ["${MASK}", "kept"]\n` }, null)
+    expect(parseToml(missingArray.config as string)).toEqual({ api_keys: ['', 'kept'] })
   })
 
   it('masks and restores pi and opencode configs', () => {
@@ -826,7 +977,8 @@ describe('buildProviderConfig', () => {
             '',
             '[model_providers.custom]',
             'base_url = "https://old.example.com/v1"'
-          ].join('\n')
+          ].join('\n'),
+          modelCatalog: { models: [{ model: 'old-model' }] }
         },
         input: {
           agent: 'codex',
@@ -842,7 +994,32 @@ describe('buildProviderConfig', () => {
       expect(parsed.model).toBeUndefined()
       const custom = (parsed.model_providers as Record<string, Record<string, unknown>>).custom
       expect(custom.base_url).toBeUndefined()
-      expect(cleared.modelCatalog).toEqual({ models: [] })
+      // models 清洗为空数组时删除 modelCatalog，而不是写入空 models
+      expect(cleared.modelCatalog).toBeUndefined()
+
+      // 未提供 models 字段时保留原 modelCatalog
+      const keptCatalog = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'Codex',
+        existing: {
+          auth: { OPENAI_API_KEY: 'sk-old-1' },
+          config: 'model = "old-model"\n',
+          modelCatalog: { models: [{ model: 'old-model' }] }
+        },
+        input: { agent: 'codex', name: 'Codex', baseUrl: 'https://new.example.com/v1' }
+      })
+      expect(keptCatalog.modelCatalog).toEqual({ models: [{ model: 'old-model' }] })
+
+      // 仅提交空/空白模型也会删除 modelCatalog
+      const blankModels = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'Codex',
+        existing: { modelCatalog: { models: [{ model: 'old-model' }] } },
+        input: { agent: 'codex', name: 'Codex', models: ['  ', ''] }
+      })
+      expect(blankModels.modelCatalog).toBeUndefined()
 
       const fromBad = buildProviderConfig({
         agent: 'codex',
@@ -1166,6 +1343,65 @@ describe('buildProviderConfig', () => {
       expect(Object.keys(parsedChinese.provider)).toEqual(['pxyz12345'])
       expect(parsedChinese.model).toBe('pxyz12345/m1')
     })
+
+    it('normalizes provider key prefix in models keys and preserves existing entries', () => {
+      const created = buildProviderConfig({
+        agent: 'opencode',
+        id: 'id-foo',
+        name: 'foo',
+        existing: null,
+        input: {
+          agent: 'opencode',
+          name: 'foo',
+          baseUrl: 'https://foo.example/v1',
+          models: ['m1'],
+          defaultModel: ''
+        }
+      })
+      const parsed = JSON.parse(created.config as string) as {
+        provider: Record<string, { models: Record<string, unknown> }>
+        model: string
+      }
+      expect(Object.keys(parsed.provider.foo.models)).toEqual(['m1'])
+      // 空 defaultModel 回退到 models[0]
+      expect(parsed.model).toBe('foo/m1')
+
+      const existing: Record<string, unknown> = {
+        config: JSON.stringify({
+          provider: {
+            foo: {
+              models: {
+                m1: { name: 'Custom M1', extra: 'keep' },
+                'foo/m2': { name: 'Legacy M2', limit: 5 }
+              }
+            }
+          },
+          model: 'foo/m1'
+        })
+      }
+      const edited = buildProviderConfig({
+        agent: 'opencode',
+        id: 'id-foo',
+        name: 'Renamed',
+        existing,
+        input: {
+          agent: 'opencode',
+          name: 'Renamed',
+          models: ['foo/m1', 'foo/m2', 'm3'],
+          defaultModel: 'foo/m2'
+        }
+      })
+      const parsedEdit = JSON.parse(edited.config as string) as {
+        provider: Record<string, { models: Record<string, unknown> }>
+        model: string
+      }
+      expect(Object.keys(parsedEdit.provider.foo.models)).toEqual(['m1', 'm2', 'm3'])
+      expect(parsedEdit.provider.foo.models.m1).toEqual({ name: 'Custom M1', extra: 'keep' })
+      expect(parsedEdit.provider.foo.models.m2).toEqual({ name: 'Legacy M2', limit: 5 })
+      expect(parsedEdit.provider.foo.models.m3).toEqual({ name: 'm3' })
+      expect(parsedEdit.model).toBe('foo/m2')
+      expect(Object.keys(parsedEdit.provider.foo.models).some((k) => k.includes('/'))).toBe(false)
+    })
   })
 
   describe('advanced config', () => {
@@ -1201,7 +1437,8 @@ describe('buildProviderConfig', () => {
       expect(built).toEqual({
         env: {
           ANTHROPIC_AUTH_TOKEN: 'test-secret-token-1',
-          ANTHROPIC_BASE_URL: 'https://new.example.com'
+          ANTHROPIC_BASE_URL: 'https://new.example.com',
+          ANTHROPIC_MODEL: 'ignored-in-config'
         },
         custom: { nested: true },
         extra: 'added'
@@ -1237,6 +1474,133 @@ describe('buildProviderConfig', () => {
         }
       })
       expect((cleared.env as Record<string, unknown>).ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+    })
+
+    it('applies effective defaultModel to raw in advanced mode and clears when explicitly empty', () => {
+      const claudeExisting: Record<string, unknown> = {
+        env: { ANTHROPIC_AUTH_TOKEN: 'test-token-1', ANTHROPIC_MODEL: 'old-claude-model' }
+      }
+      const claudeMasked = maskSecrets('claude', claudeExisting)
+      const claudeUpdated = buildProviderConfig({
+        agent: 'claude',
+        id: 'id-1',
+        name: 'C',
+        existing: claudeExisting,
+        input: {
+          agent: 'claude',
+          name: 'C',
+          useAdvanced: true,
+          advancedConfig: claudeMasked,
+          defaultModel: 'new-claude-model'
+        }
+      })
+      expect((claudeUpdated.env as Record<string, unknown>).ANTHROPIC_MODEL).toBe('new-claude-model')
+      expect((claudeUpdated.env as Record<string, unknown>).ANTHROPIC_AUTH_TOKEN).toBe('test-token-1')
+      const claudeCleared = buildProviderConfig({
+        agent: 'claude',
+        id: 'id-1',
+        name: 'C',
+        existing: claudeExisting,
+        input: {
+          agent: 'claude',
+          name: 'C',
+          useAdvanced: true,
+          advancedConfig: claudeMasked,
+          defaultModel: ''
+        }
+      })
+      expect((claudeCleared.env as Record<string, unknown>).ANTHROPIC_MODEL).toBeUndefined()
+      expect((claudeCleared.env as Record<string, unknown>).ANTHROPIC_AUTH_TOKEN).toBe('test-token-1')
+
+      const codexExisting: Record<string, unknown> = {
+        auth: { OPENAI_API_KEY: 'sk-demo-codex' },
+        config:
+          'model = "old-codex-model"\nmodel_provider = "custom"\n\n[model_providers.custom]\nbase_url = "https://x.example/v1"\n'
+      }
+      const codexMasked = maskSecrets('codex', codexExisting)
+      const codexUpdated = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'X',
+        existing: codexExisting,
+        input: {
+          agent: 'codex',
+          name: 'X',
+          useAdvanced: true,
+          advancedConfig: codexMasked,
+          defaultModel: 'new-codex-model'
+        }
+      })
+      expect(parseToml(codexUpdated.config).model).toBe('new-codex-model')
+      const codexCleared = buildProviderConfig({
+        agent: 'codex',
+        id: 'id-1',
+        name: 'X',
+        existing: codexExisting,
+        input: {
+          agent: 'codex',
+          name: 'X',
+          useAdvanced: true,
+          advancedConfig: codexMasked,
+          defaultModel: ''
+        }
+      })
+      expect(parseToml(codexCleared.config).model).toBeUndefined()
+
+      const ocExisting: Record<string, unknown> = {
+        config: JSON.stringify({
+          provider: {
+            acme: {
+              options: { baseURL: 'https://x.example/v1', apiKey: 'sk-demo-oc' },
+              models: { m1: {} }
+            }
+          },
+          model: 'acme/m1'
+        })
+      }
+      const ocMasked = maskSecrets('opencode', ocExisting)
+      const ocUpdated = buildProviderConfig({
+        agent: 'opencode',
+        id: 'id-1',
+        name: 'O',
+        existing: ocExisting,
+        input: {
+          agent: 'opencode',
+          name: 'O',
+          useAdvanced: true,
+          advancedConfig: ocMasked,
+          defaultModel: 'm2'
+        }
+      })
+      expect((JSON.parse(ocUpdated.config as string) as { model: string }).model).toBe('acme/m2')
+      const ocIdempotent = buildProviderConfig({
+        agent: 'opencode',
+        id: 'id-1',
+        name: 'O',
+        existing: ocExisting,
+        input: {
+          agent: 'opencode',
+          name: 'O',
+          useAdvanced: true,
+          advancedConfig: ocMasked,
+          defaultModel: 'acme/m2'
+        }
+      })
+      expect((JSON.parse(ocIdempotent.config as string) as { model: string }).model).toBe('acme/m2')
+      const ocCleared = buildProviderConfig({
+        agent: 'opencode',
+        id: 'id-1',
+        name: 'O',
+        existing: ocExisting,
+        input: {
+          agent: 'opencode',
+          name: 'O',
+          useAdvanced: true,
+          advancedConfig: ocMasked,
+          defaultModel: ''
+        }
+      })
+      expect((JSON.parse(ocCleared.config as string) as { model?: string }).model).toBeUndefined()
     })
 
     it('restores codex, pi and opencode advanced configs and applies explicit apiKey changes', () => {

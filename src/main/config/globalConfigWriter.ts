@@ -3,7 +3,7 @@ import path from 'node:path'
 import { stringify as stringifyToml } from 'smol-toml'
 import { isAgentKind } from '../../shared/defaults'
 import type { AgentKind, ProviderInfo } from '../../shared/types'
-import { buildOpenCodeConfig } from '../sessions/opencodeLaunch'
+import { buildOpenCodeConfig, openCodeProviderKey, resolveOpenCodeModelRef } from '../sessions/opencodeLaunch'
 import { ompModelRef, ompProviderKey } from '../sessions/ompLaunch'
 import {
   backupFiles,
@@ -21,6 +21,20 @@ import {
 } from './configWriteUtils'
 
 export const MANAGED_CODEX_CATALOG = 'agent-panel-model-catalog.json'
+export const LEGACY_CODEX_CATALOG = 'cc-switch-model-catalog.json'
+
+function isManagedCodexCatalogName(value: unknown): boolean {
+  return value === MANAGED_CODEX_CATALOG || value === LEGACY_CODEX_CATALOG
+}
+
+/** 防御性判断 modelCatalog 是否有可写内容：`{ models: [] }` 视为无 catalog。 */
+function hasCatalogContent(catalog: unknown): boolean {
+  if (!isPlainObject(catalog)) return false
+  if (Object.prototype.hasOwnProperty.call(catalog, 'models')) {
+    return Array.isArray(catalog.models) && catalog.models.length > 0
+  }
+  return Object.keys(catalog).length > 0
+}
 
 // ---------------------------------------------------------------------------
 // Claude settings.json 合并
@@ -121,7 +135,7 @@ export function reconcileCodexCatalog(
 ): { toml: string; removedManagedCatalog: boolean } {
   if (!hasCatalog) {
     const obj = parseTomlObject(mergedToml, '合并后的 Codex 配置')
-    if (obj.model_catalog_json !== MANAGED_CODEX_CATALOG) {
+    if (!isManagedCodexCatalogName(obj.model_catalog_json)) {
       return { toml: mergedToml, removedManagedCatalog: false }
     }
     const next: Record<string, unknown> = {}
@@ -204,7 +218,6 @@ export function mergeOpenCodeGlobalConfig(
 ): Record<string, unknown> {
   const config = buildOpenCodeConfig(provider)
   const merged = deepMerge(existing, config ?? {})
-  const configProvider = config && isPlainObject(config.provider) ? config.provider : null
   const mergedProvider = isPlainObject(merged.provider) ? merged.provider : null
 
   const resolved =
@@ -216,13 +229,12 @@ export function mergeOpenCodeGlobalConfig(
     throw new Error('请先为该 Provider 设置默认模型或模型列表')
   }
 
-  const configKeys = configProvider ? Object.keys(configProvider) : []
+  const providerKey = openCodeProviderKey(provider)
   const key =
-    configKeys.length > 0
-      ? configKeys[0]
-      : mergedProvider && Object.keys(mergedProvider).length > 0
-        ? Object.keys(mergedProvider)[0]
-        : null
+    providerKey ??
+    (mergedProvider && Object.keys(mergedProvider).length > 0
+      ? Object.keys(mergedProvider)[0]
+      : null)
 
   let finalModel: string
   if (key && resolved.startsWith(`${key}/`)) {
@@ -230,14 +242,122 @@ export function mergeOpenCodeGlobalConfig(
   } else if (resolved.includes('/')) {
     const head = resolved.slice(0, resolved.indexOf('/'))
     const headIsProvider = mergedProvider !== null && Object.prototype.hasOwnProperty.call(mergedProvider, head)
-    finalModel = key === null || headIsProvider ? resolved : `${key}/${resolved}`
+    finalModel =
+      key === null || headIsProvider
+        ? resolved
+        : (providerKey !== null ? resolveOpenCodeModelRef(provider, resolved) : null) ?? `${key}/${resolved}`
   } else if (key) {
-    finalModel = `${key}/${resolved}`
+    finalModel =
+      (providerKey !== null ? resolveOpenCodeModelRef(provider, resolved) : null) ?? `${key}/${resolved}`
   } else {
     throw new Error('无法确定 OpenCode 的 Provider 标识')
   }
   defineOwn(merged, 'model', finalModel)
   return merged
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode JSONC 解析（用于全局 opencode.json(c) 读取）
+// ---------------------------------------------------------------------------
+
+function stripJsonComments(text: string): string {
+  let out = ''
+  let i = 0
+  const len = text.length
+  while (i < len) {
+    const ch = text[i]
+    if (ch === '"') {
+      out += ch
+      i += 1
+      while (i < len) {
+        const c = text[i]
+        out += c
+        i += 1
+        if (c === '\\') {
+          if (i < len) {
+            out += text[i]
+            i += 1
+          }
+        } else if (c === '"') {
+          break
+        }
+      }
+      continue
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2
+      while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+      continue
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2
+      while (i < len && !(text[i] === '*' && text[i + 1] === '/')) i += 1
+      i = Math.min(len, i + 2)
+      out += ' '
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+function stripTrailingCommas(text: string): string {
+  let out = ''
+  let i = 0
+  const len = text.length
+  while (i < len) {
+    const ch = text[i]
+    if (ch === '"') {
+      out += ch
+      i += 1
+      while (i < len) {
+        const c = text[i]
+        out += c
+        i += 1
+        if (c === '\\') {
+          if (i < len) {
+            out += text[i]
+            i += 1
+          }
+        } else if (c === '"') {
+          break
+        }
+      }
+      continue
+    }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < len && /\s/.test(text[j])) j += 1
+      if (text[j] === '}' || text[j] === ']') {
+        i += 1
+        continue
+      }
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+/** 解析 JSONC：去 BOM、移除字符串外的注释与尾随逗号后执行 JSON.parse。 */
+export function parseJsonc(text: string): unknown {
+  const source = text.replace(/^\uFEFF/, '')
+  return JSON.parse(stripTrailingCommas(stripJsonComments(source)))
+}
+
+function readOpenCodeConfigFile(file: string, label: string): Record<string, unknown> {
+  if (!fs.existsSync(file)) return {}
+  const text = fs.readFileSync(file, 'utf8')
+  if (!text.replace(/^\uFEFF/, '').trim()) return {}
+  let parsed: unknown
+  try {
+    parsed = parseJsonc(text)
+  } catch (err) {
+    throw new Error(`${label} 不是合法 JSON：${errMessage(err)}`)
+  }
+  if (!isPlainObject(parsed)) throw new Error(`${label} 必须是 JSON 对象`)
+  return parsed
 }
 
 // ---------------------------------------------------------------------------
@@ -401,24 +521,30 @@ export function applyGlobalDefault(opts: ApplyGlobalDefaultOptions): {
       const configFile = path.join(home, '.codex', 'config.toml')
       const authFile = path.join(home, '.codex', 'auth.json')
       const catalogFile = path.join(home, '.codex', MANAGED_CODEX_CATALOG)
+      const legacyCatalogFile = path.join(home, '.codex', LEGACY_CODEX_CATALOG)
 
       const existingToml = fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : ''
       const providerToml = typeof cfg.config === 'string' ? cfg.config : ''
       const apiKey = extractOpenAiApiKey(cfg.auth)
       const merged = mergeCodexConfig(existingToml, providerToml, apiKey)
-      const hasCatalog = cfg.modelCatalog !== undefined && cfg.modelCatalog !== null
+      const hasCatalog = hasCatalogContent(cfg.modelCatalog)
       const catalogResult = reconcileCodexCatalog(merged.toml, hasCatalog)
 
       backupEntries.push(
         { name: 'codex-config.toml', path: configFile },
         { name: 'codex-auth.json', path: authFile },
-        { name: 'codex-model-catalog.json', path: catalogFile }
+        { name: 'codex-model-catalog.json', path: catalogFile },
+        { name: 'codex-legacy-model-catalog.json', path: legacyCatalogFile }
       )
       ops.push({ path: configFile, content: catalogResult.toml })
       if (hasCatalog) {
         ops.push({ path: catalogFile, content: JSON.stringify(cfg.modelCatalog, null, 2) })
+        if (fs.existsSync(legacyCatalogFile)) {
+          ops.push({ path: legacyCatalogFile, content: null })
+        }
       } else if (catalogResult.removedManagedCatalog) {
-        ops.push({ path: catalogFile, content: null })
+        if (fs.existsSync(catalogFile)) ops.push({ path: catalogFile, content: null })
+        if (fs.existsSync(legacyCatalogFile)) ops.push({ path: legacyCatalogFile, content: null })
       }
 
       const authConfig = isPlainObject(cfg.auth) ? cfg.auth : null
@@ -442,7 +568,7 @@ export function applyGlobalDefault(opts: ApplyGlobalDefaultOptions): {
       const jsonFile = path.join(dir, 'opencode.json')
       const target = fs.existsSync(jsoncFile) ? jsoncFile : jsonFile
       const name = path.basename(target)
-      const existing = readJsonObjectFile(target, name)
+      const existing = readOpenCodeConfigFile(target, name)
       const next = mergeOpenCodeGlobalConfig(existing, provider, opts.defaultModel)
       backupEntries.push({ name, path: target })
       ops.push({ path: target, content: `${JSON.stringify(next, null, 2)}\n` })

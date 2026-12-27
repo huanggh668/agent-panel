@@ -5,6 +5,52 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
+/** 取 Provider 配置的 provider map key（优先 config 里的 provider，其次顶层 provider 映射）。 */
+export function openCodeProviderKey(provider: ProviderInfo): string | null {
+  const cfg = provider.settingsConfig
+  if (!isPlainObject(cfg)) return null
+  let map: Record<string, unknown> | null = null
+  if (typeof cfg.config === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(cfg.config)
+      if (
+        isPlainObject(parsed) &&
+        isPlainObject(parsed.provider) &&
+        Object.keys(parsed.provider).length > 0
+      ) {
+        map = parsed.provider
+      }
+    } catch {
+      // 非法 config 字符串忽略，继续尝试顶层 provider 映射
+    }
+  } else if (
+    isPlainObject(cfg.config) &&
+    isPlainObject(cfg.config.provider) &&
+    Object.keys(cfg.config.provider).length > 0
+  ) {
+    map = cfg.config.provider
+  }
+  if (!map && isPlainObject(cfg.provider) && Object.keys(cfg.provider).length > 0) {
+    map = cfg.provider
+  }
+  if (!map) return null
+  return Object.keys(map)[0] ?? null
+}
+
+/**
+ * 把模型解析为 OpenCode 的 `<provider>/<model>` 引用：
+ * - 空模型返回 null；
+ * - 已带 `${key}/` 前缀时幂等返回；
+ * - 无 provider key 时原样返回。
+ */
+export function resolveOpenCodeModelRef(provider: ProviderInfo, model: string | null): string | null {
+  const raw = typeof model === 'string' ? model.trim() : ''
+  if (!raw) return null
+  const key = openCodeProviderKey(provider)
+  if (!key) return raw
+  return raw.startsWith(`${key}/`) ? raw : `${key}/${raw}`
+}
+
 export function buildOpenCodeConfig(provider: ProviderInfo | null): Record<string, unknown> | null {
   const cfg = provider?.settingsConfig
   if (!isPlainObject(cfg)) return null
@@ -54,8 +100,13 @@ export function buildOpenCodeLaunch(input: {
   const args: string[] = ['run']
   // 当前面板不捕获 opencode sessionId，因此无法恢复；若后续捕获可直接使用 -s。
   if (input.resumeSessionId) args.push('-s', input.resumeSessionId)
-  const model = typeof input.model === 'string' ? input.model.trim() : ''
-  if (model) args.push('-m', model)
+  const rawModel = typeof input.model === 'string' ? input.model.trim() : ''
+  const modelRef = rawModel
+    ? input.provider
+      ? resolveOpenCodeModelRef(input.provider, rawModel)
+      : rawModel
+    : null
+  if (modelRef) args.push('-m', modelRef)
   const prompt = typeof input.prompt === 'string' ? input.prompt : ''
   if (prompt.trim()) args.push(prompt.startsWith('-') ? ` ${prompt}` : prompt)
   return { command: 'opencode', args, env, codexHome: null }

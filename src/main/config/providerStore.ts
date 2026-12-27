@@ -6,6 +6,7 @@ import {
   buildProviderConfig,
   extractModels,
   extractProviderFields,
+  inferDefaultModel,
   maskSecrets,
   validateProviderInput
 } from './providerConfig'
@@ -61,7 +62,7 @@ function rowToProvider(row: ProviderRow): ProviderInfo | null {
     isCurrent: row.is_default === 1,
     endpoints: [],
     models: extractModels(agent, raw),
-    defaultModel: row.default_model ?? null,
+    defaultModel: row.default_model ?? inferDefaultModel(agent, raw),
     baseUrl: fields.baseUrl,
     hasApiKey: fields.hasApiKey,
     api: fields.api,
@@ -117,6 +118,43 @@ export function getProviderRaw(db: DB, id: string): ProviderInfo | null {
   return rowToProvider(row)
 }
 
+/** 保存前的原始行快照，用于默认 Provider 写全局失败时回滚（不触碰 is_default/sort_order/created_at）。 */
+export interface ProviderRowState {
+  id: string
+  name: string
+  defaultModel: string | null
+  settingsConfig: string
+  costMultiplier: number
+  updatedAt: number
+}
+
+export function getProviderRowState(db: DB, id: string): ProviderRowState | null {
+  if (typeof id !== 'string' || !id) return null
+  const row = db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as ProviderRow | undefined
+  if (!row) return null
+  return {
+    id: row.id,
+    name: row.name,
+    defaultModel: row.default_model,
+    settingsConfig: row.settings_config,
+    costMultiplier: row.cost_multiplier,
+    updatedAt: row.updated_at
+  }
+}
+
+export function restoreProviderRowState(db: DB, state: ProviderRowState): void {
+  db.prepare(
+    'UPDATE providers SET name = ?, default_model = ?, settings_config = ?, cost_multiplier = ?, updated_at = ? WHERE id = ?'
+  ).run(
+    state.name,
+    state.defaultModel,
+    state.settingsConfig,
+    state.costMultiplier,
+    state.updatedAt,
+    state.id
+  )
+}
+
 export interface SaveProviderResult {
   ok: boolean
   error?: string
@@ -139,13 +177,22 @@ export function saveProvider(db: DB, input: ProviderInput, now = Date.now()): Sa
   const id = existingRow ? existingRow.id : randomUUID()
   const existingRaw = existingRow ? parseSettingsConfigText(existingRow.settings_config) : null
   const name = input.name.trim()
-  const settingsConfig = buildProviderConfig({ agent: input.agent, id, name, existing: existingRaw, input })
+  const firstListedModel = (input.models ?? []).map((m) => m.trim()).filter(Boolean)[0] ?? ''
   const defaultModel =
     input.defaultModel !== undefined
-      ? input.defaultModel.trim() || null
+      ? input.defaultModel.trim() || firstListedModel || null
       : existingRow
         ? existingRow.default_model ?? null
         : null
+  const configInput: ProviderInput =
+    input.defaultModel !== undefined ? { ...input, defaultModel: defaultModel ?? '' } : input
+  const settingsConfig = buildProviderConfig({
+    agent: input.agent,
+    id,
+    name,
+    existing: existingRaw,
+    input: configInput
+  })
   const costMultiplier =
     input.costMultiplier !== undefined
       ? input.costMultiplier

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { parse as parseToml } from 'smol-toml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  LEGACY_CODEX_CATALOG,
   MANAGED_CODEX_CATALOG,
   applyGlobalDefault,
   buildPiModelsJson,
@@ -12,6 +13,7 @@ import {
   mergeClaudeSettings,
   mergeCodexConfig,
   mergeOpenCodeGlobalConfig,
+  parseJsonc,
   reconcileCodexCatalog,
   setYamlDefaultModel
 } from '../../src/main/config/globalConfigWriter'
@@ -528,6 +530,19 @@ base_url = "https://new.example"
     expect(other.removedManagedCatalog).toBe(false)
     expect(other.toml).toContain('/user/catalog.json')
 
+    // legacy 托管名同样识别为托管
+    const legacy = reconcileCodexCatalog(
+      `model_catalog_json = "${LEGACY_CODEX_CATALOG}"\nmodel = "m1"\n`,
+      false
+    )
+    expect(legacy.removedManagedCatalog).toBe(true)
+    expect(legacy.toml).not.toContain('model_catalog_json')
+    const legacyToNew = reconcileCodexCatalog(
+      `model_catalog_json = "${LEGACY_CODEX_CATALOG}"\nmodel = "m1"\n`,
+      true
+    )
+    expect(plainToml(legacyToNew.toml).model_catalog_json).toBe(MANAGED_CODEX_CATALOG)
+
     expect(codexTargetHasBearer(CODEX_EXISTING)).toBe(true)
     expect(codexTargetHasBearer(CODEX_NO_BEARER)).toBe(false)
     expect(codexTargetHasBearer('')).toBe(false)
@@ -829,6 +844,111 @@ name = "Old"
     expect(fs.readFileSync(codexCatalog, 'utf8')).toBe('{"keep":true}')
   })
 
+  it('legacy 托管 catalog：无 catalog 时移除键并删除旧文件（备份含旧文件）；有 catalog 时写新文件并清理旧文件', () => {
+    const { home, backupRoot } = tmpRoot()
+    const codexConfig = path.join(home, '.codex', 'config.toml')
+    const catalogFile = path.join(home, '.codex', MANAGED_CODEX_CATALOG)
+    const legacyCatalogFile = path.join(home, '.codex', LEGACY_CODEX_CATALOG)
+    const existing = `model = "m1"
+model_provider = "custom"
+model_catalog_json = "${LEGACY_CODEX_CATALOG}"
+
+[model_providers.custom]
+name = "Old"
+base_url = "https://old.example/v1"
+`
+    writeText(codexConfig, existing)
+    writeText(legacyCatalogFile, '{"legacy":true}')
+
+    const noCatalog = applyGlobalDefault({
+      agent: 'codex',
+      provider: makeProvider('codex', {
+        auth: { OPENAI_API_KEY: 'sk-new' },
+        config: PROVIDER_CODEX_CONFIG_3
+      }),
+      defaultModel: null,
+      backupRoot,
+      homeDir: home,
+      now: 41
+    })
+    expect(noCatalog.ok).toBe(true)
+    const t1 = plainToml(fs.readFileSync(codexConfig, 'utf8'))
+    expect(t1.model).toBe('m3')
+    expect(t1.model_catalog_json).toBeUndefined()
+    expect(fs.existsSync(legacyCatalogFile)).toBe(false)
+    expect(fs.existsSync(catalogFile)).toBe(false)
+    expect(fs.readFileSync(path.join(backupRoot, 'config-41', 'codex-legacy-model-catalog.json'), 'utf8')).toBe(
+      '{"legacy":true}'
+    )
+
+    // 有 catalog：写新文件、config 指向新名、旧文件被清理且备份
+    const withCatalogRoot = tmpRoot()
+    const cConfig = path.join(withCatalogRoot.home, '.codex', 'config.toml')
+    const cNew = path.join(withCatalogRoot.home, '.codex', MANAGED_CODEX_CATALOG)
+    const cLegacy = path.join(withCatalogRoot.home, '.codex', LEGACY_CODEX_CATALOG)
+    writeText(cConfig, existing)
+    writeText(cLegacy, '{"legacy":true}')
+    const withCatalog = applyGlobalDefault({
+      agent: 'codex',
+      provider: makeProvider('codex', {
+        auth: { OPENAI_API_KEY: 'sk-new' },
+        config: PROVIDER_CODEX_CONFIG,
+        modelCatalog: X2_CATALOG
+      }),
+      defaultModel: null,
+      backupRoot: withCatalogRoot.backupRoot,
+      homeDir: withCatalogRoot.home,
+      now: 42
+    })
+    expect(withCatalog.ok).toBe(true)
+    const t2 = plainToml(fs.readFileSync(cConfig, 'utf8'))
+    expect(t2.model_catalog_json).toBe(MANAGED_CODEX_CATALOG)
+    expect(fs.readFileSync(cNew, 'utf8')).toBe(JSON.stringify(X2_CATALOG, null, 2))
+    expect(fs.existsSync(cLegacy)).toBe(false)
+    expect(
+      fs.readFileSync(path.join(withCatalogRoot.backupRoot, 'config-42', 'codex-legacy-model-catalog.json'), 'utf8')
+    ).toBe('{"legacy":true}')
+  })
+
+  it('空 catalog（models 为空数组）视为无 catalog：移除引用与托管 catalog 文件', () => {
+    const { home, backupRoot } = tmpRoot()
+    const codexConfig = path.join(home, '.codex', 'config.toml')
+    const catalogFile = path.join(home, '.codex', MANAGED_CODEX_CATALOG)
+    writeText(
+      codexConfig,
+      `model = "m1"
+model_provider = "custom"
+model_catalog_json = "${MANAGED_CODEX_CATALOG}"
+
+[model_providers.custom]
+name = "Old"
+base_url = "https://old.example/v1"
+`
+    )
+    writeText(catalogFile, '{"old":true}')
+    const r = applyGlobalDefault({
+      agent: 'codex',
+      provider: makeProvider('codex', {
+        auth: { OPENAI_API_KEY: 'sk-new' },
+        config: PROVIDER_CODEX_CONFIG_3,
+        modelCatalog: { models: [] }
+      }),
+      defaultModel: null,
+      backupRoot,
+      homeDir: home,
+      now: 43
+    })
+    expect(r.ok).toBe(true)
+    const t = plainToml(fs.readFileSync(codexConfig, 'utf8'))
+    expect(t.model).toBe('m3')
+    expect(t.model_catalog_json).toBeUndefined()
+    expect(fs.existsSync(catalogFile)).toBe(false)
+    expect(fs.existsSync(path.join(home, '.codex', LEGACY_CODEX_CATALOG))).toBe(false)
+    expect(fs.readFileSync(path.join(backupRoot, 'config-43', 'codex-model-catalog.json'), 'utf8')).toBe(
+      '{"old":true}'
+    )
+  })
+
   it('provider 自带 bearer：auth key 覆盖且不写 auth.json；无 key 保留 provider bearer', () => {
     const withKey = tmpRoot()
     writeText(path.join(withKey.home, '.codex', 'config.toml'), CODEX_NO_BEARER)
@@ -982,12 +1102,20 @@ describe('mergeOpenCodeGlobalConfig / applyGlobalDefault - OpenCode', () => {
     expect(out.model).toBe('acme/oc-m1')
   })
 
-  it('已有 opencode.jsonc 时写 jsonc，保持 json 不变', () => {
+  it('已有 opencode.jsonc 时写 jsonc，支持注释与尾随逗号并保持 json 不变', () => {
     const { home, backupRoot } = tmpRoot()
     const dir = path.join(home, '.config', 'opencode')
     const jsonc = path.join(dir, 'opencode.jsonc')
     const json = path.join(dir, 'opencode.json')
-    const jsoncBefore = '{"theme":"jsonc","provider":{"other":{}}}\n'
+    const jsoncBefore = `// 顶部注释
+{
+  "theme": "jsonc", // 行尾注释
+  "provider": {
+    "other": {},
+  },
+  "url": "https://example.com/a//b", /* 块注释 */
+}
+`
     const jsonBefore = '{"theme":"json"}\n'
     writeText(jsonc, jsoncBefore)
     writeText(json, jsonBefore)
@@ -1005,8 +1133,22 @@ describe('mergeOpenCodeGlobalConfig / applyGlobalDefault - OpenCode', () => {
     expect(fs.readFileSync(path.join(backupRoot, 'config-22', 'opencode.jsonc'), 'utf8')).toBe(jsoncBefore)
     const out = readJsonFile(jsonc)
     expect(out.theme).toBe('jsonc')
+    expect(out.url).toBe('https://example.com/a//b')
     expect(asObj(out.provider).other).toEqual({})
     expect(out.model).toBe('acme/oc-m1')
+  })
+
+  it('parseJsonc 跳过字符串中的注释符号并处理注释与尾逗号', () => {
+    const parsed = parseJsonc(`\uFEFF{
+      // line
+      "a": "http://x/*not-comment*/ //also",
+      "b": [1, 2,],
+      /* block
+         comment */
+      "c": { "d": "// keep", },
+    }`)
+    expect(parsed).toEqual({ a: 'http://x/*not-comment*/ //also', b: [1, 2], c: { d: '// keep' } })
+    expect(() => parseJsonc('{ bad')).toThrow()
   })
 
   it('文件不存在时新建 opencode.json；非法 JSON 返回失败且不写不改', () => {

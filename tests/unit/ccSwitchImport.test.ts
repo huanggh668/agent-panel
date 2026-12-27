@@ -11,6 +11,7 @@ import { loadProviderSnapshot, saveProvider } from '../../src/main/config/provid
 import { listModelPrices, loadPricingFromDb } from '../../src/main/config/pricingRepo'
 import { openDb } from '../../src/main/db/db'
 import { getSetting } from '../../src/main/db/settingsRepo'
+import { createTask, getTask } from '../../src/main/db/taskRepo'
 
 const tmpDirs: string[] = []
 
@@ -173,11 +174,8 @@ describe('ensureCcSwitchMigrated', () => {
     ])
 
     const byName = new Map(snap.providers.map((p) => [p.name, p]))
-    // 新 id 为 UUID，不复用 cc-switch 旧 id
-    for (const p of snap.providers) {
-      expect(['c1', 'c2', 'x1', 'o1', 'p1', 'p2']).not.toContain(p.id)
-      expect(p.id).toMatch(/^[0-9a-f-]{36}$/)
-    }
+    // 唯一且无冲突的 cc-switch id 原样保留，便于历史任务 provider_id 直接对应
+    expect(snap.providers.map((p) => p.id)).toEqual(['c1', 'c2', 'x1', 'o1', 'p1', 'p2'])
     expect(new Set(snap.providers.map((p) => p.id)).size).toBe(6)
 
     // 默认映射：settings 命中优先（codex x1、pi p2），缺失/跨 agent 回退首个 is_current=1
@@ -202,7 +200,7 @@ describe('ensureCcSwitchMigrated', () => {
       baseUrl: 'https://claude.example.com',
       hasApiKey: true,
       models: ['claude-demo'],
-      defaultModel: null
+      defaultModel: 'claude-demo'
     })
     expect(byName.get('Claude Two')!.settingsConfig).toEqual({})
     expect(byName.get('Claude Two')!.models).toEqual([])
@@ -334,7 +332,8 @@ describe('ensureCcSwitchMigrated', () => {
     expect(r1.prices).toBe(0)
     expect(r1.error).toBeTruthy()
     expect(r1.error).not.toContain('test-secret-token-1')
-    expect(getSetting<unknown>(db1, CCSWITCH_MIGRATED_KEY, null)).toBeTruthy()
+    // 读取失败（损坏 DB）不写迁移标记，下次启动可重试
+    expect(getSetting<unknown>(db1, CCSWITCH_MIGRATED_KEY, null)).toBeNull()
     expect(loadProviderSnapshot(db1).providers).toEqual([])
 
     // 2) 缺少 providers 表
@@ -346,7 +345,7 @@ describe('ensureCcSwitchMigrated', () => {
     const r2 = ensureCcSwitchMigrated(db2, noTableDir, 1)
     expect(r2.imported).toBe(false)
     expect(r2.error).toBeTruthy()
-    expect(getSetting<unknown>(db2, CCSWITCH_MIGRATED_KEY, null)).toBeTruthy()
+    expect(getSetting<unknown>(db2, CCSWITCH_MIGRATED_KEY, null)).toBeNull()
 
     // 3) 面板 DB 写入阶段失败：错误信息不包含 settings_config 内的密钥
     const panelBroken = new Database(':memory:')
@@ -370,10 +369,97 @@ describe('ensureCcSwitchMigrated', () => {
       const marker = panelBroken.prepare('SELECT value FROM settings WHERE key = ?').get(CCSWITCH_MIGRATED_KEY) as
         | { value: string }
         | undefined
-      expect(marker?.value).toBeTruthy()
+      expect(marker).toBeUndefined()
     } finally {
       panelBroken.close()
     }
+  })
+
+  it('retries after a corrupt database is replaced with a valid one', () => {
+    const retryDir = makeEmptyDir()
+    const dbFile = path.join(retryDir, 'cc-switch.db')
+    fs.writeFileSync(dbFile, 'not a sqlite database')
+    const db = openDb(':memory:')
+
+    const first = ensureCcSwitchMigrated(db, retryDir, 1)
+    expect(first.imported).toBe(false)
+    expect(first.error).toBeTruthy()
+    expect(getSetting<unknown>(db, CCSWITCH_MIGRATED_KEY, null)).toBeNull()
+
+    const goodDir = makeCcDirs([
+      {
+        id: 'r1',
+        app_type: 'claude',
+        name: 'Retry Claude',
+        settings_config: CLAUDE_C1_SETTINGS,
+        cost_multiplier: 1,
+        is_current: 1,
+        sort_index: 0
+      }
+    ])
+    fs.copyFileSync(path.join(goodDir, 'cc-switch.db'), dbFile)
+    const second = ensureCcSwitchMigrated(db, retryDir, 2)
+    expect(second).toEqual({ imported: true, providers: 1, prices: 0 })
+    expect(getSetting<unknown>(db, CCSWITCH_MIGRATED_KEY, null)).toBeTruthy()
+    const snap = loadProviderSnapshot(db)
+    expect(snap.providers.map((p) => p.id)).toEqual(['r1'])
+    expect(snap.providers[0].name).toBe('Retry Claude')
+  })
+
+  it('rewrites tasks by agent when the same cc-switch id is duplicated across agents', () => {
+    const db = openDb(':memory:')
+    const tClaude = createTask(
+      db,
+      { title: 'c', prompt: 'p', workdir: 'C:\\demo', agent: 'claude', providerId: 'dup', providerName: 'Old Claude', model: null },
+      { queueOrder: 1, now: 1 }
+    )
+    const tCodex = createTask(
+      db,
+      { title: 'x', prompt: 'p', workdir: 'C:\\demo', agent: 'codex', providerId: 'dup', providerName: 'Old Codex', model: null },
+      { queueOrder: 2, now: 1 }
+    )
+    const tUniq = createTask(
+      db,
+      { title: 'u', prompt: 'p', workdir: 'C:\\demo', agent: 'claude', providerId: 'uniq', providerName: 'Keep Uniq', model: null },
+      { queueOrder: 3, now: 1 }
+    )
+    const tPi = createTask(
+      db,
+      { title: 'p', prompt: 'p', workdir: 'C:\\demo', agent: 'pi', providerId: 'dup', providerName: 'Pi Old', model: null },
+      { queueOrder: 4, now: 1 }
+    )
+    const dir = makeCcDirs([
+      { id: 'dup', app_type: 'claude', name: 'Claude Dup', settings_config: CLAUDE_C1_SETTINGS, cost_multiplier: 1, is_current: 1, sort_index: 0 },
+      { id: 'dup', app_type: 'codex', name: 'Codex Dup', settings_config: CODEX_X1_SETTINGS, cost_multiplier: 1, is_current: 1, sort_index: 0 },
+      { id: 'uniq', app_type: 'claude', name: 'Claude Uniq', settings_config: CLAUDE_C1_SETTINGS, cost_multiplier: 1, is_current: 0, sort_index: 1 }
+    ])
+    const result = ensureCcSwitchMigrated(db, dir, 100)
+    expect(result).toEqual({ imported: true, providers: 3, prices: 2 })
+
+    const snap = loadProviderSnapshot(db)
+    const claudeDup = snap.providers.find((p) => p.name === 'Claude Dup')!
+    const codexDup = snap.providers.find((p) => p.name === 'Codex Dup')!
+    const claudeUniq = snap.providers.find((p) => p.name === 'Claude Uniq')!
+    expect(claudeDup.id).not.toBe('dup')
+    expect(codexDup.id).not.toBe('dup')
+    expect(claudeDup.id).not.toBe(codexDup.id)
+    expect(claudeDup.id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(codexDup.id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(claudeUniq.id).toBe('uniq')
+    expect(snap.defaults.claude).toBe(claudeDup.id)
+    expect(snap.defaults.codex).toBe(codexDup.id)
+
+    expect(getTask(db, tClaude.id)).toMatchObject({
+      providerId: claudeDup.id,
+      providerName: 'Claude Dup'
+    })
+    expect(getTask(db, tCodex.id)).toMatchObject({
+      providerId: codexDup.id,
+      providerName: 'Codex Dup'
+    })
+    // 保留 id 的任务无需改动；其它 agent 的同名旧 id 不误改
+    expect(getTask(db, tUniq.id)).toMatchObject({ providerId: 'uniq', providerName: 'Keep Uniq' })
+    expect(getTask(db, tPi.id)).toMatchObject({ providerId: 'dup', providerName: 'Pi Old' })
   })
 
   it('ignores malformed settings.json and model-pricing.json and still imports providers', () => {

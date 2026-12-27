@@ -193,6 +193,55 @@ function parseConfigRecord(v: unknown): Record<string, unknown> | null {
   return null
 }
 
+function firstModelFromUnknownList(value: unknown): string | null {
+  if (!Array.isArray(value)) return null
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const t = item.trim()
+      if (t) return t
+    } else if (isPlainObject(item)) {
+      const id = firstNonEmptyModel(item)
+      if (id) return id
+    }
+  }
+  return null
+}
+
+/**
+ * 从 Provider 原始配置推导默认模型（列 default_model 为空时的展示/编辑回退）：
+ * - claude: env.ANTHROPIC_MODEL → 首个非空 *_MODEL env → 顶层 models[0]
+ * - codex: 解析 config TOML 的顶层 model → 顶层 models[0]
+ * - opencode: 解析后 config 的 model（保留完整 `${key}/${id}` 串）
+ * - pi: 首个 model id（models[0] 的 id 或字符串）
+ */
+export function inferDefaultModel(agent: AgentKind, cfg: Record<string, unknown>): string | null {
+  if (!isPlainObject(cfg)) return null
+  if (agent === 'claude') {
+    const env = isPlainObject(cfg.env) ? cfg.env : {}
+    const direct = nonEmptyString(env.ANTHROPIC_MODEL)
+    if (direct) return direct
+    for (const [k, v] of Object.entries(env)) {
+      if (!k.endsWith('_MODEL')) continue
+      const val = nonEmptyString(v)
+      if (val) return val
+    }
+    return firstModelFromUnknownList(cfg.models)
+  }
+  if (agent === 'codex') {
+    if (typeof cfg.config === 'string') {
+      const parsed = parseTomlObjectSafe(cfg.config)
+      const model = parsed ? nonEmptyString(parsed.model) : null
+      if (model) return model
+    }
+    return firstModelFromUnknownList(cfg.models)
+  }
+  if (agent === 'pi') {
+    return firstModelFromUnknownList(cfg.models)
+  }
+  const merged = mergedOpenCodeConfig(cfg)
+  return nonEmptyString(merged.model)
+}
+
 // ---------------------------------------------------------------------------
 // Provider key 生成
 // ---------------------------------------------------------------------------
@@ -341,7 +390,74 @@ function maskGeneric(v: unknown, forceAllStrings: boolean, envMode = false): unk
   return v
 }
 
-// --- TOML 文本内的密钥赋值脱敏/还原 ---
+// ---------------------------------------------------------------------------
+// TOML 结构化脱敏/还原（codex config）
+// ---------------------------------------------------------------------------
+
+function serializeTomlObject(obj: Record<string, unknown>): string {
+  let toml = stringifyToml(obj)
+  if (!toml.endsWith('\n')) toml += '\n'
+  return toml
+}
+
+function maskTomlNode(value: unknown, sensitiveContext: boolean): unknown {
+  if (typeof value === 'string') {
+    return sensitiveContext && value.length > 0 ? PROVIDER_SECRET_MASK : value
+  }
+  if (Array.isArray(value)) return value.map((item) => maskTomlNode(item, sensitiveContext))
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) {
+      const keySensitive = sensitiveContext || GENERIC_SECRET_KEY_RE.test(k)
+      defineOwn(out, k, maskTomlNode(v, keySensitive))
+    }
+    return out
+  }
+  return value
+}
+
+function maskTomlObject(obj: Record<string, unknown>): Record<string, unknown> {
+  const masked = maskTomlNode(obj, false)
+  return isPlainObject(masked) ? masked : {}
+}
+
+function restoreTomlNode(
+  submitted: unknown,
+  existing: unknown,
+  sensitiveContext: boolean,
+  inArray: boolean
+): unknown {
+  if (typeof submitted === 'string') {
+    if (submitted === PROVIDER_SECRET_MASK && sensitiveContext) {
+      if (typeof existing === 'string') return existing
+      return inArray ? '' : OMIT
+    }
+    return submitted
+  }
+  if (Array.isArray(submitted)) {
+    const exArr = Array.isArray(existing) ? existing : []
+    const out: unknown[] = []
+    for (let i = 0; i < submitted.length; i += 1) {
+      const restored = restoreTomlNode(submitted[i], exArr[i], sensitiveContext, true)
+      if (restored !== OMIT) out.push(restored)
+    }
+    return out
+  }
+  if (isPlainObject(submitted)) {
+    const exObj = isPlainObject(existing) ? existing : null
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(submitted)) {
+      const keySensitive = sensitiveContext || GENERIC_SECRET_KEY_RE.test(k)
+      const exChild = exObj && Object.prototype.hasOwnProperty.call(exObj, k) ? exObj[k] : undefined
+      const restored = restoreTomlNode(v, exChild, keySensitive, false)
+      if (restored !== OMIT) defineOwn(out, k, restored)
+    }
+    return out
+  }
+  return submitted
+}
+
+// --- TOML 文本内的密钥赋值脱敏/还原（无法解析时的兜底） ---
 
 const TOML_ASSIGN_RE =
   /^([ \t]*)((?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9_.-]+))([ \t]*=[ \t]*)(?:"((?:[^"\\\r\n]|\\.)*)"|'([^'\r\n]*)')(.*)$/
@@ -536,7 +652,12 @@ export function maskSecrets(agent: AgentKind, config: Record<string, unknown>): 
   if (!isPlainObject(config)) return {}
   const masked = maskGeneric(config, false) as Record<string, unknown>
   if (agent === 'codex' && typeof masked.config === 'string') {
-    masked.config = transformTomlSecrets(masked.config, 'mask', null)
+    const parsed = parseTomlObjectSafe(masked.config)
+    if (parsed) {
+      masked.config = serializeTomlObject(maskTomlObject(parsed))
+    } else {
+      masked.config = transformTomlSecrets(masked.config, 'mask', null)
+    }
   } else if (agent === 'opencode' && typeof masked.config === 'string') {
     masked.config = maskInlineJsonConfig(masked.config)
   }
@@ -603,8 +724,17 @@ export function restoreSecrets(
   const restored = restoreGeneric(sub, ex, false)
   const result = isPlainObject(restored) ? restored : {}
   if (agent === 'codex' && typeof result.config === 'string') {
-    const existingObj = ex && typeof ex.config === 'string' ? parseTomlObjectSafe(ex.config) : null
-    result.config = transformTomlSecrets(result.config, 'restore', existingObj)
+    if (result.config.includes(PROVIDER_SECRET_MASK)) {
+      const submittedObj = parseTomlObjectSafe(result.config)
+      if (submittedObj) {
+        const existingObj = ex && typeof ex.config === 'string' ? parseTomlObjectSafe(ex.config) : null
+        const restored = restoreTomlNode(submittedObj, existingObj ?? {}, false, false)
+        result.config = serializeTomlObject(isPlainObject(restored) ? restored : {})
+      } else {
+        const existingObj = ex && typeof ex.config === 'string' ? parseTomlObjectSafe(ex.config) : null
+        result.config = transformTomlSecrets(result.config, 'restore', existingObj)
+      }
+    }
   } else if (agent === 'opencode' && typeof result.config === 'string') {
     result.config = restoreInlineJsonConfig(result.config, ex ? ex.config : null)
   }
@@ -790,26 +920,30 @@ function buildCodexRaw(
 
   if (input.models !== undefined) {
     const ids = cleanModelIds(input.models)
-    const existingCatalog = isPlainObject(raw.modelCatalog) ? raw.modelCatalog : null
-    const oldModels = existingCatalog && Array.isArray(existingCatalog.models) ? existingCatalog.models : []
-    const byModel = new Map<string, Record<string, unknown>>()
-    for (const item of oldModels) {
-      if (!isPlainObject(item)) continue
-      const mid = typeof item.model === 'string' ? item.model.trim() : ''
-      if (mid && !byModel.has(mid)) byModel.set(mid, item)
-    }
-    const models = ids.map((mid) => {
-      const prev = byModel.get(mid)
-      if (prev) {
-        const clone = cloneRecord(prev)
-        defineOwn(clone, 'model', mid)
-        return clone
+    if (ids.length === 0) {
+      delete raw.modelCatalog
+    } else {
+      const existingCatalog = isPlainObject(raw.modelCatalog) ? raw.modelCatalog : null
+      const oldModels = existingCatalog && Array.isArray(existingCatalog.models) ? existingCatalog.models : []
+      const byModel = new Map<string, Record<string, unknown>>()
+      for (const item of oldModels) {
+        if (!isPlainObject(item)) continue
+        const mid = typeof item.model === 'string' ? item.model.trim() : ''
+        if (mid && !byModel.has(mid)) byModel.set(mid, item)
       }
-      return { model: mid, displayName: mid }
-    })
-    const catalog: Record<string, unknown> = existingCatalog ? cloneRecord(existingCatalog) : {}
-    defineOwn(catalog, 'models', models)
-    raw.modelCatalog = catalog
+      const models = ids.map((mid) => {
+        const prev = byModel.get(mid)
+        if (prev) {
+          const clone = cloneRecord(prev)
+          defineOwn(clone, 'model', mid)
+          return clone
+        }
+        return { model: mid, displayName: mid }
+      })
+      const catalog: Record<string, unknown> = existingCatalog ? cloneRecord(existingCatalog) : {}
+      defineOwn(catalog, 'models', models)
+      raw.modelCatalog = catalog
+    }
   }
 
   raw.config = stringifyTomlObject(parsed)
@@ -993,8 +1127,9 @@ function buildOpenCodeRaw(
     const existingMap = openCodeModelsMap(entry.models)
     const next: Record<string, unknown> = {}
     for (const mid of cleanModelIds(input.models)) {
-      const prev = existingMap.get(mid)
-      defineOwn(next, mid, prev ?? { name: mid })
+      const bare = mid.startsWith(`${key}/`) ? mid.slice(key.length + 1) : mid
+      const prev = existingMap.get(bare) ?? existingMap.get(mid)
+      defineOwn(next, bare, prev ?? { name: bare })
     }
     defineOwn(entry, 'models', next)
   }
@@ -1009,6 +1144,62 @@ function buildOpenCodeRaw(
   return raw
 }
 
+function resolveProviderModelInput(input: ProviderInput): ProviderInput {
+  if (input.defaultModel === undefined) return input
+  const explicit = input.defaultModel.trim()
+  const fallback = cleanModelIds(input.models)[0] ?? ''
+  const value = explicit || fallback
+  if (value === input.defaultModel) return input
+  return { ...input, defaultModel: value }
+}
+
+function applyClaudeDefaultModel(raw: Record<string, unknown>, value: string): void {
+  if (value) {
+    const env = isPlainObject(raw.env) ? raw.env : (raw.env = {})
+    defineOwn(env, 'ANTHROPIC_MODEL', value)
+  } else if (isPlainObject(raw.env)) {
+    delete raw.env.ANTHROPIC_MODEL
+  }
+}
+
+function applyCodexDefaultModel(raw: Record<string, unknown>, value: string): void {
+  if (typeof raw.config !== 'string') return
+  const parsed = parseTomlObjectSafe(raw.config)
+  if (!parsed) return
+  if (value) defineOwn(parsed, 'model', value)
+  else delete parsed.model
+  raw.config = stringifyTomlObject(parsed)
+}
+
+function applyOpenCodeDefaultModel(
+  raw: Record<string, unknown>,
+  id: string,
+  name: string,
+  value: string
+): void {
+  if (typeof raw.config === 'string' && raw.config.trim()) {
+    const parsed = parseJsonObjectString(raw.config)
+    if (!parsed) return
+  }
+  const { merged, key } = ensureOpenCodeEntry(raw, id, name)
+  if (value) defineOwn(merged, 'model', value.startsWith(`${key}/`) ? value : `${key}/${value}`)
+  else delete merged.model
+  raw.config = JSON.stringify(merged)
+}
+
+function applyDefaultModelToRaw(
+  agent: AgentKind,
+  raw: Record<string, unknown>,
+  value: string,
+  id: string,
+  name: string
+): void {
+  if (agent === 'claude') applyClaudeDefaultModel(raw, value)
+  else if (agent === 'codex') applyCodexDefaultModel(raw, value)
+  else if (agent === 'opencode') applyOpenCodeDefaultModel(raw, id, name, value)
+  // pi 的默认模型只存在列中，raw 无对应字段
+}
+
 export function buildProviderConfig(opts: {
   agent: AgentKind
   id: string
@@ -1016,7 +1207,8 @@ export function buildProviderConfig(opts: {
   existing: Record<string, unknown> | null
   input: ProviderInput
 }): Record<string, unknown> {
-  const { agent, id, name, existing, input } = opts
+  const { agent, id, name, existing } = opts
+  const input = resolveProviderModelInput(opts.input)
   const existingRaw = isPlainObject(existing) ? existing : null
   const action = apiKeyAction(input)
 
@@ -1055,6 +1247,9 @@ export function buildProviderConfig(opts: {
           }
         }
       }
+    }
+    if (input.defaultModel !== undefined) {
+      applyDefaultModelToRaw(agent, raw, input.defaultModel, id, name)
     }
     return raw
   }
