@@ -2,9 +2,11 @@
 
 > **面向 AI 代理的工作者：** 必需子技能：使用 superpowers:subagent-driven-development（推荐）或 superpowers:executing-plans 逐任务实现此计划。步骤使用复选框（`- [ ]`）语法来跟踪进度。
 
+> **2026-12-27 修订说明：** 本计划中“cc-switch 读取 / 设为默认写回 / 定价读取”部分已由 `docs/superpowers/plans/2026-12-27-native-model-config.md` 取代：移除 cc-switch 运行期集成，Provider 与模型价格迁入面板数据库 `providers` / `model_prices`，新增原生模型配置界面与四 Agent 全局默认写入；首次启动仅做一次只读导入。下文保留原始历史计划内容以供追溯。
+
 **目标：** 构建一个 Windows Electron 桌面面板，用内嵌真实终端管理 Claude Code / Codex 会话，支持任务队列、进度与 token 监控、四渠道告警、cc-switch 配置集成与 CLI 版本升级。
 
-**架构：** Electron 单进程 + 模块化。主进程包含 `SessionManager`（node-pty）、`TaskQueue`（调度）、`Monitor`（钩子接收 + 日志增量解析）、`Notifier`（告警）、`ConfigSync`（cc-switch）、`VersionManager` 与 SQLite 存储，模块间通过明确接口通信；渲染进程为 React + xterm.js，经类型化 IPC 接收状态与终端数据流。规格见 `docs/superpowers/specs/2026-12-25-agent-panel-design.md`。
+**架构：** Electron 单进程 + 模块化。主进程包含 `SessionManager`（node-pty）、`TaskQueue`（调度）、`Monitor`（钩子接收 + 日志增量解析）、`Notifier`（告警）、`ConfigSync`（原 cc-switch 集成，2026-12-27 起改为原生模型配置：Provider 存储、全局默认写入与一次性导入）、`VersionManager` 与 SQLite 存储，模块间通过明确接口通信；渲染进程为 React + xterm.js，经类型化 IPC 接收状态与终端数据流。规格见 `docs/superpowers/specs/2026-12-25-agent-panel-design.md`。
 
 **技术栈：** Electron、TypeScript、electron-vite、React、@xterm/xterm、node-pty、better-sqlite3、Vitest、electron-builder。
 

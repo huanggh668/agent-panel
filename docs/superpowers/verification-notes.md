@@ -158,3 +158,20 @@ model-pricing top keys: version,modelsDevSync,models,deletedModelIds; models[0] 
 
 ### OpenCode
 - 官方 CLI 文档：`opencode` 无参进入 TUI；`opencode run [message..]` 为非交互模式，在 `session.status` 变为 idle 时退出（支持 `-m/--model provider/model`、`-s/--session`、`-c/--continue`、`--format json` 等）；非交互模式权限请求默认自动拒绝（除非传 `--auto`/放宽配置），面板不自动加该参数。本机 `~/.local/share/opencode` 为空（未成功运行过）。`OPENCODE_CONFIG_CONTENT` 为内联配置（V1 采用 `provider.<id>.{npm,options:{baseURL,apiKey},models}`），模型 `-m` 需 `provider/model` 形式。
+
+## 8. 原生模型配置阶段核实（2026-12-27，只读；未执行真实切换/未写入真实用户目录/未打印凭证）
+
+- **移除 cc-switch 运行期集成**：`src/main/config/ccSwitch.ts`、`ccSwitchWriter.ts` 已删除；运行期不再读写 `~/.cc-switch/`，也不再检测 cc-switch 是否运行。Provider 与价格迁移到面板数据库 `panel.db` 的 `providers`、`model_prices` 表。
+- **首次启动一次性导入**（`src/main/config/ccSwitchImport.ts`）：仅当 `providers` 表为空且 settings 无 `ccswitch_migrated` 标记时，只读打开 `~/.cc-switch/cc-switch.db`（`providers` 表 4 个 app_type）、`settings.json`（`currentProvider*` / `is_current`）、`model-pricing.json`；导入后写入 `ccswitch_migrated`。读取发生异常（非“不存在/为空”）时不写标记，下次启动重试；导入 ID 保留唯一且不冲突的原 ID，避免已有任务 `provider_id` 失配，冲突时生成新 ID 并同步改写对应 Agent 任务引用。
+- **密钥脱敏**：渲染层只接收 `redactSnapshot` 结果（`settingsConfig` 为空对象，另有 `maskedConfig`），主进程保存时才把 `••••••••` 占位符还原为数据库中的真实密钥；TOML 高级配置（Codex `auth` 内联表 / `modelCatalog` 数组等）用 smol-toml 结构化还原，JSON 高级配置走 JSON 对象还原。
+- **全局默认写入**（`src/main/config/globalConfigWriter.ts`，测试全部基于临时 home，未触碰真实 `~/.claude`、`~/.codex`、`~/.config/opencode`、`~/.omp`）：
+  - 写入前备份到 `%APPDATA%\agent-panel\backups\config-<时间戳>\`（仅备份实际存在的目标文件）；写入采用临时文件 + 原子替换，失败时按备份回滚；`defaultProviderService` 先写全局再更新数据库默认，任一步失败都不会留下“数据库已切换而全局未切换”的不一致。
+  - Claude：合并 Provider 的 `env` 与顶层键到 `~/.claude/settings.json`，保留未知键与 hooks；读取时去 BOM。
+  - Codex：合并 `~/.codex/config.toml` 顶层键与 `[model_providers.*]` 表，写 `auth.json` 与 `agent-panel-model-catalog.json`；历史 `cc-switch-model-catalog.json` 引用会被替换并清理托管文件。
+  - OpenCode：优先已有 `opencode.jsonc`，否则 `opencode.json`；读取用容错 JSONC 解析（注释/尾逗号），写回为合法 JSON（注释不保留，已备份）；`models` 键去掉 `provider/` 前缀。
+  - Pi：写 `<ompAgentDir>/models.json` 与 `<ompAgentDir>/config.yml` 的 `modelRoles.default: <provider>/<model>`（`<ompAgentDir>` 优先取 `PI_CODING_AGENT_DIR`，否则 `~/.omp/agent`；无 `modelRoles` 时追加，保留其余键）。
+  - 清理旧字段：Codex 合并对 provider 声明的顶层表与 `model_providers` 逐条目整体替换，OpenCode 合并对 provider map 条目整体替换，因此面板中清空 API Key/Base URL 后全局文件不会残留旧值；Codex 简洁/高级模式设置或清除 API Key 时同步更新/删除 TOML 中 `experimental_bearer_token`。
+- **OpenCode 启动**：`buildOpenCodeLaunch` 将 `-m` 模型统一限定为 `provider/model`（已带前缀不重复添加），`OPENCODE_CONFIG_CONTENT` 合并 Provider 配置与当前模型。
+- **价格重算**：价格编辑/删除后 `recomputeAllCosts` 重算全部任务费用，`usageRepo.setUsageCost` 在同一事务内按 `usage.updated_at` 日期重新汇总各非空成本并重建 `usage_daily.cost_usd`，历史日期的每日费用不会被记到当天。
+- **密钥键识别**：敏感键匹配使用 `token(?!s)` 等收紧规则，`MAX_THINKING_TOKENS` / `CLAUDE_CODE_MAX_OUTPUT_TOKENS` / `max_tokens` 等数值参数不会被当成密钥脱敏或误删。
+- **测试/验证口径**：`ccSwitchImport`、`globalConfigWriter`、`providerConfig`、`providerStore`、`pricingRepo`、`taskService` 等单测/集成测试均使用临时目录或内存数据库；未启动真实 `cc-switch` 切换、未启动会调用模型的 `claude`/`codex` 会话、未向真实用户目录写入。真机端到端行为（尤其四 Agent 全局配置写回、Windows 上目标文件只读时的回滚、OpenCode/Pi 全局文件被对应 CLI 采纳）仍需按 `docs/superpowers/smoke-checklist.md` 第 9 条在测试机验收。
