@@ -43,7 +43,13 @@
     - 回归：Claude（hooks/日志、恢复）与 Codex（隔离 `codex-homes`、notify、恢复）流程同第 1–6 条；Codex 启动后隔离 home 的 `skills/` 应包含 `~/.codex/skills` 的副本，任务内 `$skill` 可用；多个恢复子任务共享 home 时不会互相清空技能目录。
     - Pi（omp）：A) provider 选「使用本机默认配置」新建任务 → 使用 `~/.omp/agent`（若设置了 `PI_CODING_AGENT_DIR` 环境变量则为其目录），任务完成时状态转 idle 并弹完成通知，宫格显示工具动作、用量与 todo 进度（来自 `todo` 工具结果 `details.phases`）；点恢复用 `--resume <id>` 接回会话；执行期间 `stopReason:error`/`length` 不直接判完成（omp 会在内部重试，任务保持 running 且可中断，不提前释放并发槽；持续无输出最终由 stuck 告警提示），只有 `stop` 判回合完成、`aborted` 静默回 idle。B) 选用面板模型配置中的 Pi Provider → 任务独立目录 `%APPDATA%\agent-panel\omp-homes\<taskId>` 生成 `models.json`（key 与 `--model provider/model` 一致）与 `config.yml`（`skills.enableClaudeUser: true`），并同步本机 `<ompAgentDir>/skills` 到 `skills/`；删除任务后该托管目录清理。C) 设置→版本管理显示 `omp --version` 的本地版本；如由独立安装器提供，注意 npm 升级后的 PATH 优先级（见 README）。
     - OpenCode：先确认 `opencode --version` 可用（若提示 postinstall 未执行，先 `npm i -g opencode-ai@latest` 重装，不要用未验证二进制）；A) provider 选「（使用本机默认配置）」新建任务 → 终端执行 `opencode run "<prompt>"`，会话空闲后进程退出码 0 → 任务转 closed、弹出完成通知并释放并发槽启动排队任务；B) 若面板有 OpenCode Provider，确认注入 `OPENCODE_CONFIG_CONTENT` 且模型下拉与启动参数为 `provider/model` 限定形式；C) 注意非交互模式权限请求默认自动拒绝，不自动加 `--auto`；OpenCode 暂无用量统计与恢复按钮（符合当前限制）。
-19. [ ] **Skills 自动补全**：
+19. [ ] **外部会话接管**（仅在测试机执行，先记录外部会话文件哈希；不修改真实外部会话源文件）：
+    - **列表入口**：在外部终端完成（退出）Claude / Codex / Pi 会话后等待 ≥60 秒，点顶栏「接管」→ 列表出现对应会话（标题、工作目录、最后写入时间正确，状态为「可接管」）；最近仍在外部运行的会话显示「活跃中」且不可选；已在面板接管过的会话显示「已在面板」；可刷新列表并按 Agent 筛选。
+    - **拖拽入口**：把标准会话目录下的 `.jsonl` 会话文件拖入窗口 → 出现拖拽蒙层并弹出接管弹窗并定位确认区；拖入项目目录 → 列出工作目录匹配的会话；拖入会话路径/`file://`/会话 ID 文本 → 识别；拖入 OpenCode 存储路径或非标准目录文件 → 显示对应中文提示且不读取无关文件内容。
+    - **接管确认与启动**：为 Claude/Codex 选择面板 Provider（无 Provider 时提示前往 模型配置），Pi 可选「使用本机默认配置」或 Provider；标题与模型可改/清空。确认后自动打开新任务会话页：内嵌终端已恢复到原会话历史，可继续输入并收到回复；任务详情显示「接管自」来源文件路径；外部源文件哈希未变化；Codex/Pi 选面板 Provider 时 `codex-homes/<taskId>/sessions/` 或 `omp-homes/<taskId>/sessions/` 出现副本。
+    - **基线与统计**：接管后旧历史不计入任务事件/token/费用，只统计新回合；等待 60 秒内重新确认活跃会话应被拒绝；同一会话再次接管被拒绝；「恢复」按钮可续接接管任务；删除接管任务只清理面板日志/副本，不删除外部源文件。
+    - **并发与权限**：并发槽位已满时接管任务进入排队，空出后自动启动；目标管理目录不可写时（可用只读/占位文件模拟）接管报错且不留下脏任务记录。
+20. [ ] **Skills 自动补全**：
     - Claude 任务输入 `/` → 弹出 `~/.claude/skills`（与项目 `.claude/skills`）的列表并可按前缀过滤；`↑/↓` 循环、`Enter`/`Tab` 插入 `/name `、`Escape` 只关补全层不关新建弹窗；点击 `⚡ Skills (n)` 打开全部列表后继续输入不会自动关闭，选中会替换当前光标处的触发 token；输入法组合期间方向键/回车不误选。
     - 切换 Agent 后提示语与触发符正确：Codex `$`（并包含 `~/.codex/skills` 与 `~/.agents/skills`）、OpenCode `/`（包含 `~/.config/opencode/skills`、`~/.claude/skills`、`~/.agents/skills`，根级 `*.md` 生效）、Pi `/skill:`（包含 `<ompAgentDir>/skills`、`~/.claude/skills`、`~/.agent/skills`、`~/.agents/skills`、`~/.config/opencode/skills` 及项目 `.github/skills`；默认不列 `~/.codex/skills`），插入结果分别为 `/name `、`$name `、`/name `、`/skill:name `。
     - 修改工作目录（含仓库子目录）后防抖重载技能列表：项目层向上扫描到最近 `.git` 为止（无 `.git` 只扫工作目录）；同名技能项目覆盖用户并标注「项目/用户」；`node_modules`/隐藏目录被忽略，符号链接/junction 技能目录被跟随；`/my-skill` 光标在中间选择后不会残留后缀；`Shift+Enter` 仍换行；切换 Agent 时旧列表立即清空，不显示上一 Agent 的技能。

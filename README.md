@@ -1,6 +1,6 @@
 # Agent Panel
 
-Windows 桌面端的 Claude Code / Codex / OpenCode / Pi（omp）会话管理面板：内嵌真实终端（PTY + xterm.js），统一新建任务与排队、实时监控进度与 token、四渠道告警、面板内原生模型/Provider 配置与全局默认切换、模型价格编辑、CLI 版本升级、7 套可切换主题，以及新建任务窗口的原生 skills 提示与自动补全。
+Windows 桌面端的 Claude Code / Codex / OpenCode / Pi（omp）会话管理面板：内嵌真实终端（PTY + xterm.js），统一新建任务与排队、实时监控进度与 token、四渠道告警、面板内原生模型/Provider 配置与全局默认切换、模型价格编辑、外部终端会话接管、CLI 版本升级、7 套可切换主题，以及新建任务窗口的原生 skills 提示与自动补全。
 
 设计规格：`docs/superpowers/specs/2026-12-25-agent-panel-design.md`  
 实现计划：`docs/superpowers/plans/2026-12-25-agent-panel.md`
@@ -65,6 +65,28 @@ node scripts/gen-assets.mjs
 - **首次启动导入**：升级后首次启动且面板 Provider 表为空时，只读读取一次 `~/.cc-switch/cc-switch.db`（4 类 Provider、原 `settings_config` 与 `cost_multiplier`）、`settings.json`（`currentProvider*` / `is_current` 作为默认）与 `model-pricing.json`（价格），导入后写入迁移标记；无 cc-switch 则静默跳过。读取因临时占用/损坏失败时不写标记，下次启动重试。此后运行期不再读取或写入 cc-switch。导入时唯一且不冲突的 Provider ID 会保留以兼容已有任务的 `provider_id`；跨 Agent 重名 ID 会生成新 ID 并同步改写对应 Agent 的任务引用。
 - **模型价格**：同一页面的「模型价格（每百万 token，USD）」区域支持搜索、新增、编辑、删除（input / output / cacheRead / cacheCreation）。价格变更后已有任务的费用会按新价格重算（历史任务的每日费用按其发生日期重建，不会记到今天）；未匹配到价格时显示「费用未知」。
 
+## 接管外部会话
+
+支持把外部终端里的 **Claude / Codex / Pi** 会话接管到面板中（OpenCode 本阶段不支持）：
+
+- **入口**：顶栏「接管」按钮打开「接管外部会话」弹窗，列出本机最近的外部会话（按 Agent 筛选、刷新）；也可把以下内容直接拖入窗口：
+  - 标准会话目录中的 `.jsonl` 会话文件；
+  - 项目目录（列出工作目录匹配该目录的外部会话）或会话根目录/其子目录（列出该子树下的会话）；
+  - 文本：会话文件路径、目录路径（支持 `file://`）或会话 ID。
+- **发现范围**（只读文件开头最多 256 KiB，每个 Agent 最多列出最近 30 个）：
+  - Claude：`~/.claude/projects/<encoded>/<sessionId>.jsonl`（仅项目目录下一级文件，忽略 subagents）
+  - Codex：`~/.codex/sessions/**/*.jsonl`（首行 `session_meta`）
+  - Pi：`<ompAgentDir>/sessions/**/<timestamp>_<uuid>.jsonl`（`PI_CODING_AGENT_DIR` 优先，否则 `~/.omp/agent`）
+  - 面板自己的 `codex-homes/`、`omp-homes/` 不参与外部发现。
+- **空闲判定**：会话文件最近 60 秒内仍有写入时标记为「活跃中」不可接管；确认接管时会重新校验，仍活跃则拒绝。同一会话已有面板任务时标记「已在面板」并禁止重复接管。**限制**：Windows 上无法可靠把外部终端窗口映射到具体会话，空闲判定基于会话文件写入时间；外部终端保持打开但长时间空闲仍有并发写入风险，建议先退出外部终端再接管。
+- **接管行为**：创建一条新任务（`tasks.adopted_from` 记录来源文件，标题取自外部会话首条消息/摘要并可编辑），排到队列最前并等待并发槽位。启动时在原工作目录用 resume 方式续接会话：
+  - Claude：`claude --resume <sessionId>`（要求选择面板中的 Claude Provider）
+  - Codex：把外部 rollout 文件复制到任务隔离 `codex-homes/<taskId>/sessions/` 后 `codex resume <sessionId>`（要求选择面板中的 Codex Provider）
+  - Pi：选择面板 Provider 时复制到 `omp-homes/<taskId>/sessions/` 后 `omp --resume <sessionId>`；选择「使用本机默认配置」时直接使用本机 agent 目录
+  - 模型默认带入会话记录中最后使用的模型（可修改或清空用 Provider 默认）；不修改外部源文件，删除任务只清理面板副本、日志与托管目录。
+  - 监控以接管时刻的转录文件末尾为基线，**不重放、不计入归档前历史用量/事件**，只统计接管后的新动作、todo、token 与费用；旧对话由 CLI 在恢复的会话中呈现。接管任务结束后仍可用「恢复」按钮继续续接。
+- **错误提示**：非标准目录/无法识别的会话文件、明显属于 OpenCode 存储路径、路径不存在、Provider 不属于该 Agent、复制失败等都会返回明确中文提示；复制失败会回滚已创建的任务。
+
 ## 主题
 
 顶栏 `✦` 按钮或「设置 → 通用 → 主题」可在 7 套主题间切换：`dark`（默认）、`cyberpunk`、`aurora`、`sunset`、`matrix`、`midnight`、`light`。顶栏切换即时生效；设置页的主题下拉属于设置草稿，点击「保存」后生效（取消则丢弃）。主题选择持久化在设置中，切换时界面与终端（xterm 调色板）更新而无需重建会话；宫格卡片包含状态点/边框动效、provider/model 标签、终端预览、状态胶囊、todo 进度与用量胶囊，终端预览不进入 Tab 焦点序列。
@@ -90,6 +112,7 @@ node scripts/gen-assets.mjs
 - Codex 会话配置：`%APPDATA%\agent-panel\codex-homes\<taskId>\`
 - Pi（omp）隔离会话配置：`%APPDATA%\agent-panel\omp-homes\<taskId>\`（仅选用面板 Pi Provider 时；含 `models.json`、`config.yml`、`sessions/` 与同步后的 `skills/`）
 - 模型配置与价格：保存在面板数据库 `panel.db` 的 `providers` 与 `model_prices` 表
+- 外部会话接管：来源路径记录在 `tasks.adopted_from`；Codex/Pi 选面板 Provider 时在 `codex-homes/<taskId>/sessions/`、`omp-homes/<taskId>/sessions/` 保留会话副本（原外部文件不动）
 - Claude `--settings` 文件（flag 模式）：`%APPDATA%\agent-panel\claude-hooks\settings.json`
 - 写回备份：`%APPDATA%\agent-panel\backups\`（设为默认时的全局配置备份 `config-<时间戳>/`，以及 Claude 全局 hooks 设置备份）
 

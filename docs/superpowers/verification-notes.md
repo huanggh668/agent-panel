@@ -175,3 +175,13 @@ model-pricing top keys: version,modelsDevSync,models,deletedModelIds; models[0] 
 - **价格重算**：价格编辑/删除后 `recomputeAllCosts` 重算全部任务费用，`usageRepo.setUsageCost` 在同一事务内按 `usage.updated_at` 日期重新汇总各非空成本并重建 `usage_daily.cost_usd`，历史日期的每日费用不会被记到当天。
 - **密钥键识别**：敏感键匹配使用 `token(?!s)` 等收紧规则，`MAX_THINKING_TOKENS` / `CLAUDE_CODE_MAX_OUTPUT_TOKENS` / `max_tokens` 等数值参数不会被当成密钥脱敏或误删。
 - **测试/验证口径**：`ccSwitchImport`、`globalConfigWriter`、`providerConfig`、`providerStore`、`pricingRepo`、`taskService` 等单测/集成测试均使用临时目录或内存数据库；未启动真实 `cc-switch` 切换、未启动会调用模型的 `claude`/`codex` 会话、未向真实用户目录写入。真机端到端行为（尤其四 Agent 全局配置写回、Windows 上目标文件只读时的回滚、OpenCode/Pi 全局文件被对应 CLI 采纳）仍需按 `docs/superpowers/smoke-checklist.md` 第 9 条在测试机验收。
+
+## 9. 外部会话接管阶段核实（2026-12-28，只读设计核实；未启动真实外部会话/未触碰真实用户目录）
+
+- **能力边界**：Windows 无跨进程附加控制台 PTY 的通用 API，因此不做“接管外部终端进程”；改为扫描各 Agent 标准目录中的会话文件，在新任务内用 CLI 原生 resume 参数续接会话。
+- **发现与解析**（`src/main/sessions/externalSessions.ts`）：Claude `.claude/projects/<encoded>/<id>.jsonl`（只取项目目录下一级文件，sessionId 取文件名，cwd 取转录 `cwd`，标题取 `summary` 或首条用户消息）；Codex `.codex/sessions/**/*.jsonl`（首行 `session_meta.payload.id/cwd`，标题取 `event_msg.user_message` 或 `response_item` 用户消息）；Pi `<ompAgentDir>/sessions/**/<timestamp>_<uuid>.jsonl`（首行 `session` 的 `id/cwd`，标题取 `type:message` 用户消息）。只读文件开头 ≤256 KiB；每 Agent 最多 30 条；拒绝符号链接文件与非标准根目录路径，防目录穿越。
+- **拖入识别**：`inspectAdoptDrop` 支持标准目录 `.jsonl` 文件、项目目录（按 `workdir` 匹配）、会话根目录/子目录、文本路径/`file://`/会话 ID；普通无关文本静默忽略；OpenCode 存储路径提示本阶段不支持。
+- **空闲判定**：`EXTERNAL_IDLE_THRESHOLD_MS = 60_000`，按会话文件 mtime 判定；`adopt:create` 重新解析校验、检查活跃与重复（同 Agent `cliSessionId` 已有任务）；Windows 无法把外部终端窗口可靠映射到会话，阈值法是已知限制。
+- **接管执行**：任务表新增 `adopted_from`（`PRAGMA table_info` 检测后 `ALTER TABLE` 迁移）；`TaskService.adoptExternalSession` 创建置顶任务（`prompt=''`、`cliSessionId`、`adoptedFrom`、可选 `model`），Codex 及选择面板 Provider 的 Pi 会把会话文件复制到 `appData/{codex-homes,omp-homes}/<taskId>/sessions/<原相对路径>`；复制失败删除任务并返回错误。`startTask` 对 `resumeOf` 或 `adoptedFrom` 任务均按 resume 启动（Claude `--resume`、Codex `resume`、Pi `--resume`），Claude transcript 定位传入注入的 `homeDir`，Codex 定位 `startedAt=0`。
+- **监控基线与清理**：`MonitorService.registerTask` 对 `adoptedFrom` 任务启用 resume 基线（从接管时刻文件末尾开始读，历史不计入事件/用量；Codex 首个累计用量仍按基线跳过）；删除任务只清理面板日志与托管目录中的副本，源文件不变；接管任务结束后仍可走现有 `resumeTask`。
+- **测试口径**：`externalSessions.test.ts`、`externalAdoption.test.ts`、`monitor.test.ts`、`ipc.test.ts`、`db.test.ts` 全部使用临时目录/内存数据库/假 PTY 与合成 fixture；未读取真实用户会话目录、未启动真实 CLI 或 GUI。真机端到端行为（尤其各 Agent 恢复后的实际交互、外部进程并发写入风险、拖拽目录在 Windows Explorer 下的 `File` 行为）仍需按 `docs/superpowers/smoke-checklist.md` 第 19 条在测试机验收。
