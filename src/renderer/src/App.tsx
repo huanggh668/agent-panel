@@ -213,9 +213,9 @@ export default function App(): JSX.Element {
     const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : []
     if (types.includes('text/plain') && !isEditableTarget(e.target)) e.preventDefault()
   }
-  const handleDragLeave = (e: ReactDragEvent<HTMLDivElement>): void => {
-    if (!hasFileDrag(e)) return
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+  const handleDragLeave = (): void => {
+    if (dragDepthRef.current <= 0) return
+    dragDepthRef.current -= 1
     if (dragDepthRef.current === 0) setDragActive(false)
   }
   const handleDrop = (e: ReactDragEvent<HTMLDivElement>): void => {

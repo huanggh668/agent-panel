@@ -173,10 +173,20 @@ function parseClaudeMeta(file: string, lines: string[]): ParsedMeta | null {
   return { sessionId: stem, workdir: cwd, title: title || `Claude 会话 ${stem.slice(0, 8)}`, model }
 }
 
+function isNoiseUserText(raw: unknown): boolean {
+  const text = cleanText(contentText(raw))
+  if (!text) return true
+  if (text.startsWith('<')) return true
+  if (/^#\s*AGENTS\.md/i.test(text)) return true
+  if (/^AGENTS\.md instructions/i.test(text)) return true
+  return false
+}
+
 function parseCodexMeta(file: string, lines: string[]): ParsedMeta | null {
   let id = ''
   let cwd = ''
-  let title = ''
+  let eventTitle = ''
+  let responseTitle = ''
   let model: string | null = null
   let sawHeader = false
   for (let i = 0; i < lines.length; i++) {
@@ -205,18 +215,24 @@ function parseCodexMeta(file: string, lines: string[]): ParsedMeta | null {
         const m = clipModel(p.thread_settings.model)
         if (m) model = m
       }
-      if (!title && p.type === 'user_message') {
-        const t = clipTitle(contentText(p.message ?? p.text ?? p.content))
-        if (t) title = t
+      if (!eventTitle && p.type === 'user_message') {
+        const raw = p.message ?? p.text ?? p.content
+        if (!isNoiseUserText(raw)) {
+          const t = clipTitle(contentText(raw))
+          if (t) eventTitle = t
+        }
       }
-    } else if (!title && o.type === 'response_item') {
+    } else if (!responseTitle && o.type === 'response_item') {
       if (p.type === 'message' && p.role === 'user') {
-        const t = clipTitle(contentText(p.content))
-        if (t) title = t
+        if (!isNoiseUserText(p.content)) {
+          const t = clipTitle(contentText(p.content))
+          if (t) responseTitle = t
+        }
       }
     }
   }
   if (!sawHeader || !id || !cwd || cwd.length > MAX_WORKDIR_LENGTH) return null
+  const title = eventTitle || responseTitle
   return { sessionId: id, workdir: cwd, title: title || `Codex 会话 ${id.slice(0, 8)}`, model }
 }
 
@@ -429,6 +445,84 @@ export function discoverExternalSessions(opts: ExternalDiscoveryOptions): Extern
   return out
 }
 
+function quickCwd(agent: AdoptableAgent, file: string): string | null {
+  try {
+    const lines = readPrefixLines(file, 8192)
+    const o = parseJsonLine(lines[0] ?? '')
+    if (!o) return null
+    if (agent === 'codex') {
+      if (o.type !== 'session_meta' || !isPlainObject(o.payload)) return null
+      return typeof o.payload.cwd === 'string' ? o.payload.cwd.trim() || null : null
+    }
+    if (agent === 'pi') {
+      if (o.type !== 'session') return null
+      return typeof o.cwd === 'string' ? o.cwd.trim() || null : null
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function listClaudeProjectFiles(projectDir: string): string[] {
+  const out: string[] = []
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(projectDir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const e of entries) {
+    if (e.isFile() && !e.isSymbolicLink() && e.name.toLowerCase().endsWith('.jsonl')) {
+      out.push(path.join(projectDir, e.name))
+    }
+  }
+  return out
+}
+
+/**
+ * 按工作目录收集外部会话：不受“最近 N 条”全局上限影响，
+ * 用于拖入项目目录时找到该项目全部可接管会话（含较旧会话）。
+ */
+export function discoverExternalSessionsByWorkdir(
+  opts: ExternalAdoptOptions,
+  workdir: string
+): ExternalSessionInfo[] {
+  const target = path.resolve(workdir)
+  const out: ExternalSessionInfo[] = []
+  for (const agent of ADOPTABLE_AGENTS) {
+    const root = externalSessionRoot(agent, opts.homeDir, opts.env, opts.piAgentDir)
+    if (!fs.existsSync(root)) continue
+    let files: string[]
+    if (agent === 'claude') {
+      // Claude 按编码后的工作目录分项目目录，直接扫描该目录避免遍历全部历史会话
+      files = listClaudeProjectFiles(path.join(root, target.replace(/[^a-zA-Z0-9]/g, '-')))
+    } else {
+      files = walkJsonlFiles(root)
+    }
+    const stats: Array<{ file: string; mtimeMs: number }> = []
+    for (const f of files) {
+      try {
+        const st = fs.statSync(f)
+        if (st.isFile()) stats.push({ file: f, mtimeMs: st.mtimeMs })
+      } catch {
+        // ignore vanished files
+      }
+    }
+    stats.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (const item of stats) {
+      if (agent !== 'claude') {
+        const cwd = quickCwd(agent, item.file)
+        if (!cwd || !samePath(cwd, target)) continue
+      }
+      const info = parseExternalSessionFile(agent, item.file, opts)
+      if (info && samePath(info.workdir, target)) out.push(info)
+    }
+  }
+  out.sort((a, b) => b.updatedAt - a.updatedAt)
+  return out
+}
+
 function samePath(a: string, b: string): boolean {
   return normalizePath(a) === normalizePath(b)
 }
@@ -463,7 +557,9 @@ function pathFromTextToken(raw: string): string | null {
       return null
     }
   }
-  return t
+  // 仅把绝对路径或盘符路径当作路径；避免把“src”“README.md”等普通词按当前工作目录解析
+  if (path.isAbsolute(t) || /^[A-Za-z]:[\\/]/.test(t)) return t
+  return null
 }
 
 export function inspectAdoptDrop(opts: ExternalDiscoveryOptions, payload: AdoptDropPayload): AdoptDropResult {
@@ -489,6 +585,7 @@ export function inspectAdoptDrop(opts: ExternalDiscoveryOptions, payload: AdoptD
     sessions.push(info)
   }
   const handleDirectory = (dir: string): void => {
+    const before = sessions.length
     let matchedRoot = false
     for (const agent of ADOPTABLE_AGENTS) {
       const root = externalSessionRoot(agent, opts.homeDir, opts.env, opts.piAgentDir)
@@ -498,8 +595,11 @@ export function inspectAdoptDrop(opts: ExternalDiscoveryOptions, payload: AdoptD
         for (const info of infos) addInfo(info)
       }
     }
-    if (matchedRoot) return
-    const byWorkdir = allDiscovered().filter((info) => samePath(info.workdir, dir))
+    if (matchedRoot) {
+      if (sessions.length === before) addMessage('该目录下未找到可识别的会话文件')
+      return
+    }
+    const byWorkdir = discoverExternalSessionsByWorkdir(opts, dir)
     if (byWorkdir.length === 0) {
       addMessage('未找到工作目录为该目录的外部会话')
       return

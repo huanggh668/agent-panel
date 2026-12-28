@@ -83,7 +83,7 @@ node scripts/gen-assets.mjs
   - Claude：`claude --resume <sessionId>`（要求选择面板中的 Claude Provider）
   - Codex：把外部 rollout 文件复制到任务隔离 `codex-homes/<taskId>/sessions/` 后 `codex resume <sessionId>`（要求选择面板中的 Codex Provider）
   - Pi：选择面板 Provider 时复制到 `omp-homes/<taskId>/sessions/` 后 `omp --resume <sessionId>`；选择「使用本机默认配置」时直接使用本机 agent 目录
-  - 模型默认带入会话记录中最后使用的模型（可修改或清空用 Provider 默认）；不修改外部源文件，删除任务只清理面板副本、日志与托管目录。
+  - Claude/Codex 模型默认带入会话记录中最后使用的模型；Pi 选面板 Provider 时默认使用该 Provider 的默认模型（不沿用外部会话带旧 provider 前缀的模型），均可修改或清空；不修改外部源文件，删除任务只清理面板副本、日志与托管目录。
   - 监控以接管时刻的转录文件末尾为基线，**不重放、不计入归档前历史用量/事件**，只统计接管后的新动作、todo、token 与费用；旧对话由 CLI 在恢复的会话中呈现。接管任务结束后仍可用「恢复」按钮继续续接。
 - **错误提示**：非标准目录/无法识别的会话文件、明显属于 OpenCode 存储路径、路径不存在、Provider 不属于该 Agent、复制失败等都会返回明确中文提示；复制失败会回滚已创建的任务。
 

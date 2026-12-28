@@ -480,7 +480,8 @@ describe('TaskService external adoption (Pi)', () => {
       workdir,
       agent: 'pi',
       providerId: 'p1',
-      model: 'pi-demo/m1',
+      // 未显式指定模型时，Pi 不沿用外部旧 provider 前缀模型，回退 Provider 默认模型
+      model: null,
       cliSessionId: id,
       adoptedFrom: path.resolve(file),
       status: 'running'

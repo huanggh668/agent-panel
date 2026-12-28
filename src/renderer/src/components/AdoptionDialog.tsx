@@ -55,6 +55,7 @@ export function AdoptionDialog({
   const mountedRef = useRef(true)
   const busyRef = useRef(false)
   const inFlightRef = useRef(false)
+  const loadSeqRef = useRef(0)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -67,12 +68,13 @@ export function AdoptionDialog({
   const loadList = useCallback(async (fromRefresh: boolean): Promise<void> => {
     if (inFlightRef.current || busyRef.current) return
     inFlightRef.current = true
+    const seq = ++loadSeqRef.current
     if (fromRefresh) setRefreshing(true)
     else setLoading(true)
     setLoadError(null)
     try {
       const r = await window.panel.listExternalSessions()
-      if (!mountedRef.current) return
+      if (!mountedRef.current || seq !== loadSeqRef.current) return
       setSessions(Array.isArray(r?.sessions) ? r.sessions : [])
       setMessages([])
       if (typeof r?.idleThresholdMs === 'number' && r.idleThresholdMs > 0) {
@@ -82,12 +84,14 @@ export function AdoptionDialog({
         prev && (r?.sessions ?? []).some((s) => sessionKey(s) === prev && isAdoptable(s)) ? prev : null
       )
     } catch (e) {
-      if (mountedRef.current) setLoadError(formatIpcError(e))
+      if (mountedRef.current && seq === loadSeqRef.current) setLoadError(formatIpcError(e))
     } finally {
-      inFlightRef.current = false
-      if (mountedRef.current) {
-        setLoading(false)
-        setRefreshing(false)
+      if (seq === loadSeqRef.current) {
+        inFlightRef.current = false
+        if (mountedRef.current) {
+          setLoading(false)
+          setRefreshing(false)
+        }
       }
     }
   }, [])
@@ -95,6 +99,20 @@ export function AdoptionDialog({
   useEffect(() => {
     if (initialDrop == null) void loadList(false)
   }, [initialDrop, loadList])
+
+  // 弹窗已打开时再次拖入新的会话/目录/文本：同步替换列表并定位到新的候选
+  useEffect(() => {
+    if (!initialDrop || busyRef.current) return
+    loadSeqRef.current += 1
+    inFlightRef.current = false
+    const first = initialDrop.sessions.find(isAdoptable)
+    setSessions(initialDrop.sessions)
+    setMessages(initialDrop.messages)
+    setSelectedKey(first ? sessionKey(first) : null)
+    setLoading(false)
+    setRefreshing(false)
+    setLoadError(null)
+  }, [initialDrop])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -123,14 +141,14 @@ export function AdoptionDialog({
   }, [sessions])
 
   const handleSelect = (info: ExternalSessionInfo): void => {
-    if (!isAdoptable(info)) return
+    if (busyRef.current || !isAdoptable(info)) return
     setSelectedKey(sessionKey(info))
   }
 
-  const handleBusyChange = (next: boolean): void => {
+  const handleBusyChange = useCallback((next: boolean): void => {
     busyRef.current = next
     setBusy(next)
-  }
+  }, [])
 
   return (
     <div
@@ -172,6 +190,7 @@ export function AdoptionDialog({
             type="button"
             role="tab"
             aria-selected={filter === 'all'}
+            disabled={busy}
             className={`btn adopt-tab ${filter === 'all' ? 'primary' : ''}`}
             onClick={() => setFilter('all')}
           >
@@ -183,6 +202,7 @@ export function AdoptionDialog({
               type="button"
               role="tab"
               aria-selected={filter === a}
+              disabled={busy}
               className={`btn adopt-tab ${filter === a ? 'primary' : ''}`}
               onClick={() => setFilter(a)}
             >
@@ -210,8 +230,8 @@ export function AdoptionDialog({
                   type="button"
                   role="option"
                   aria-selected={active}
-                  aria-disabled={!selectable}
-                  disabled={!selectable}
+                  aria-disabled={!selectable || busy}
+                  disabled={!selectable || busy}
                   className={`adopt-row ${active ? 'selected' : ''} ${selectable ? '' : 'disabled'}`}
                   onClick={() => handleSelect(info)}
                 >
@@ -276,7 +296,8 @@ function AdoptConfirm({
 
   const [title, setTitle] = useState(info.title)
   const [providerId, setProviderId] = useState(defaultProviderId)
-  const [model, setModel] = useState(info.model ?? '')
+  // Pi 外部会话的模型带旧 provider key 前缀，切到面板 Provider 时可能无法解析；留空使用 Provider 默认模型
+  const [model, setModel] = useState(info.agent === 'pi' ? '' : (info.model ?? ''))
   const [error, setError] = useState<string | null>(null)
   const mountedRef = useRef(true)
 
@@ -286,6 +307,11 @@ function AdoptConfirm({
       mountedRef.current = false
     }
   }, [])
+
+  // 若接管请求进行中因切换/关闭导致本组件卸载，必须释放父级 busy 状态，避免弹窗永久锁死
+  useEffect(() => {
+    return () => onBusyChange(false)
+  }, [onBusyChange])
 
   useEffect(() => {
     if (allowsNoProvider) return
@@ -369,6 +395,7 @@ function AdoptConfirm({
           className="input"
           value={title}
           maxLength={60}
+          disabled={busy}
           onChange={(e) => {
             setTitle(e.target.value)
             setError(null)
@@ -381,6 +408,7 @@ function AdoptConfirm({
           id="adopt-provider"
           className="input"
           value={providerId}
+          disabled={busy}
           onChange={(e) => {
             setProviderId(e.target.value)
             setError(null)
@@ -406,6 +434,7 @@ function AdoptConfirm({
           className="input"
           list="adopt-model-options"
           value={model}
+          disabled={busy}
           onChange={(e) => {
             setModel(e.target.value)
             setError(null)

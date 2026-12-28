@@ -265,17 +265,88 @@ describe('externalSessions drop inspection', () => {
     expect(res.sessions[0].sessionId).toBe(CODEX_ID)
   })
 
-  it('matches sessions by dropped project directory workdir', () => {
+  it('matches sessions by dropped project directory workdir even beyond per-agent recent limit', () => {
     const home = tmpHome()
     const projectDir = path.join(home, 'project-demo')
     fs.mkdirSync(projectDir, { recursive: true })
-    makeClaude(home, { workdir: projectDir })
+    makeClaude(home, { workdir: projectDir, mtime: new Date(NOW - 120_000) })
+    makeClaude(home, {
+      workdir: projectDir,
+      id: '77777777-7777-4777-8777-777777777777',
+      mtime: new Date(NOW - 90_000)
+    })
     makeCodex(home, { workdir: projectDir })
+    // 制造超过 limitPerAgent 的其它项目会话，确保按目录筛选不受全局“最近 N 条”截断
+    for (let i = 0; i < 3; i++) {
+      makeClaude(home, {
+        id: `88888888-8888-4888-8888-88888888888${i}`,
+        workdir: 'D:\\Other\\noise',
+        mtime: new Date(NOW - 70_000 + i * 1000)
+      })
+    }
     const otherDir = path.join(home, 'other')
     fs.mkdirSync(otherDir, { recursive: true })
     makePi(home, { workdir: otherDir, id: '66666666-6666-4666-8666-666666666666' })
-    const res = inspectAdoptDrop({ homeDir: home, now: NOW }, { paths: [projectDir] })
-    expect(res.sessions.map((s) => s.agent).sort()).toEqual(['claude', 'codex'])
+    const res = inspectAdoptDrop({ homeDir: home, now: NOW, limitPerAgent: 1 }, { paths: [projectDir] })
+    expect(res.sessions.map((s) => s.agent).sort()).toEqual(['claude', 'claude', 'codex'])
+  })
+
+  it('ignores relative-word text and reports empty directories inside session roots', () => {
+    const home = tmpHome()
+    makeClaude(home)
+    // 仓库根目录存在 src/，相对词文本不应被当作路径打开错误弹窗
+    expect(inspectAdoptDrop({ homeDir: home, now: NOW }, { paths: [], text: 'src' })).toEqual({
+      sessions: [],
+      messages: []
+    })
+    const emptySub = path.join(
+      home,
+      '.claude',
+      'projects',
+      WORKDIR.replace(/[^a-zA-Z0-9]/g, '-'),
+      CLAUDE_ID,
+      'subagents'
+    )
+    fs.mkdirSync(emptySub, { recursive: true })
+    expect(inspectAdoptDrop({ homeDir: home, now: NOW }, { paths: [emptySub] })).toEqual({
+      sessions: [],
+      messages: ['该目录下未找到可识别的会话文件']
+    })
+  })
+
+  it('skips Codex environment/AGENTS noise when deriving session title', () => {
+    const home = tmpHome()
+    const id = '99999999-9999-4999-8999-999999999999'
+    const file = path.join(home, '.codex', 'sessions', '2026', '12', '27', `rollout-x-${id}.jsonl`)
+    writeFile(file, [
+      { type: 'session_meta', payload: { id, cwd: WORKDIR } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '<environment_context>cwd=/x</environment_context>' }]
+        }
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '# AGENTS.md instructions for repo' }]
+        }
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '真正的用户请求' }]
+        }
+      }
+    ])
+    const [info] = discoverExternalSessions({ homeDir: home, now: NOW })
+    expect(info.title).toBe('真正的用户请求')
   })
 
   it('lists sessions under a dropped session root directory', () => {

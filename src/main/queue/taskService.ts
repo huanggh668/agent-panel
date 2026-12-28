@@ -481,10 +481,21 @@ export class TaskService {
       return { ok: false, error: '接管 Claude / Codex 会话需要选择对应 Provider' }
     }
 
+    if (
+      input.model !== undefined &&
+      input.model !== null &&
+      (typeof input.model !== 'string' ||
+        input.model.length > 200 ||
+        /[\u0000-\u001f\u007f-\u009f]/.test(input.model))
+    ) {
+      return { ok: false, error: '模型名称无效' }
+    }
+
     let model: string | null = null
     if (provider) {
       if (input.model === undefined) {
-        model = meta.model
+        // Pi 外部会话的模型通常带旧 provider 前缀，选中面板 Provider 时不直接沿用，改用 Provider 默认模型
+        model = meta.agent === 'pi' ? null : meta.model
       } else if (typeof input.model === 'string') {
         model = input.model.trim() || null
       }
