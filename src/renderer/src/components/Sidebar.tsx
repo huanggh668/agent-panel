@@ -129,42 +129,44 @@ export function Sidebar({ tasks, activeTaskId, search, onSelect }: Props): JSX.E
                     })
                   }}
                 >
-                  <span className="dot" style={{ background: meta.color }} />
-                  {editingThis ? (
-                    <input
-                      className="input xs"
-                      autoFocus
-                      maxLength={60}
-                      value={editing.title}
-                      onChange={(e) => {
-                        const value = e.target.value
-                        setEditing((cur) => (cur && cur.id === t.id ? { ...cur, title: value } : cur))
-                      }}
-                      onBlur={() => void commitRename()}
-                      onKeyDown={(e) => {
-                        if (isImeComposing({ isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode })) return
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          void commitRename()
-                        } else if (e.key === 'Escape') {
-                          renameDoneRef.current = true
-                          setEditing(null)
-                        }
-                      }}
-                      onClick={(e) => e.stopPropagation()}
-                    />
-                  ) : (
-                    <>
-                      <span className={`badge badge-${t.agent}`} style={{ flex: '0 0 auto' }}>
-                        {t.agent}
+                  <div className="side-item-top">
+                    <span className="dot" style={{ background: meta.color }} />
+                    {editingThis ? (
+                      <input
+                        className="input xs side-edit"
+                        autoFocus
+                        maxLength={60}
+                        value={editing.title}
+                        onChange={(e) => {
+                          const value = e.target.value
+                          setEditing((cur) => (cur && cur.id === t.id ? { ...cur, title: value } : cur))
+                        }}
+                        onBlur={() => void commitRename()}
+                        onKeyDown={(e) => {
+                          if (isImeComposing({ isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode })) return
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void commitRename()
+                          } else if (e.key === 'Escape') {
+                            renameDoneRef.current = true
+                            setEditing(null)
+                          }
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                    ) : (
+                      <span className="side-title" title={t.title}>
+                        {t.title}
                       </span>
-                      <span className="side-title">{t.title}</span>
-                    </>
-                  )}
-                  <span className="dim side-meta">
-                    {elapsedLabel(v, now)}
-                    {v.usage ? ` · ${fmtTokens(totalTokens(v.usage))}` : ''}
-                  </span>
+                    )}
+                  </div>
+                  <div className="side-item-sub">
+                    <span className={`badge badge-${t.agent}`}>{t.agent}</span>
+                    <span className="dim side-meta">
+                      {elapsedLabel(v, now)}
+                      {v.usage ? ` · ${fmtTokens(totalTokens(v.usage))}` : ''}
+                    </span>
+                  </div>
                 </div>
               )
             })}
