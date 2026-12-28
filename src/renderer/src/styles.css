@@ -292,6 +292,8 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
   min-width: 0;
 }
 .side-item-top .dot { margin-top: 5px; flex: 0 0 auto; }
+.side-item-top.editing { align-items: center; }
+.side-item-top.editing .dot { margin-top: 0; }
 .side-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -303,7 +305,7 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
   color: var(--text);
 }
 .side-item.active .side-title { color: var(--text-bright); font-weight: 600; }
-.side-edit { flex: 1 1 auto; width: auto; min-width: 0; }
+.side-item-top .side-edit { flex: 1 1 auto; width: auto; min-width: 0; }
 .side-item-sub {
   display: flex;
   align-items: center;

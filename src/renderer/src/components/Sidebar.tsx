@@ -129,7 +129,7 @@ export function Sidebar({ tasks, activeTaskId, search, onSelect }: Props): JSX.E
                     })
                   }}
                 >
-                  <div className="side-item-top">
+                  <div className={`side-item-top ${editingThis ? 'editing' : ''}`}>
                     <span className="dot" style={{ background: meta.color }} />
                     {editingThis ? (
                       <input
