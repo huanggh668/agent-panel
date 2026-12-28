@@ -26,8 +26,8 @@
 ## 外部会话识别与标题
 
 - Claude：`sessionId` 取文件名（不含 `.jsonl`）；`cwd` 从首部行的 `cwd` 字段获取；标题优先 `type: "summary"` 的 `summary`，否则第一条用户消息文本；模型取首部 assistant 行的 `message.model`。
-- Codex：首行 `type: "session_meta"` 的 `payload.id` / `payload.session_id` 作为会话 ID，`payload.cwd` 为工作目录；标题取首部 `event_msg` 的 `user_message` 或 `response_item` 用户消息文本；模型取 `turn_context.payload.model` 等。
-- Pi：首行 `type: "session"` 的 `id`（缺省用文件名最后 `_` 后 UUID），`cwd` 为工作目录；标题取首部 `type: "message"` 且 `message.role === "user"` 的文本；模型取 `model_change` 或 `message.model`。
+- Codex：首行 `type: "session_meta"` 的 `payload.id` / `payload.session_id` 作为会话 ID，`payload.cwd` 为工作目录（首行可能超过 8 KiB，统一按 256 KiB 上限读取）；标题优先取 `event_msg` 的 `user_message`，跳过 `<environment_context>` 等注入包装与 `AGENTS.md` 指令后取 `response_item` 用户消息文本；模型取 `turn_context.payload.model` 等。
+- Pi：真实 omp 会话可能以 `type: "title"` 行开头，在前几行中查找首个 `type: "session"` 行的 `id`（缺省用文件名最后 `_` 后 UUID），`cwd` 为工作目录；标题取首部 `type: "message"` 且 `message.role === "user"` 的文本；模型取 `model_change` 或 `message.model`。
 - 缺少合法 `sessionId` 或 `workdir` 的文件跳过；标题去除控制字符、折叠空白并截断到 60 字符，缺省为 `<Agent> 会话 <id 前 8 位>`。
 - 会话 ID 只允许 `[A-Za-z0-9._-]{1,128}`，且不能为 `.`/`..`；所有发现/拖入路径必须位于对应 Agent 的标准根目录之下。
 

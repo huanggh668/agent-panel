@@ -349,6 +349,70 @@ describe('externalSessions drop inspection', () => {
     expect(info.title).toBe('真正的用户请求')
   })
 
+  it('keeps HTML/XML user prompts as title rather than treating "<" as noise', () => {
+    const home = tmpHome()
+    const id = 'aaaaaaaa-9999-4999-8999-999999999999'
+    const file = path.join(home, '.codex', 'sessions', '2026', '12', '27', `rollout-html-${id}.jsonl`)
+    writeFile(file, [
+      { type: 'session_meta', payload: { id, cwd: WORKDIR } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '<div class="app">请修复这个组件</div>' }]
+        }
+      }
+    ])
+    const [info] = discoverExternalSessions({ homeDir: home, now: NOW })
+    expect(info.title).toBe('<div class="app">请修复这个组件</div>')
+  })
+
+  it('parses Pi sessions whose first line is a title entry before the session header', () => {
+    const home = tmpHome()
+    const workdir = path.join(home, 'project-demo')
+    fs.mkdirSync(workdir, { recursive: true })
+    const id = 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd'
+    const file = path.join(
+      home,
+      '.omp',
+      'agent',
+      'sessions',
+      workdir.replace(/[^a-zA-Z0-9]/g, '-'),
+      `2026-12-27T10-00-00_${id}.jsonl`
+    )
+    writeFile(file, [
+      { type: 'title', title: '自动标题', timestamp: '2026-12-27T10:00:00.000Z' },
+      { type: 'session', id, cwd: workdir, timestamp: '2026-12-27T10:00:00.000Z' },
+      { type: 'message', id: 'u1', message: { role: 'user', content: 'Pi 真实首行' } }
+    ])
+    const sessions = discoverExternalSessions({ homeDir: home, now: NOW })
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]).toMatchObject({ agent: 'pi', sessionId: id, workdir, title: 'Pi 真实首行' })
+    // 按工作目录筛选时 quickCwd 也必须跳过 title 行找到 session 头
+    const dropped = inspectAdoptDrop({ homeDir: home, now: NOW }, { paths: [workdir] })
+    expect(dropped.sessions.map((s) => s.sessionId)).toEqual([id])
+  })
+
+  it('finds Codex sessions when session_meta first line is larger than 8KB', () => {
+    const home = tmpHome()
+    const workdir = path.join(home, 'big-meta-project')
+    fs.mkdirSync(workdir, { recursive: true })
+    const id = 'efefefef-efef-4efe-8efe-efefefefefef'
+    const file = path.join(home, '.codex', 'sessions', '2026', '12', '27', `rollout-big-${id}.jsonl`)
+    writeFile(file, [
+      {
+        type: 'session_meta',
+        payload: { id, cwd: workdir, base_instructions: 'x'.repeat(20_000) }
+      },
+      { type: 'event_msg', payload: { type: 'user_message', message: '大首行会话' } }
+    ])
+    const list = discoverExternalSessions({ homeDir: home, now: NOW })
+    expect(list.map((s) => s.sessionId)).toEqual([id])
+    const dropped = inspectAdoptDrop({ homeDir: home, now: NOW }, { paths: [workdir] })
+    expect(dropped.sessions.map((s) => s.sessionId)).toEqual([id])
+  })
+
   it('lists sessions under a dropped session root directory', () => {
     const home = tmpHome()
     makePi(home)

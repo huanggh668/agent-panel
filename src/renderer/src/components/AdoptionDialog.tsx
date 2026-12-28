@@ -100,19 +100,29 @@ export function AdoptionDialog({
     if (initialDrop == null) void loadList(false)
   }, [initialDrop, loadList])
 
-  // 弹窗已打开时再次拖入新的会话/目录/文本：同步替换列表并定位到新的候选
-  useEffect(() => {
-    if (!initialDrop || busyRef.current) return
+  const applyDrop = useCallback((drop: AdoptDropResult): void => {
     loadSeqRef.current += 1
     inFlightRef.current = false
-    const first = initialDrop.sessions.find(isAdoptable)
-    setSessions(initialDrop.sessions)
-    setMessages(initialDrop.messages)
+    const first = drop.sessions.find(isAdoptable)
+    setSessions(drop.sessions)
+    setMessages(drop.messages)
     setSelectedKey(first ? sessionKey(first) : null)
+    setFilter('all')
     setLoading(false)
     setRefreshing(false)
     setLoadError(null)
-  }, [initialDrop])
+  }, [])
+
+  // 弹窗已打开时再次拖入新的会话/目录/文本：同步替换列表并定位到新的候选；接管请求进行中先暂存
+  const pendingDropRef = useRef<AdoptDropResult | null>(null)
+  useEffect(() => {
+    if (!initialDrop) return
+    if (busyRef.current) {
+      pendingDropRef.current = initialDrop
+      return
+    }
+    applyDrop(initialDrop)
+  }, [initialDrop, applyDrop])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -145,10 +155,18 @@ export function AdoptionDialog({
     setSelectedKey(sessionKey(info))
   }
 
-  const handleBusyChange = useCallback((next: boolean): void => {
-    busyRef.current = next
-    setBusy(next)
-  }, [])
+  const handleBusyChange = useCallback(
+    (next: boolean): void => {
+      busyRef.current = next
+      setBusy(next)
+      if (!next && pendingDropRef.current && mountedRef.current) {
+        const drop = pendingDropRef.current
+        pendingDropRef.current = null
+        applyDrop(drop)
+      }
+    },
+    [applyDrop]
+  )
 
   return (
     <div
@@ -323,12 +341,12 @@ function AdoptConfirm({
     () =>
       Array.from(
         new Set([
-          ...(info.model ? [info.model] : []),
+          ...(info.agent !== 'pi' && info.model ? [info.model] : []),
           ...(selectedProvider?.defaultModel ? [selectedProvider.defaultModel] : []),
           ...(selectedProvider?.models ?? [])
         ])
       ),
-    [info.model, selectedProvider]
+    [info.agent, info.model, selectedProvider]
   )
 
   const submit = async (): Promise<void> => {

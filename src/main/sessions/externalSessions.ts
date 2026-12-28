@@ -176,7 +176,7 @@ function parseClaudeMeta(file: string, lines: string[]): ParsedMeta | null {
 function isNoiseUserText(raw: unknown): boolean {
   const text = cleanText(contentText(raw))
   if (!text) return true
-  if (text.startsWith('<')) return true
+  if (/^<(environment_context|user_instructions|permissions|app-context|system|developer)\b/i.test(text)) return true
   if (/^#\s*AGENTS\.md/i.test(text)) return true
   if (/^AGENTS\.md instructions/i.test(text)) return true
   return false
@@ -242,14 +242,16 @@ function parsePiMeta(file: string, lines: string[]): ParsedMeta | null {
   let title = ''
   let model: string | null = null
   let sawHeader = false
-  for (let i = 0; i < lines.length; i++) {
-    const o = parseJsonLine(lines[i])
+  for (const line of lines) {
+    const o = parseJsonLine(line)
     if (!o) continue
-    if (i === 0) {
-      if (o.type !== 'session') return null
-      sawHeader = true
-      if (typeof o.id === 'string' && isSafeSessionId(o.id)) id = o.id
-      if (typeof o.cwd === 'string') cwd = o.cwd.trim()
+    if (!sawHeader) {
+      // 真实 omp 会话可能以 title 行开头，找到首个 type=session 的行作为头部
+      if (o.type === 'session') {
+        sawHeader = true
+        if (typeof o.id === 'string' && isSafeSessionId(o.id)) id = o.id
+        if (typeof o.cwd === 'string') cwd = o.cwd.trim()
+      }
       continue
     }
     if (o.type === 'model_change') {
@@ -447,16 +449,21 @@ export function discoverExternalSessions(opts: ExternalDiscoveryOptions): Extern
 
 function quickCwd(agent: AdoptableAgent, file: string): string | null {
   try {
-    const lines = readPrefixLines(file, 8192)
-    const o = parseJsonLine(lines[0] ?? '')
-    if (!o) return null
+    // session_meta 首行可能超过 8KB（含 base_instructions 等），与 parseMeta 使用同一上限
+    const lines = readPrefixLines(file, MAX_METADATA_READ_BYTES)
     if (agent === 'codex') {
-      if (o.type !== 'session_meta' || !isPlainObject(o.payload)) return null
+      const o = parseJsonLine(lines[0] ?? '')
+      if (!o || o.type !== 'session_meta' || !isPlainObject(o.payload)) return null
       return typeof o.payload.cwd === 'string' ? o.payload.cwd.trim() || null : null
     }
     if (agent === 'pi') {
-      if (o.type !== 'session') return null
-      return typeof o.cwd === 'string' ? o.cwd.trim() || null : null
+      for (const line of lines.slice(0, 8)) {
+        const o = parseJsonLine(line)
+        if (o?.type === 'session') {
+          return typeof o.cwd === 'string' ? o.cwd.trim() || null : null
+        }
+      }
+      return null
     }
     return null
   } catch {
