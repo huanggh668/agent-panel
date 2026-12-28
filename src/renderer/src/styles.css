@@ -502,8 +502,8 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
 
 .term-host { width: 100%; height: 100%; overflow: hidden; }
 .xterm .xterm-viewport { background-color: transparent !important; }
-.tile-term .xterm-viewport::-webkit-scrollbar { width: 6px; }
-.tile-term .xterm-viewport::-webkit-scrollbar-thumb { border-width: 1px; }
+/* 预览终端不可交互（.tile-term pointer-events:none），隐藏 6px 滚动条避免误导拖动 */
+.tile-term .xterm-viewport::-webkit-scrollbar { display: none; width: 0; height: 0; }
 .xterm .composition-view { background: var(--bg-panel-2) !important; color: var(--text) !important; }
 
 .tile-foot {

@@ -26,7 +26,8 @@ export function TerminalPane({ taskId, interactive }: { taskId: string; interact
     term.open(host)
     let onHiddenMouseDown: ((e: MouseEvent) => void) | null = null
     if (!interactive) {
-      // 宫格预览不可交互：隐藏 textarea 不应进入 Tab 焦点序列，也不应被 mousedown 聚焦
+      // 宫格预览不可交互：.tile-term 的 pointer-events:none 已阻止点击到达终端；
+      // 保留捕获阶段 mousedown 兜底（若 CSS 放宽交互，仍阻止隐藏 textarea 被聚焦且不阻止冒泡）
       const helperTextarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')
       if (helperTextarea) helperTextarea.tabIndex = -1
       // 仅阻止默认聚焦，不阻止冒泡，保证卡片 onClick 仍可打开会话
