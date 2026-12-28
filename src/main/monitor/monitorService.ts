@@ -70,7 +70,7 @@ export class MonitorService {
 
   registerTask(task: Task, locate: (exclude?: ReadonlySet<string>) => string | null): void {
     const now = this.clock()
-    const resume = task.resumeOf != null
+    const resume = task.resumeOf != null || task.adoptedFrom != null
     const existing = this.runtimes.get(task.id)
     if (existing && existing.agent === task.agent) {
       // 重复注册同一任务：保留日志读取与用量累计状态（含 tailerPath），避免从头重放日志

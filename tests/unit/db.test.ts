@@ -1,3 +1,7 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import Database from 'better-sqlite3'
 import { describe, expect, it } from 'vitest'
 import { openDb } from '../../src/main/db/db'
 import {
@@ -350,5 +354,44 @@ describe('settingsRepo', () => {
     expect(DEFAULT_SETTINGS.recentWorkdirs).toEqual([])
     expect(DEFAULT_SETTINGS.alertRules.channels.completed.toast).toBe(true)
     expect(DEFAULT_ALERT_RULES.channels.completed.toast).toBe(true)
+  })
+
+  it('adds adopted_from column to legacy databases and persists it', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-db-legacy-'))
+    try {
+      const file = path.join(dir, 'panel.db')
+      const legacy = new Database(file)
+      legacy.exec(`CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL, workdir TEXT NOT NULL,
+        agent TEXT NOT NULL, provider_id TEXT, provider_name TEXT, model TEXT, status TEXT NOT NULL,
+        queue_order INTEGER NOT NULL, queued_at INTEGER NOT NULL, started_at INTEGER, ended_at INTEGER,
+        exit_code INTEGER, cli_session_id TEXT, codex_home TEXT, resume_of TEXT,
+        notes TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, error_message TEXT
+      )`)
+      legacy.close()
+
+      const db = openDb(file)
+      const cols = db.prepare<[], { name: string }>('PRAGMA table_info(tasks)').all()
+      expect(cols.map((c) => c.name)).toContain('adopted_from')
+      const t = createTask(
+        db,
+        {
+          title: 'adopted',
+          prompt: '',
+          workdir: 'C:\\demo',
+          agent: 'claude',
+          providerId: null,
+          providerName: null,
+          model: null,
+          cliSessionId: 'sid',
+          adoptedFrom: 'C:\\external\\sid.jsonl'
+        },
+        { queueOrder: 1, now: 100 }
+      )
+      expect(getTask(db, t.id)?.adoptedFrom).toBe('C:\\external\\sid.jsonl')
+      db.close()
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

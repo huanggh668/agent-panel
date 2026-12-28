@@ -166,6 +166,33 @@ describe('MonitorService (claude)', () => {
     expect(x.log.usage[0]).toMatchObject({ input: 200, output: 10 })
   })
 
+  it('adopted sibling tasks use resume baseline without resumeOf', () => {
+    const claudeFile = tmpFile()
+    fs.writeFileSync(claudeFile, claudeLine('old', 999))
+    const c = setup(task({ adoptedFrom: 'C:\\external\\session.jsonl' }), claudeFile)
+    c.svc.poll()
+    expect(c.log.usage).toEqual([])
+    expect(c.log.tools).toEqual([])
+    fs.appendFileSync(claudeFile, claudeLine('new', 50))
+    c.svc.poll()
+    expect(c.log.usage).toHaveLength(1)
+    expect(c.log.usage[0]).toMatchObject({ input: 50, output: 10 })
+
+    const codexFile = tmpFile()
+    const tok = (i: number, o: number) =>
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: i, output_tokens: o, cached_input_tokens: 0, cache_write_input_tokens: 0 } } } }) + '\n'
+    fs.writeFileSync(codexFile, tok(1000, 50))
+    const x = setup(task({ agent: 'codex', adoptedFrom: 'C:\\external\\rollout.jsonl' }), codexFile)
+    x.svc.poll()
+    fs.appendFileSync(codexFile, tok(1600, 70))
+    x.svc.poll()
+    expect(x.log.usage).toEqual([])
+    fs.appendFileSync(codexFile, tok(1800, 80))
+    x.svc.poll()
+    expect(x.log.usage).toHaveLength(1)
+    expect(x.log.usage[0]).toMatchObject({ input: 200, output: 10 })
+  })
+
   it('waiting_permission 解除只认晚于权限请求的事件，旧日志行仍正常处理', () => {
     const now = Date.parse('2026-12-25T10:00:05.000Z')
     const file = tmpFile()

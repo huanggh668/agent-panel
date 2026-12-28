@@ -36,6 +36,7 @@ export interface Task {
   cliSessionId: string | null
   codexHome: string | null
   resumeOf: string | null
+  adoptedFrom?: string | null
   notes: string
   archived: boolean
   errorMessage: string | null
@@ -202,6 +203,50 @@ export interface NewTaskInput {
   providerId: string
   model?: string
   runNow?: boolean
+}
+
+export interface ExternalSessionInfo {
+  agent: AgentKind
+  sessionId: string
+  filePath: string
+  workdir: string
+  title: string
+  model: string | null
+  updatedAt: number
+  sizeBytes: number
+  active: boolean
+  existingTaskId: string | null
+}
+
+export interface ExternalSessionListResult {
+  sessions: ExternalSessionInfo[]
+  now: number
+  idleThresholdMs: number
+}
+
+export interface AdoptDropPayload {
+  paths: string[]
+  text?: string
+}
+
+export interface AdoptDropResult {
+  sessions: ExternalSessionInfo[]
+  messages: string[]
+}
+
+export interface AdoptExternalInput {
+  agent: AgentKind
+  sessionId: string
+  filePath: string
+  providerId?: string | null
+  model?: string | null
+  title?: string
+}
+
+export interface AdoptExternalResult {
+  ok: boolean
+  error?: string
+  task?: Task
 }
 
 export interface TerminalDataMessage {

@@ -1,12 +1,17 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import { IPC } from '../shared/ipc'
 import type { PanelEvent } from '../shared/ipc'
 import type {
+  AdoptDropPayload,
+  AdoptDropResult,
+  AdoptExternalInput,
+  AdoptExternalResult,
   AgentKind,
   Alert,
   AppInfo,
   AppSettings,
   DailyTotals,
+  ExternalSessionListResult,
   ModelPriceInput,
   ModelPriceRow,
   NewTaskInput,
@@ -50,6 +55,14 @@ const api = {
   reorderQueue: (ids: string[]): Promise<void> => invoke(IPC.tasksReorderQueue, ids),
   terminalHistory: (id: string): Promise<string> => invoke(IPC.tasksHistory, id),
   openLog: (id: string): Promise<void> => invoke(IPC.tasksOpenLog, id),
+
+  // external session adoption
+  listExternalSessions: (): Promise<ExternalSessionListResult> => invoke(IPC.adoptList),
+  inspectAdoptDrop: (payload: AdoptDropPayload): Promise<AdoptDropResult> =>
+    invoke(IPC.adoptInspectDrop, payload),
+  adoptExternalSession: (input: AdoptExternalInput): Promise<AdoptExternalResult> =>
+    invoke(IPC.adoptCreate, input),
+  getDroppedFilePath: (file: File): string => webUtils.getPathForFile(file),
 
   // usage
   getDailyTotals: (): Promise<DailyTotals> => invoke(IPC.dailyTotals),

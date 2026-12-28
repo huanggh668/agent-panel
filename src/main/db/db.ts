@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   cli_session_id TEXT,
   codex_home TEXT,
   resume_of TEXT,
+  adopted_from TEXT,
   notes TEXT NOT NULL DEFAULT '',
   archived INTEGER NOT NULL DEFAULT 0,
   error_message TEXT
@@ -89,10 +90,18 @@ CREATE TABLE IF NOT EXISTS model_prices (
 );
 `
 
+function ensureTaskColumn(db: DB, name: string, definition: string): void {
+  const cols = db.prepare<[], { name: string }>('PRAGMA table_info(tasks)').all()
+  if (!cols.some((c) => c.name === name)) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN ${name} ${definition}`)
+  }
+}
+
 export function openDb(file: string): DB {
   const db = new Database(file)
   db.pragma('journal_mode = WAL')
   db.pragma('busy_timeout = 3000')
   db.exec(SCHEMA)
+  ensureTaskColumn(db, 'adopted_from', 'TEXT')
   return db
 }

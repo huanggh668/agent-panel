@@ -13,6 +13,7 @@ export interface CreateTaskFields {
   resumeOf?: string | null
   cliSessionId?: string | null
   codexHome?: string | null
+  adoptedFrom?: string | null
 }
 
 interface TaskRow {
@@ -33,6 +34,7 @@ interface TaskRow {
   cli_session_id: string | null
   codex_home: string | null
   resume_of: string | null
+  adopted_from: string | null
   notes: string
   archived: number
   error_message: string | null
@@ -65,6 +67,7 @@ function toTask(r: TaskRow): Task {
     cliSessionId: r.cli_session_id,
     codexHome: r.codex_home,
     resumeOf: r.resume_of,
+    adoptedFrom: r.adopted_from ?? null,
     notes: r.notes,
     archived: !!r.archived,
     errorMessage: r.error_message
@@ -88,6 +91,7 @@ const COLUMNS = {
   cliSessionId: 'cli_session_id',
   codexHome: 'codex_home',
   resumeOf: 'resume_of',
+  adoptedFrom: 'adopted_from',
   notes: 'notes',
   archived: 'archived',
   errorMessage: 'error_message'
@@ -124,13 +128,14 @@ export function createTask(db: DB, f: CreateTaskFields, opts: { queueOrder: numb
     cliSessionId: f.cliSessionId ?? null,
     codexHome: f.codexHome ?? null,
     resumeOf: f.resumeOf ?? null,
+    adoptedFrom: f.adoptedFrom ?? null,
     notes: '',
     archived: false,
     errorMessage: null
   }
   db.prepare<[Record<string, unknown>]>(
-    `INSERT INTO tasks (id,title,prompt,workdir,agent,provider_id,provider_name,model,status,queue_order,queued_at,started_at,ended_at,exit_code,cli_session_id,codex_home,resume_of,notes,archived,error_message)
-     VALUES (@id,@title,@prompt,@workdir,@agent,@providerId,@providerName,@model,@status,@queueOrder,@queuedAt,@startedAt,@endedAt,@exitCode,@cliSessionId,@codexHome,@resumeOf,@notes,@archived,@errorMessage)`
+    `INSERT INTO tasks (id,title,prompt,workdir,agent,provider_id,provider_name,model,status,queue_order,queued_at,started_at,ended_at,exit_code,cli_session_id,codex_home,resume_of,adopted_from,notes,archived,error_message)
+     VALUES (@id,@title,@prompt,@workdir,@agent,@providerId,@providerName,@model,@status,@queueOrder,@queuedAt,@startedAt,@endedAt,@exitCode,@cliSessionId,@codexHome,@resumeOf,@adoptedFrom,@notes,@archived,@errorMessage)`
   ).run({ ...t, archived: 0 })
   return t
 }

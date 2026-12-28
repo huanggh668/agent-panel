@@ -12,6 +12,7 @@ export interface TopBarProps {
   search: string
   onSearch: (v: string) => void
   onNewTask: () => void
+  onAdopt: () => void
   onOpenQueue: () => void
   onOpenSettings: () => void
   onOpenAlerts: () => void
@@ -99,6 +100,13 @@ export function TopBar(p: TopBarProps): JSX.Element {
       />
       <button className="btn primary" onClick={p.onNewTask}>
         ＋ 新建任务
+      </button>
+      <button
+        className="btn"
+        onClick={p.onAdopt}
+        title="接管外部会话（也可将会话文件、项目目录或会话路径/ID 拖入窗口）"
+      >
+        接管
       </button>
       <button className="btn icon" onClick={p.onOpenAlerts} title="告警中心">
         🔔{p.unreadAlerts > 0 ? <span className="count">{p.unreadAlerts}</span> : null}

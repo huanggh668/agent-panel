@@ -233,6 +233,12 @@ export function SessionView({
               <span>{task.resumeOf}</span>
             </div>
           )}
+          {task.adoptedFrom && (
+            <div className="kv">
+              <span>接管自</span>
+              <span>{task.adoptedFrom}</span>
+            </div>
+          )}
           {task.errorMessage && (
             <div className="kv">
               <span>错误</span>
@@ -241,7 +247,9 @@ export function SessionView({
           )}
 
           <div className="section-title">Prompt</div>
-          <div className="pre">{task.prompt || '（仅恢复会话，无新消息）'}</div>
+          <div className="pre">
+            {task.prompt || (task.adoptedFrom ? '（接管外部会话，无新消息）' : '（仅恢复会话，无新消息）')}
+          </div>
 
           <div className="section-title">进度</div>
           <div className="kv">

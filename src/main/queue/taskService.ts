@@ -26,6 +26,15 @@ import { buildCodexHome, buildCodexLaunch } from '../sessions/codexLaunch'
 import { buildOmpLaunch, writeOmpHome } from '../sessions/ompLaunch'
 import { buildOpenCodeLaunch } from '../sessions/opencodeLaunch'
 import { writeClaudeHooksSettings } from '../sessions/hooksSettings'
+import {
+  EXTERNAL_IDLE_THRESHOLD_MS,
+  discoverExternalSessions,
+  inspectAdoptDrop as inspectExternalDrop,
+  isAdoptableAgent,
+  isSafeSessionId,
+  parseExternalSessionFile,
+  stageAdoptedSessionFile
+} from '../sessions/externalSessions'
 import { resolvePiAgentDir } from '../skills/skillScanner'
 import type { LaunchSpec } from '../sessions/launchTypes'
 import {
@@ -54,9 +63,15 @@ import {
 import { sanitizeSettings } from '../validation'
 import type { PanelEvent } from '../../shared/ipc'
 import type {
+  AdoptDropPayload,
+  AdoptDropResult,
+  AdoptExternalInput,
+  AdoptExternalResult,
   AgentKind,
   AlertType,
   AppSettings,
+  ExternalSessionInfo,
+  ExternalSessionListResult,
   ModelPriceRow,
   NewTaskInput,
   ProviderInfo,
@@ -396,6 +411,150 @@ export class TaskService {
     return t
   }
 
+  listExternalSessions(): ExternalSessionListResult {
+    const now = this.clock()
+    const sessions = this.annotateExternalSessions(
+      discoverExternalSessions({
+        homeDir: this.homeDir(),
+        env: this.deps.env,
+        now,
+        idleThresholdMs: EXTERNAL_IDLE_THRESHOLD_MS
+      })
+    )
+    return { sessions, now, idleThresholdMs: EXTERNAL_IDLE_THRESHOLD_MS }
+  }
+
+  inspectAdoptDrop(payload: AdoptDropPayload): AdoptDropResult {
+    const now = this.clock()
+    const result = inspectExternalDrop(
+      {
+        homeDir: this.homeDir(),
+        env: this.deps.env,
+        now,
+        idleThresholdMs: EXTERNAL_IDLE_THRESHOLD_MS
+      },
+      payload
+    )
+    return { sessions: this.annotateExternalSessions(result.sessions), messages: result.messages }
+  }
+
+  adoptExternalSession(input: AdoptExternalInput): AdoptExternalResult {
+    if (!input || typeof input !== 'object' || !isAdoptableAgent(input.agent)) {
+      return { ok: false, error: '仅支持接管 Claude / Codex / Pi 外部会话' }
+    }
+    if (!isSafeSessionId(input.sessionId)) return { ok: false, error: '会话 ID 无效' }
+    if (
+      typeof input.filePath !== 'string' ||
+      !input.filePath.trim() ||
+      input.filePath.length > 1024 ||
+      /[\u0000-\u001f\u007f-\u009f]/.test(input.filePath)
+    ) {
+      return { ok: false, error: '会话文件路径无效' }
+    }
+    const now = this.clock()
+    const meta = parseExternalSessionFile(input.agent, input.filePath, {
+      homeDir: this.homeDir(),
+      env: this.deps.env,
+      now,
+      idleThresholdMs: EXTERNAL_IDLE_THRESHOLD_MS
+    })
+    if (!meta) return { ok: false, error: '无法识别外部会话文件（需位于标准会话目录且格式有效）' }
+    if (meta.sessionId !== input.sessionId) return { ok: false, error: '会话 ID 与文件不匹配' }
+    if (meta.active) {
+      return {
+        ok: false,
+        error: '外部会话最近仍在活动，请先退出外部终端并等待约 60 秒后重试'
+      }
+    }
+    const existing = listTasks(this.deps.db).find(
+      (t) => t.agent === meta.agent && t.cliSessionId === meta.sessionId
+    )
+    if (existing) return { ok: false, error: '该外部会话已在面板任务中' }
+
+    let provider: ProviderInfo | null = null
+    const providerId = typeof input.providerId === 'string' ? input.providerId.trim() : ''
+    if (providerId) {
+      provider =
+        this.snapshot.providers.find((p) => p.id === providerId && p.appType === meta.agent) ?? null
+      if (!provider) return { ok: false, error: '所选 Provider 不存在或不属于该 Agent' }
+    } else if (meta.agent !== 'pi') {
+      return { ok: false, error: '接管 Claude / Codex 会话需要选择对应 Provider' }
+    }
+
+    let model: string | null = null
+    if (provider) {
+      if (input.model === undefined) {
+        model = meta.model
+      } else if (typeof input.model === 'string') {
+        model = input.model.trim() || null
+      }
+    }
+
+    const rawTitle =
+      typeof input.title === 'string'
+        ? input.title
+            .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 60)
+        : ''
+    const title = rawTitle || meta.title.slice(0, 60) || `接管：${meta.agent} ${meta.sessionId.slice(0, 8)}`
+
+    let created = createTask(
+      this.deps.db,
+      {
+        title,
+        prompt: '',
+        workdir: meta.workdir,
+        agent: meta.agent,
+        providerId: provider?.id ?? null,
+        providerName: provider?.name ?? null,
+        model,
+        cliSessionId: meta.sessionId,
+        adoptedFrom: meta.filePath
+      },
+      { queueOrder: minQueueOrder(this.deps.db), now }
+    )
+
+    if (meta.agent === 'codex' || (meta.agent === 'pi' && provider)) {
+      const targetHome = path.resolve(
+        this.deps.appData,
+        meta.agent === 'codex' ? 'codex-homes' : 'omp-homes',
+        created.id
+      )
+      const staged = stageAdoptedSessionFile({
+        agent: meta.agent,
+        filePath: meta.filePath,
+        homeDir: this.homeDir(),
+        env: this.deps.env,
+        targetHome
+      })
+      if (!staged.ok) {
+        deleteTaskRow(this.deps.db, created.id)
+        return { ok: false, error: staged.error }
+      }
+      updateTask(this.deps.db, created.id, { codexHome: targetHome })
+      created = getTask(this.deps.db, created.id) ?? { ...created, codexHome: targetHome }
+    }
+
+    const settings = this.getSettings()
+    const workdirs = [...new Set([created.workdir, ...settings.recentWorkdirs])].slice(0, 8)
+    if (JSON.stringify(workdirs) !== JSON.stringify(settings.recentWorkdirs)) {
+      this.persistRecentWorkdirs(settings, workdirs)
+    }
+    this.emitTasksChanged()
+    this.schedule()
+    return { ok: true, task: getTask(this.deps.db, created.id) ?? created }
+  }
+
+  private annotateExternalSessions(infos: ExternalSessionInfo[]): ExternalSessionInfo[] {
+    const tasks = listTasks(this.deps.db)
+    return infos.map((info) => {
+      const existing = tasks.find((t) => t.agent === info.agent && t.cliSessionId === info.sessionId)
+      return existing ? { ...info, existingTaskId: existing.id } : info
+    })
+  }
+
   renameTask(taskId: string, title: string): void {
     const t = title.trim()
     if (!t) return
@@ -663,7 +822,8 @@ export class TaskService {
         AGENT_PANEL_HOOK_URL: this.deps.hookUrl,
         AGENT_PANEL_HOOK_TOKEN: this.deps.hookToken
       }
-      const resumeSessionId = task.resumeOf ? task.cliSessionId : null
+      const isResumeLike = task.resumeOf != null || task.adoptedFrom != null
+      const resumeSessionId = isResumeLike ? task.cliSessionId : null
       let spec: LaunchSpec
       let codexHome: string | null = null
       let cliSessionId: string | null = task.cliSessionId
@@ -736,7 +896,7 @@ export class TaskService {
             : ompUserSkillsDir
           writeOmpHome(ompHome, piProvider, { userSkillsDir: ompSkillsArg })
         }
-        const isResume = !!task.resumeOf
+        const isResume = task.resumeOf != null || task.adoptedFrom != null
         cliSessionId = isResume ? task.cliSessionId : randomUUID()
         if (isResume && !cliSessionId) throw new Error('恢复任务缺少会话 ID')
         spec = buildOmpLaunch({
@@ -802,20 +962,22 @@ export class TaskService {
         workdir: task.workdir,
         sessionId: live.cliSessionId,
         startedAt: task.startedAt ?? this.clock(),
+        home: this.homeDir(),
         excludePaths: exclude
       })
     }
     if (task.agent === 'codex') {
       if (!task.codexHome) return null
-      // 恢复任务沿用旧会话文件：不按开始时间筛选（否则旧文件找不到，无法以其当前大小为基线）
+      // 恢复/接管任务沿用旧会话文件：不按开始时间筛选（否则旧文件找不到，无法以其当前大小为基线）
+      const resumeLike = task.resumeOf != null || task.adoptedFrom != null
       return locateCodexTranscript({
         codexHome: task.codexHome,
-        startedAt: task.resumeOf ? 0 : (task.startedAt ?? this.clock())
+        startedAt: resumeLike ? 0 : (task.startedAt ?? this.clock())
       })
     }
     if (task.agent === 'opencode') return null
     const agentDir =
-      task.codexHome ?? (process.env.PI_CODING_AGENT_DIR?.trim() || path.join(this.homeDir(), '.omp', 'agent'))
+      task.codexHome ?? resolvePiAgentDir(this.homeDir(), this.deps.env ?? process.env)
     return locateOmpTranscript({
       agentDir,
       sessionId: live.cliSessionId ?? task.cliSessionId,

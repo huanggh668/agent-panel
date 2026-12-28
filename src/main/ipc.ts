@@ -3,7 +3,7 @@ import path from 'node:path'
 import { app, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import { IPC } from '../shared/ipc'
 import { isAgentKind } from '../shared/defaults'
-import type { AppInfo, AppSettings, ProviderInput, SkillInfo } from '../shared/types'
+import type { AdoptExternalInput, AppInfo, AppSettings, ProviderInput, SkillInfo } from '../shared/types'
 import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
 import { getDailyTotals, dayKey } from './db/usageRepo'
 import { sendWebhook } from './alerts/webhook'
@@ -11,6 +11,7 @@ import { redactSnapshot } from './config/providerStore'
 import { defaultVersionDeps } from './version/versionManager'
 import { scanSkillsForAgent } from './skills/skillScanner'
 import { ensureGlobalClaudeHooks } from './sessions/hooksSettings'
+import { isAdoptableAgent, isSafeSessionId } from './sessions/externalSessions'
 import {
   clampInt,
   isSafeId,
@@ -209,6 +210,69 @@ export function registerIpc(ctx: AppContext): void {
 
   // ---- usage ----
   ipcMain.handle(IPC.dailyTotals, () => getDailyTotals(db, dayKey(Date.now())))
+
+  // ---- external session adoption ----
+  ipcMain.handle(IPC.adoptList, () => taskService.listExternalSessions())
+  ipcMain.handle(IPC.adoptInspectDrop, (_e, raw: unknown) => {
+    try {
+      if (!isPlainObject(raw)) return { sessions: [], messages: ['参数无效'] }
+      const paths: string[] = []
+      if (Array.isArray(raw.paths)) {
+        for (const p of raw.paths.slice(0, 20)) {
+          if (typeof p !== 'string') continue
+          if (!p.trim() || p.length > 1024 || CONTROL_CHAR_RE.test(p)) continue
+          paths.push(p)
+        }
+      }
+      const text = typeof raw.text === 'string' ? raw.text.slice(0, 4096) : undefined
+      return taskService.inspectAdoptDrop({ paths, text })
+    } catch (err) {
+      return { sessions: [], messages: [errMessage(err)] }
+    }
+  })
+  ipcMain.handle(IPC.adoptCreate, (_e, raw: unknown) => {
+    try {
+      if (!isPlainObject(raw)) return { ok: false, error: '参数无效' }
+      if (!isAdoptableAgent(raw.agent)) return { ok: false, error: '参数无效' }
+      if (!isSafeSessionId(raw.sessionId)) return { ok: false, error: '参数无效' }
+      if (
+        typeof raw.filePath !== 'string' ||
+        !raw.filePath.trim() ||
+        raw.filePath.length > 1024 ||
+        CONTROL_CHAR_RE.test(raw.filePath)
+      ) {
+        return { ok: false, error: '参数无效' }
+      }
+      const input: AdoptExternalInput = {
+        agent: raw.agent,
+        sessionId: raw.sessionId,
+        filePath: raw.filePath.trim()
+      }
+      if (raw.providerId !== undefined && raw.providerId !== null) {
+        if (!isSafeProviderId(raw.providerId)) return { ok: false, error: '参数无效' }
+        input.providerId = raw.providerId.trim()
+      } else if (raw.providerId === null) {
+        input.providerId = null
+      }
+      if (raw.model !== undefined && raw.model !== null) {
+        if (typeof raw.model !== 'string' || raw.model.length > 200 || CONTROL_CHAR_RE.test(raw.model)) {
+          return { ok: false, error: '参数无效' }
+        }
+        input.model = raw.model.trim()
+      } else if (raw.model === null) {
+        input.model = null
+      }
+      if (raw.title !== undefined && raw.title !== null) {
+        if (typeof raw.title !== 'string' || raw.title.length > 200 || CONTROL_CHAR_RE.test(raw.title)) {
+          return { ok: false, error: '参数无效' }
+        }
+        input.title = raw.title
+      }
+      return taskService.adoptExternalSession(input)
+    } catch (err) {
+      return { ok: false, error: errMessage(err) }
+    }
+  })
 
   // ---- providers ----
   ipcMain.handle(IPC.providersGet, () => redactSnapshot(taskService.getSnapshot()))
