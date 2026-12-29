@@ -42,10 +42,14 @@ export function mergeSettings(stored: Partial<AppSettings> | undefined): AppSett
   const recentWorkdirs = Array.isArray(safe?.recentWorkdirs)
     ? safe.recentWorkdirs.filter((x): x is string => typeof x === 'string')
     : [...DEFAULT_SETTINGS.recentWorkdirs]
+  const workspaces = Array.isArray(safe?.workspaces)
+    ? safe.workspaces.filter((x): x is string => typeof x === 'string')
+    : [...DEFAULT_SETTINGS.workspaces]
   return {
     ...DEFAULT_SETTINGS,
     ...safe,
     recentWorkdirs,
+    workspaces,
     alertRules: mergeAlertRules(isPlainObject(safe?.alertRules) ? (safe.alertRules as Partial<AlertRuleConfig>) : undefined),
     webhook
   }

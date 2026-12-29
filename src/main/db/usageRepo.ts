@@ -135,3 +135,43 @@ export function getDailyTotals(db: DB, day: string): DailyTotals {
     costUsd: r.cost_usd
   }
 }
+
+/** 返回最近 days 个自然日（含当天，旧→新）的用量汇总，缺日补零。 */
+export function getDailyRange(db: DB, days = 30, now = Date.now()): DailyTotals[] {
+  const n = Number.isFinite(days) ? Math.min(366, Math.max(1, Math.floor(days))) : 30
+  const keys: string[] = []
+  const cursor = new Date(now)
+  for (let i = n - 1; i >= 0; i--) {
+    const d = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() - i)
+    keys.push(dayKey(d.getTime()))
+  }
+  const first = keys[0]
+  const last = keys[keys.length - 1]
+  const rows = db
+    .prepare<[string, string], DailyRow>('SELECT * FROM usage_daily WHERE day >= ? AND day <= ?')
+    .all(first, last)
+  const byDay = new Map<string, DailyTotals>()
+  for (const r of rows) {
+    byDay.set(r.day, {
+      day: r.day,
+      inputTokens: r.input_tokens,
+      outputTokens: r.output_tokens,
+      cacheReadTokens: r.cache_read_tokens,
+      cacheWriteTokens: r.cache_write_tokens,
+      totalTokens: r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_write_tokens,
+      costUsd: r.cost_usd
+    })
+  }
+  return keys.map(
+    (day) =>
+      byDay.get(day) ?? {
+        day,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 0,
+        costUsd: 0
+      }
+  )
+}

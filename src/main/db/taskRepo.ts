@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DB } from './db'
-import type { AgentKind, Task, TaskEvent, TaskEventKind, TaskStatus } from '../../shared/types'
+import type { AgentKind, RecentEvent, Task, TaskEvent, TaskEventKind, TaskStatus } from '../../shared/types'
 
 export interface CreateTaskFields {
   title: string
@@ -192,6 +192,32 @@ export function listEvents(db: DB, taskId: string, limit = MAX_EVENTS_PER_TASK):
   return rows.map((r) => ({
     id: r.id,
     taskId: r.task_id,
+    ts: r.ts,
+    kind: r.kind as TaskEventKind,
+    summary: r.summary
+  }))
+}
+
+interface RecentEventRow extends EventRow {
+  task_title: string
+  task_agent: string
+}
+
+/** 最近任务事件（带任务标题与 Agent），按时间倒序。 */
+export function listRecentEvents(db: DB, limit = 40): RecentEvent[] {
+  const n = Number.isFinite(limit) ? Math.min(200, Math.max(1, Math.floor(limit))) : 40
+  const rows = db
+    .prepare<[number], RecentEventRow>(
+      `SELECT e.id, e.task_id, e.ts, e.kind, e.summary, t.title AS task_title, t.agent AS task_agent
+       FROM events e JOIN tasks t ON t.id = e.task_id
+       ORDER BY e.ts DESC, e.id DESC LIMIT ?`
+    )
+    .all(n)
+  return rows.map((r) => ({
+    id: r.id,
+    taskId: r.task_id,
+    taskTitle: r.task_title,
+    agent: r.task_agent as AgentKind,
     ts: r.ts,
     kind: r.kind as TaskEventKind,
     summary: r.summary

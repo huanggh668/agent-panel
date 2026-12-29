@@ -85,6 +85,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   claudeHooksMode: 'flag',
   recentWorkdirs: [],
+  workspaces: [],
   alertRules: DEFAULT_ALERT_RULES,
   webhook: DEFAULT_WEBHOOK
 }

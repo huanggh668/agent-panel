@@ -14,5 +14,6 @@ export interface AppContext {
   hookServer: HookServer
   emit(event: PanelEvent): void
   getWindow(): BrowserWindow | null
+  openPopout(taskId: string): void
   updateTray(): void
 }

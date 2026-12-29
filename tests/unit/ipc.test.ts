@@ -217,3 +217,49 @@ describe('IPC external session adoption', () => {
     expect(s.inspect({ paths: [] })).toEqual({ sessions: [], messages: ['inspect boom'] })
   })
 })
+
+describe('IPC tasksPopout', () => {
+  beforeEach(() => {
+    handlers.clear()
+  })
+
+  it('opens popout only for safe task ids', () => {
+    const openPopout = vi.fn()
+    const ctx = {
+      db: {},
+      taskService: {},
+      versions: {},
+      paths: { appData: '', dbFile: '', hookReporterPath: '', homeDir: '' },
+      hookServer: { url: '' },
+      openPopout
+    } as unknown as AppContext
+    registerIpc(ctx)
+    const handler = handlers.get(IPC.tasksPopout)!
+    handler({}, 'task-1')
+    handler({}, '../bad')
+    handler({}, 123)
+    expect(openPopout).toHaveBeenCalledTimes(1)
+    expect(openPopout).toHaveBeenCalledWith('task-1')
+  })
+
+  it('validates skills detail arguments and returns empty catalog for bad workdir', () => {
+    const ctx = {
+      db: {},
+      taskService: {},
+      versions: {},
+      paths: { appData: '', dbFile: '', hookReporterPath: '', homeDir: 'C:\\no-such-home' },
+      hookServer: { url: '' },
+      openPopout: vi.fn()
+    } as unknown as AppContext
+    registerIpc(ctx)
+    const catalog = handlers.get(IPC.skillsCatalog)!
+    expect(catalog({}, 'bad\u0000dir')).toEqual([])
+    const detail = handlers.get(IPC.skillsDetail)!
+    expect(detail({}, 'C:\\nothing', '')).toEqual({ ok: false, error: '技能名称无效' })
+    expect(detail({}, 'C:\\nothing', 'x')).toMatchObject({ ok: false })
+    const list = handlers.get(IPC.specFilesList)!
+    expect(list({}, 42)).toEqual([])
+    const save = handlers.get(IPC.specFilesSave)!
+    expect(save({}, 'C:\\ws', 'C:\\ws\\other.md', 123)).toEqual({ ok: false, error: '不允许访问的规范文件' })
+  })
+})

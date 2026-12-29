@@ -122,6 +122,7 @@ export interface AppSettings {
   theme: ThemeId
   claudeHooksMode: 'flag' | 'global'
   recentWorkdirs: string[]
+  workspaces: string[]
   alertRules: AlertRuleConfig
   webhook: WebhookConfig
 }
@@ -265,6 +266,106 @@ export interface TaskView {
   usage: Usage | null
 }
 
+export interface RecentEvent {
+  id: number
+  taskId: string
+  taskTitle: string
+  agent: AgentKind
+  ts: number
+  kind: TaskEventKind
+  summary: string
+}
+
+export interface SkillSource {
+  agent: AgentKind
+  scope: SkillInfo['scope']
+  filePath: string
+}
+
+export interface SkillCatalogEntry {
+  name: string
+  description: string
+  scope: SkillInfo['scope']
+  agents: AgentKind[]
+  sources: SkillSource[]
+}
+
+export interface SkillDetail {
+  ok: boolean
+  error?: string
+  name?: string
+  description?: string
+  scope?: SkillInfo['scope']
+  sources?: SkillSource[]
+  content?: string
+  filePath?: string
+}
+
+export type SpecFileScope = 'global' | 'workspace' | 'project'
+
+export interface SpecFileInfo {
+  id: string
+  fileName: string
+  scope: SpecFileScope
+  label: string
+  path: string
+  exists: boolean
+  sizeBytes: number
+  updatedAt: number | null
+  description: string
+}
+
+export interface SpecFileReadResult {
+  ok: boolean
+  error?: string
+  content?: string
+}
+
+export interface SpecFileSaveResult {
+  ok: boolean
+  error?: string
+  savedAt?: number
+  backupPath?: string
+}
+
+export type McpServerType = 'stdio' | 'http' | 'sse' | 'unknown'
+
+export interface McpServerInfo {
+  name: string
+  enabled: boolean
+  type: McpServerType
+  command: string | null
+  args: string[]
+  url: string | null
+  cwd: string | null
+  envKeys: string[]
+  source: string
+}
+
+export interface McpServerInput {
+  originalName?: string
+  name: string
+  type: 'stdio' | 'http' | 'sse'
+  command?: string
+  args?: string[]
+  url?: string
+  cwd?: string
+  envText?: string
+  envClear?: boolean
+}
+
+export interface McpListResult {
+  ok: boolean
+  error?: string
+  servers: McpServerInfo[]
+}
+
+export interface McpMutationResult {
+  ok: boolean
+  error?: string
+  backupPath?: string
+}
+
 export interface DailyTotals {
   day: string
   inputTokens: number
@@ -286,4 +387,6 @@ export interface AppInfo {
   hooksMode: 'flag' | 'global'
   registry: string
   nodeAvailable: boolean
+  version: string
+  hostname: string
 }

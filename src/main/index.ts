@@ -14,11 +14,13 @@ import { sendWebhook, type WebhookMessage } from './alerts/webhook'
 import { ensureGlobalClaudeHooks } from './sessions/hooksSettings'
 import { ensureCcSwitchMigrated } from './config/ccSwitchImport'
 import { isNodeAvailable, registerIpc } from './ipc'
+import { isSafeId } from './validation'
 import { createTray } from './tray'
 import type { PanelEvent } from '../shared/ipc'
 import type { Alert, AlertLevel, Task, WebhookConfig } from '../shared/types'
 
 let mainWindow: BrowserWindow | null = null
+const popoutWindows = new Map<string, BrowserWindow>()
 let tray: Tray | null = null
 let quitting = false
 let ctx: AppContext | null = null
@@ -120,7 +122,7 @@ if (!gotLock) {
         emit
       })
       const versions = new VersionManager()
-      ctx = { db, taskService, versions, paths, hookServer, emit, getWindow: () => mainWindow, updateTray }
+      ctx = { db, taskService, versions, paths, hookServer, emit, getWindow: () => mainWindow, openPopout, updateTray }
 
       if (taskService.getSettings().claudeHooksMode === 'global') {
         try {
@@ -317,6 +319,62 @@ function createWindow(): void {
   else void win.loadFile(indexHtml).catch(onLoadError)
 }
 
+function openPopout(taskId: string): void {
+  if (!isSafeId(taskId)) return
+  const existing = popoutWindows.get(taskId)
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) existing.restore()
+    existing.show()
+    existing.focus()
+    return
+  }
+  const devUrl = process.env.ELECTRON_RENDERER_URL
+  const indexHtml = path.join(__dirname, '../renderer/index.html')
+  const expectedFileUrl = pathToFileURL(indexHtml).toString()
+  const win = new BrowserWindow({
+    width: 1080,
+    height: 720,
+    minWidth: 640,
+    minHeight: 420,
+    backgroundColor: '#151517',
+    title: 'Agent Panel · 会话',
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  })
+  popoutWindows.set(taskId, win)
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (e, url) => {
+    if (devUrl) {
+      try {
+        if (new URL(url).origin === new URL(devUrl).origin) return
+      } catch {
+        // 无法解析的 URL 一律阻止
+      }
+    } else if (url === expectedFileUrl || url.startsWith(`${expectedFileUrl}?`)) {
+      return
+    }
+    e.preventDefault()
+  })
+  win.on('closed', () => {
+    if (popoutWindows.get(taskId) === win) popoutWindows.delete(taskId)
+  })
+  if (devUrl) {
+    try {
+      const url = new URL(devUrl)
+      url.searchParams.set('popout', taskId)
+      void win.loadURL(url.toString()).catch((err) => console.error('[popout] 加载独立窗口失败:', err))
+    } catch (err) {
+      console.error('[popout] dev URL 无效:', err)
+    }
+  } else {
+    void win.loadFile(indexHtml, { query: { popout: taskId } }).catch((err) => console.error('[popout] 加载独立窗口失败:', err))
+  }
+}
+
 function flushPendingEvents(): void {
   const win = mainWindow
   if (!win || win.isDestroyed()) return
@@ -343,6 +401,14 @@ function emit(e: PanelEvent): void {
     }
   } catch {
     // 窗口/渲染层不可用时不影响主流程
+  }
+  for (const popout of popoutWindows.values()) {
+    if (popout.isDestroyed()) continue
+    try {
+      popout.webContents.send('panel:event', e)
+    } catch {
+      // 独立窗口正在销毁时忽略
+    }
   }
   if (e.type === 'tasks-changed' || e.type === 'alerts-changed') updateTray()
 }

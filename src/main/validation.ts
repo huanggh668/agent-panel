@@ -21,6 +21,8 @@ const MAX_TITLE_LENGTH = 200
 const MAX_MODEL_LENGTH = 200
 const MAX_WEBHOOK_URL_LENGTH = 2048
 const MAX_WEBHOOK_SECRET_LENGTH = 512
+const MAX_WORKSPACES = 20
+export const MAX_WORKSPACES_LENGTH = 1024
 const MAX_TERMINAL_DATA_LENGTH = 256 * 1024
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 const PROVIDER_ID_RE = /^[^\x00-\x1f]{1,128}$/
@@ -89,6 +91,24 @@ function sanitizeWebhookField(raw: unknown, prev: WebhookConfig): WebhookConfig 
   return { type, url, secret }
 }
 
+/** 清洗工作区列表：忽略非字符串/空串/含控制字符/超长项，去重后最多 20 项。 */
+export function sanitizeWorkspaces(raw: unknown, prev: string[]): string[] {
+  if (!Array.isArray(raw)) return [...prev]
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= MAX_WORKSPACES) break
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.length > MAX_WORKSPACES_LENGTH) continue
+    if (/[\u0000-\u001F\u007F-\u009F]/.test(trimmed)) continue
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
 /**
  * 主进程边界清洗渲染层提交的设置。
  * recentWorkdirs 由主进程维护，始终保留 prev 中的值，避免渲染层旧设置回退刚创建的目录。
@@ -107,6 +127,7 @@ export function sanitizeSettings(input: unknown, prev: AppSettings): AppSettings
         ? input.claudeHooksMode
         : prev.claudeHooksMode,
     recentWorkdirs: [...prev.recentWorkdirs],
+    workspaces: sanitizeWorkspaces(input.workspaces, prev.workspaces ?? []),
     alertRules: sanitizeAlertRules(input.alertRules, prevRules),
     webhook: sanitizeWebhookField(input.webhook, prev.webhook)
   }

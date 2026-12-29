@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import type { AgentKind, SkillInfo } from '../../shared/types'
+import { AGENT_KINDS } from '../../shared/defaults'
+import type { AgentKind, SkillCatalogEntry, SkillDetail, SkillInfo, SkillSource } from '../../shared/types'
 
 const MAX_SKILLS = 200
 const MAX_DESCRIPTION_LENGTH = 240
@@ -335,19 +336,30 @@ function normalizeName(raw: string | null): string | null {
   return NAME_RE.test(trimmed) ? trimmed : null
 }
 
+export interface SkillScanEntry extends SkillInfo {
+  filePath: string
+}
+
 interface ScanState {
-  results: SkillInfo[]
+  results: SkillScanEntry[]
   seen: Set<string>
 }
 
-function tryAddSkill(state: ScanState, name: string | null, description: string | null, scope: SkillInfo['scope']): void {
+function tryAddSkill(
+  state: ScanState,
+  name: string | null,
+  description: string | null,
+  scope: SkillInfo['scope'],
+  filePath: string
+): void {
   if (state.results.length >= MAX_SKILLS) return
   if (name === null || state.seen.has(name)) return
   state.seen.add(name)
   state.results.push({
     name,
     description: truncateDescription(description ?? ''),
-    scope
+    scope,
+    filePath
   })
 }
 
@@ -377,7 +389,7 @@ function scanSkillsDir(rootDir: string, scope: SkillInfo['scope'], agent: AgentK
     if (!isRegularFile(skillFile)) continue
     const meta = readSkillMeta(skillFile, entry.name)
     if (!meta) continue
-    tryAddSkill(state, meta.name, meta.description, scope)
+    tryAddSkill(state, meta.name, meta.description, scope, skillFile)
   }
 
   if (!ROOT_MARKDOWN_AGENTS.has(agent)) return
@@ -392,7 +404,7 @@ function scanSkillsDir(rootDir: string, scope: SkillInfo['scope'], agent: AgentK
     const base = entry.name.slice(0, -3)
     const meta = readSkillMeta(file, base)
     if (!meta) continue
-    tryAddSkill(state, meta.name, meta.description, scope)
+    tryAddSkill(state, meta.name, meta.description, scope, file)
   }
 }
 
@@ -455,12 +467,12 @@ function resolveRelDir(base: string, rel: string): string {
   return path.join(base, ...rel.split('/'))
 }
 
-export function scanSkillsForAgent(opts: {
+export function scanSkillsWithPathsForAgent(opts: {
   agent: AgentKind
   workdir: string
   homeDir: string
   env?: NodeJS.ProcessEnv
-}): SkillInfo[] {
+}): SkillScanEntry[] {
   const { agent, workdir, homeDir } = opts
   const env = opts.env ?? process.env
   const dirs = SKILL_DIRS[agent]
@@ -508,4 +520,102 @@ export function scanSkillsForAgent(opts: {
     return an < bn ? -1 : an > bn ? 1 : 0
   })
   return state.results
+}
+
+export function scanSkillsForAgent(opts: {
+  agent: AgentKind
+  workdir: string
+  homeDir: string
+  env?: NodeJS.ProcessEnv
+}): SkillInfo[] {
+  return scanSkillsWithPathsForAgent(opts).map(({ name, description, scope }) => ({ name, description, scope }))
+}
+
+export interface SkillScanOptions {
+  workdir: string
+  homeDir: string
+  env?: NodeJS.ProcessEnv
+}
+
+/** 聚合四个 Agent 的技能目录：同名技能合并，记录来源 Agent 与文件路径。 */
+export function scanSkillCatalog(opts: SkillScanOptions): SkillCatalogEntry[] {
+  const byName = new Map<string, SkillCatalogEntry>()
+  for (const agent of AGENT_KINDS) {
+    let entries: SkillScanEntry[] = []
+    try {
+      entries = scanSkillsWithPathsForAgent({ agent, workdir: opts.workdir, homeDir: opts.homeDir, env: opts.env })
+    } catch {
+      entries = []
+    }
+    for (const entry of entries) {
+      let item = byName.get(entry.name)
+      if (!item) {
+        item = {
+          name: entry.name,
+          description: entry.description,
+          scope: entry.scope,
+          agents: [],
+          sources: []
+        }
+        byName.set(entry.name, item)
+      } else {
+        if (!item.description && entry.description) item.description = entry.description
+        if (entry.scope === 'project') item.scope = 'project'
+      }
+      if (!item.agents.includes(agent)) item.agents.push(agent)
+      if (!item.sources.some((s) => s.agent === agent && s.filePath === entry.filePath)) {
+        item.sources.push({ agent, scope: entry.scope, filePath: entry.filePath })
+      }
+    }
+  }
+  return [...byName.values()].sort((a, b) => {
+    const an = a.name.toLowerCase()
+    const bn = b.name.toLowerCase()
+    return an < bn ? -1 : an > bn ? 1 : 0
+  })
+}
+
+/** 按名称重新扫描并定位 SKILL.md，返回元数据与内容（上限 64 KiB）。 */
+export function readSkillDetail(opts: SkillScanOptions & { name: string }): SkillDetail {
+  const name = typeof opts.name === 'string' ? opts.name.trim() : ''
+  if (!name || name.length > 128) return { ok: false, error: '技能名称无效' }
+  const sources: SkillSource[] = []
+  let description = ''
+  let scope: SkillInfo['scope'] = 'user'
+  let primaryPath: string | null = null
+  for (const agent of AGENT_KINDS) {
+    let entries: SkillScanEntry[] = []
+    try {
+      entries = scanSkillsWithPathsForAgent({
+        agent,
+        workdir: opts.workdir,
+        homeDir: opts.homeDir,
+        env: opts.env
+      })
+    } catch {
+      entries = []
+    }
+    const entry = entries.find((e) => e.name === name)
+    if (!entry) continue
+    if (!description && entry.description) description = entry.description
+    if (!sources.some((s) => s.agent === agent && s.filePath === entry.filePath)) {
+      sources.push({ agent, scope: entry.scope, filePath: entry.filePath })
+    }
+    if (primaryPath === null || (entry.scope === 'project' && scope !== 'project')) {
+      primaryPath = entry.filePath
+      scope = entry.scope
+    }
+  }
+  if (primaryPath === null) return { ok: false, error: `未找到技能：${name}` }
+  const content = readFileLimited(primaryPath, MAX_SKILL_FILE_BYTES)
+  if (content === null) return { ok: false, error: '无法读取技能文件', name, sources, filePath: primaryPath }
+  return {
+    ok: true,
+    name,
+    description,
+    scope,
+    sources,
+    content,
+    filePath: primaryPath
+  }
 }

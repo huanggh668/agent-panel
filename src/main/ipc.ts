@@ -1,15 +1,30 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { app, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import { IPC } from '../shared/ipc'
 import { isAgentKind } from '../shared/defaults'
-import type { AdoptExternalInput, AppInfo, AppSettings, ProviderInput, SkillInfo } from '../shared/types'
+import type {
+  AdoptExternalInput,
+  AppInfo,
+  AppSettings,
+  ProviderInput,
+  SkillCatalogEntry,
+  SkillDetail,
+  SkillInfo,
+  SpecFileInfo,
+  SpecFileReadResult,
+  SpecFileSaveResult
+} from '../shared/types'
 import { listAlerts, markAlertRead, markAllAlertsRead } from './db/alertRepo'
-import { getDailyTotals, dayKey } from './db/usageRepo'
+import { getDailyRange, getDailyTotals, dayKey } from './db/usageRepo'
+import { listRecentEvents } from './db/taskRepo'
 import { sendWebhook } from './alerts/webhook'
 import { redactSnapshot } from './config/providerStore'
 import { defaultVersionDeps } from './version/versionManager'
-import { scanSkillsForAgent } from './skills/skillScanner'
+import { readSkillDetail, scanSkillCatalog, scanSkillsForAgent } from './skills/skillScanner'
+import { listSpecFiles, readSpecFile, saveSpecFile } from './config/specFiles'
+import { deleteMcpServer, listMcpServers, saveMcpServer, toggleMcpServer } from './config/mcpConfig'
 import { ensureGlobalClaudeHooks } from './sessions/hooksSettings'
 import { isAdoptableAgent, isSafeSessionId } from './sessions/externalSessions'
 import {
@@ -196,6 +211,14 @@ export function registerIpc(ctx: AppContext): void {
       // 非法任务 ID 或路径越界：静默忽略，避免主进程崩溃
     }
   })
+  ipcMain.handle(IPC.tasksPopout, (_e, id: unknown) => {
+    if (!isSafeId(id)) return
+    try {
+      ctx.openPopout(id)
+    } catch (err) {
+      console.error('[popout] 打开独立窗口失败:', err)
+    }
+  })
 
   // ---- terminal（渲染层单向 send） ----
   ipcMain.on(IPC.terminalWrite, (_e, id: unknown, data: unknown) => {
@@ -210,6 +233,14 @@ export function registerIpc(ctx: AppContext): void {
 
   // ---- usage ----
   ipcMain.handle(IPC.dailyTotals, () => getDailyTotals(db, dayKey(Date.now())))
+  ipcMain.handle(IPC.usageDailyRange, (_e, days: unknown) => {
+    const n = typeof days === 'number' && Number.isFinite(days) ? days : 30
+    return getDailyRange(db, n, Date.now())
+  })
+  ipcMain.handle(IPC.eventsRecent, (_e, limit: unknown) => {
+    const n = typeof limit === 'number' && Number.isFinite(limit) ? limit : 40
+    return listRecentEvents(db, n)
+  })
 
   // ---- external session adoption ----
   ipcMain.handle(IPC.adoptList, () => taskService.listExternalSessions())
@@ -409,13 +440,96 @@ export function registerIpc(ctx: AppContext): void {
     }
   })
 
+  // ---- skills catalog / spec files / mcp ----
+  const safePathArg = (v: unknown, allowEmpty = false): string | null => {
+    if (typeof v !== 'string') return null
+    const t = v.trim()
+    if (!allowEmpty && !t) return null
+    if (t.length > 1024 || CONTROL_CHAR_RE.test(t)) return null
+    return t
+  }
+  ipcMain.handle(IPC.skillsCatalog, (_e, workdir: unknown): SkillCatalogEntry[] => {
+    const wd = safePathArg(workdir, true)
+    if (wd === null) return []
+    try {
+      return scanSkillCatalog({ workdir: wd, homeDir: ctx.paths.homeDir })
+    } catch {
+      return []
+    }
+  })
+  ipcMain.handle(IPC.skillsDetail, (_e, workdir: unknown, name: unknown): SkillDetail => {
+    const wd = safePathArg(workdir, true)
+    if (wd === null) return { ok: false, error: 'workdir 无效' }
+    if (typeof name !== 'string' || !name.trim() || name.length > 128) {
+      return { ok: false, error: '技能名称无效' }
+    }
+    try {
+      return readSkillDetail({ workdir: wd, name: name.trim(), homeDir: ctx.paths.homeDir })
+    } catch (err) {
+      return { ok: false, error: errMessage(err) }
+    }
+  })
+  ipcMain.handle(IPC.specFilesList, (_e, workspace: unknown): SpecFileInfo[] => {
+    if (workspace === undefined || workspace === null) {
+      return listSpecFiles({ workspace: '', homeDir: ctx.paths.homeDir })
+    }
+    const ws = safePathArg(workspace, true)
+    if (ws === null) return []
+    try {
+      return listSpecFiles({ workspace: ws, homeDir: ctx.paths.homeDir })
+    } catch {
+      return []
+    }
+  })
+  ipcMain.handle(IPC.specFilesRead, (_e, workspace: unknown, filePath: unknown): SpecFileReadResult => {
+    const ws = safePathArg(workspace, true)
+    if (ws === null) return { ok: false, error: 'workspace 无效' }
+    try {
+      return readSpecFile({ workspace: ws, homeDir: ctx.paths.homeDir }, filePath)
+    } catch (err) {
+      return { ok: false, error: errMessage(err) }
+    }
+  })
+  ipcMain.handle(
+    IPC.specFilesSave,
+    (_e, workspace: unknown, filePath: unknown, content: unknown): SpecFileSaveResult => {
+      const ws = safePathArg(workspace, true)
+      if (ws === null) return { ok: false, error: 'workspace 无效' }
+      try {
+        return saveSpecFile(
+          {
+            workspace: ws,
+            homeDir: ctx.paths.homeDir,
+            backupRoot: path.join(ctx.paths.appData, 'backups')
+          },
+          filePath,
+          content
+        )
+      } catch (err) {
+        return { ok: false, error: errMessage(err) }
+      }
+    }
+  )
+  ipcMain.handle(IPC.mcpList, () => listMcpServers({ db, homeDir: ctx.paths.homeDir }))
+  ipcMain.handle(IPC.mcpSave, (_e, input: unknown) =>
+    saveMcpServer({ db, homeDir: ctx.paths.homeDir }, input)
+  )
+  ipcMain.handle(IPC.mcpToggle, (_e, name: unknown, enabled: unknown) =>
+    toggleMcpServer({ db, homeDir: ctx.paths.homeDir }, name, enabled)
+  )
+  ipcMain.handle(IPC.mcpDelete, (_e, name: unknown) =>
+    deleteMcpServer({ db, homeDir: ctx.paths.homeDir }, name)
+  )
+
   // ---- app ----
   ipcMain.handle(IPC.appInfo, async (): Promise<AppInfo> => ({
     paths: ctx.paths,
     hookUrl: ctx.hookServer.url,
     hooksMode: taskService.getSettings().claudeHooksMode,
     registry: await getNpmRegistry(),
-    nodeAvailable: isNodeAvailable()
+    nodeAvailable: isNodeAvailable(),
+    version: app.getVersion(),
+    hostname: os.hostname()
   }))
   ipcMain.handle(IPC.pickDirectory, async () => {
     const w = ctx.getWindow()

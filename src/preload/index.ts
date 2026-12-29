@@ -12,13 +12,22 @@ import type {
   AppSettings,
   DailyTotals,
   ExternalSessionListResult,
+  McpListResult,
+  McpMutationResult,
+  McpServerInput,
   ModelPriceInput,
   ModelPriceRow,
   NewTaskInput,
   ProviderInfo,
   ProviderInput,
   ProviderSnapshot,
+  RecentEvent,
+  SkillCatalogEntry,
+  SkillDetail,
   SkillInfo,
+  SpecFileInfo,
+  SpecFileReadResult,
+  SpecFileSaveResult,
   Task,
   TaskView,
   VersionInfo,
@@ -55,6 +64,7 @@ const api = {
   reorderQueue: (ids: string[]): Promise<void> => invoke(IPC.tasksReorderQueue, ids),
   terminalHistory: (id: string): Promise<string> => invoke(IPC.tasksHistory, id),
   openLog: (id: string): Promise<void> => invoke(IPC.tasksOpenLog, id),
+  popoutTask: (id: string): Promise<void> => invoke(IPC.tasksPopout, id),
 
   // external session adoption
   listExternalSessions: (): Promise<ExternalSessionListResult> => invoke(IPC.adoptList),
@@ -66,6 +76,8 @@ const api = {
 
   // usage
   getDailyTotals: (): Promise<DailyTotals> => invoke(IPC.dailyTotals),
+  getDailyRange: (days = 30): Promise<DailyTotals[]> => invoke(IPC.usageDailyRange, days),
+  listRecentEvents: (limit = 40): Promise<RecentEvent[]> => invoke(IPC.eventsRecent, limit),
 
   // terminal
   writeTerminal: (id: string, data: string): void => ipcRenderer.send(IPC.terminalWrite, id, data),
@@ -115,6 +127,22 @@ const api = {
   // skills
   listSkills: (agent: AgentKind, workdir: string): Promise<SkillInfo[]> =>
     invoke(IPC.skillsList, agent, workdir),
+  getSkillCatalog: (workdir: string): Promise<SkillCatalogEntry[]> => invoke(IPC.skillsCatalog, workdir),
+  getSkillDetail: (workdir: string, name: string): Promise<SkillDetail> => invoke(IPC.skillsDetail, workdir, name),
+
+  // spec files
+  listSpecFiles: (workspace: string): Promise<SpecFileInfo[]> => invoke(IPC.specFilesList, workspace),
+  readSpecFile: (workspace: string, filePath: string): Promise<SpecFileReadResult> =>
+    invoke(IPC.specFilesRead, workspace, filePath),
+  saveSpecFile: (workspace: string, filePath: string, content: string): Promise<SpecFileSaveResult> =>
+    invoke(IPC.specFilesSave, workspace, filePath, content),
+
+  // mcp
+  listMcpServers: (): Promise<McpListResult> => invoke(IPC.mcpList),
+  saveMcpServer: (input: McpServerInput): Promise<McpMutationResult> => invoke(IPC.mcpSave, input),
+  toggleMcpServer: (name: string, enabled: boolean): Promise<McpMutationResult> =>
+    invoke(IPC.mcpToggle, name, enabled),
+  deleteMcpServer: (name: string): Promise<McpMutationResult> => invoke(IPC.mcpDelete, name),
 
   // app
   appInfo: (): Promise<AppInfo> => invoke(IPC.appInfo),
