@@ -13,11 +13,13 @@ const TYPE_LABELS: Record<AlertType, string> = {
 export const AlertCenter = memo(function AlertCenter({
   alerts,
   onClose,
-  onOpenTask
+  onOpenTask,
+  embedded = false
 }: {
   alerts: Alert[]
   onClose: () => void
   onOpenTask: (taskId: string) => void
+  embedded?: boolean
 }): JSX.Element {
   const [error, setError] = useState<string | null>(null)
   const [markingAll, setMarkingAll] = useState(false)
@@ -35,6 +37,7 @@ export const AlertCenter = memo(function AlertCenter({
   }, [])
 
   useEffect(() => {
+    if (embedded) return
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       if (isImeComposing({ isComposing: e.isComposing, keyCode: e.keyCode })) return
@@ -42,7 +45,7 @@ export const AlertCenter = memo(function AlertCenter({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  }, [embedded, onClose])
 
   const allRead = alerts.every((a) => a.read)
 
@@ -76,27 +79,26 @@ export const AlertCenter = memo(function AlertCenter({
     }
   }
 
-  return (
-    <div
-      className="overlay"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
-    >
-      <div className="modal" style={{ width: 720 }} onMouseDown={(e) => e.stopPropagation()}>
-        <div className="row" style={{ marginBottom: 8 }}>
-          <h2 style={{ margin: 0 }}>告警中心</h2>
-          <button
-            className="btn"
-            style={{ marginLeft: 'auto' }}
-            disabled={markingAll || allRead}
-            onClick={() => void markAllRead()}
-          >
-            {markingAll ? '处理中…' : '全部标为已读'}
-          </button>
-        </div>
-        {error && <div style={{ color: 'var(--danger-text)', fontSize: 12, marginBottom: 8 }}>{error}</div>}
-        {alerts.length === 0 && <div className="dim">暂无告警</div>}
+  const unreadCount = alerts.filter((a) => !a.read).length
+
+  const content = (
+    <>
+      <div className="row" style={{ marginBottom: 8 }}>
+        <h2 style={{ margin: 0 }}>告警中心</h2>
+        {embedded && <span className="dim">未读 {unreadCount} / 共 {alerts.length}</span>}
+        <button
+          className="btn"
+          style={{ marginLeft: 'auto' }}
+          disabled={markingAll || allRead}
+          onClick={() => void markAllRead()}
+        >
+          {markingAll ? '处理中…' : '全部标为已读'}
+        </button>
+      </div>
+      {embedded && <div className="page-hint">告警触发规则与通知渠道可在「设置 → 告警」中调整。</div>}
+      {error && <div style={{ color: 'var(--danger-text)', fontSize: 12, marginBottom: 8 }}>{error}</div>}
+      {alerts.length === 0 && <div className="dim">暂无告警</div>}
+      <div className={embedded ? 'alert-list-embedded' : ''}>
         {alerts.map((a) => (
           <div key={a.id} className={`alert-row ${a.read ? '' : 'unread'}`}>
             <span
@@ -112,25 +114,43 @@ export const AlertCenter = memo(function AlertCenter({
               </div>
               <div className="dim">{new Date(a.ts).toLocaleString()}</div>
             </div>
-            <button className="btn" onClick={() => onOpenTask(a.taskId)}>
+            {!a.read && <span className="unread-dot" title="未读" />}
+            <button className="btn sm" onClick={() => onOpenTask(a.taskId)}>
               查看
             </button>
             {!a.read && (
               <button
-                className="btn"
+                className="btn sm"
                 disabled={readingIds.has(a.id)}
                 onClick={() => void markRead(a.id)}
               >
-                已读
+                {readingIds.has(a.id) ? '处理中…' : '已读'}
               </button>
             )}
           </div>
         ))}
+      </div>
+      {!embedded && (
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 12 }}>
           <button className="btn" onClick={onClose}>
             关闭
           </button>
         </div>
+      )}
+    </>
+  )
+
+  if (embedded) return <div className="alert-embedded">{content}</div>
+
+  return (
+    <div
+      className="overlay"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div className="modal" style={{ width: 720 }} onMouseDown={(e) => e.stopPropagation()}>
+        {content}
       </div>
     </div>
   )

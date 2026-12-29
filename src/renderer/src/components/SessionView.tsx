@@ -143,7 +143,7 @@ export function SessionView({
     <div className="session">
       <div className="session-head">
         <button className="btn" onClick={onBack}>
-          ← 宫格
+          ← 返回
         </button>
         {editing ? (
           <input
@@ -175,6 +175,15 @@ export function SessionView({
           <span className="status-dot" style={{ background: meta.color }} />
           {meta.label}
         </span>
+        <button
+          className="btn"
+          title="在独立窗口中打开该会话"
+          onClick={() => {
+            void window.panel.popoutTask(task.id).catch((e) => setActionError(formatIpcError(e)))
+          }}
+        >
+          独立窗口
+        </button>
         {active && (
           <button
             className="btn danger"

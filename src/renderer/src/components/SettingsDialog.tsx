@@ -83,7 +83,9 @@ export const SettingsDialog = memo(function SettingsDialog({
   versions,
   appInfo,
   onClose,
-  onSaved
+  onSaved,
+  embedded = false,
+  initialTab
 }: {
   settings: AppSettings
   providers: ProviderSnapshot | null
@@ -91,8 +93,10 @@ export const SettingsDialog = memo(function SettingsDialog({
   appInfo: AppInfo | null
   onClose: () => void
   onSaved: (s: AppSettings) => void
+  embedded?: boolean
+  initialTab?: Tab
 }): JSX.Element {
-  const [tab, setTab] = useState<Tab>('alerts')
+  const [tab, setTab] = useState<Tab>(initialTab ?? 'alerts')
   const [draft, setDraft] = useState<AppSettings>(settings)
   const [numInput, setNumInput] = useState<NumInput>(() => ({
     waiting: String(settings.alertRules.waitingPermissionMinutes),
@@ -176,6 +180,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   }, [upgradeOutput, tab])
 
   useEffect(() => {
+    if (embedded) return
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.defaultPrevented) return
       if (e.key !== 'Escape') return
@@ -185,7 +190,7 @@ export const SettingsDialog = memo(function SettingsDialog({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [busyBlockClose, onClose])
+  }, [embedded, busyBlockClose, onClose])
 
   const setNumField = (key: NumField, value: number): void => {
     setDraft((d) => {
@@ -402,6 +407,20 @@ export const SettingsDialog = memo(function SettingsDialog({
     }
   }
 
+  const addWorkspace = async (): Promise<void> => {
+    try {
+      const dir = await window.panel.pickDirectory()
+      if (!dir) return
+      setDraft((d) => {
+        const list = d.workspaces ?? []
+        if (list.includes(dir)) return d
+        return { ...d, workspaces: [...list, dir] }
+      })
+    } catch (e) {
+      setSaveError(formatIpcError(e))
+    }
+  }
+
   const revealAppData = async (): Promise<void> => {
     if (!appInfo) return
     setRevealError(null)
@@ -412,15 +431,8 @@ export const SettingsDialog = memo(function SettingsDialog({
     }
   }
 
-  return (
-    <div
-      className="overlay"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busyBlockClose) onClose()
-      }}
-    >
-      <div className="modal" style={{ width: 760 }} onMouseDown={(e) => e.stopPropagation()}>
-        <h2>设置</h2>
+  const panel = (
+    <>
         <div className="tabs" role="tablist">
           {(
             [
@@ -893,20 +905,67 @@ export const SettingsDialog = memo(function SettingsDialog({
               </span>
               <span className="dim">{draftPalette.description}</span>
             </label>
+            <div className="section-title">工作区</div>
+            <div className="dim" style={{ fontSize: 12, marginBottom: 8 }}>
+              工作区显示在左侧导航，用作技能与规范文件页的当前工作目录。
+            </div>
+            {(draft.workspaces ?? []).length === 0 && (
+              <div className="dim" style={{ fontSize: 12, marginBottom: 8 }}>
+                暂无显式工作区（侧栏回退显示最近使用目录）。
+              </div>
+            )}
+            {(draft.workspaces ?? []).map((w) => (
+              <div key={w} className="provider-row workspace-row">
+                <span className="workspace-row-path" title={w}>
+                  {w}
+                </span>
+                <button
+                  type="button"
+                  className="btn sm danger"
+                  onClick={() =>
+                    setDraft((d) => ({ ...d, workspaces: (d.workspaces ?? []).filter((x) => x !== w) }))
+                  }
+                >
+                  移除
+                </button>
+              </div>
+            ))}
+            <button type="button" className="btn" onClick={() => void addWorkspace()}>
+              ＋ 添加工作区
+            </button>
           </div>
         )}
 
         {saveError && (
           <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 12 }}>{saveError}</div>
         )}
-        <div className="row" style={{ justifyContent: 'flex-end', marginTop: 14 }}>
-          <button className="btn" disabled={busyBlockClose} onClick={onClose}>
-            关闭
-          </button>
+        <div className="row settings-footer" style={{ justifyContent: 'flex-end', marginTop: 14 }}>
+          {!embedded && (
+            <button className="btn" disabled={busyBlockClose} onClick={onClose}>
+              关闭
+            </button>
+          )}
           <button className="btn primary" disabled={busyBlockClose} onClick={() => void save()}>
             {saving ? '保存中…' : '保存设置'}
           </button>
         </div>
+    </>
+  )
+
+  if (embedded) {
+    return <div className="settings-embedded">{panel}</div>
+  }
+
+  return (
+    <div
+      className="overlay"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busyBlockClose) onClose()
+      }}
+    >
+      <div className="modal" style={{ width: 760 }} onMouseDown={(e) => e.stopPropagation()}>
+        <h2>设置</h2>
+        {panel}
       </div>
     </div>
   )
