@@ -109,6 +109,8 @@ export function SpecFilesPage({ workspace }: Props): JSX.Element {
     const token = ++tokenRef.current
     setSelectedId(file.id)
     setMessage(null)
+    setContent('')
+    setOriginal('')
     await readIntoEditor(workspace, file, token)
   }
 

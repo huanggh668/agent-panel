@@ -290,6 +290,7 @@ describe('mcp config', () => {
         type: 'stdio',
         command: 'node',
         args: ['server.js', '--verbose'],
+        cwd: '',
         envText: `API_KEY=${PROVIDER_SECRET_MASK}\nMODE=`
       }
     )
@@ -297,6 +298,7 @@ describe('mcp config', () => {
     root = JSON.parse(fs.readFileSync(file, 'utf8'))
     expect(root.mcpServers['new-srv'].env).toEqual({ API_KEY: 'secret1', MODE: 'dev' })
     expect(root.mcpServers['new-srv'].args).toEqual(['server.js', '--verbose'])
+    expect(root.mcpServers['new-srv'].cwd).toBeUndefined()
 
     const http = saveMcpServer(
       { db, homeDir: home },
@@ -343,6 +345,20 @@ describe('mcp config', () => {
     expect(getSetting<Record<string, unknown>>(db, MCP_DISABLED_KEY, {})).toEqual({})
 
     toggleMcpServer({ db, homeDir: home }, 'b', false)
+    // 编辑停用中的服务应保持停用，不写回 ~/.claude.json
+    const editOff = saveMcpServer(
+      { db, homeDir: home },
+      { originalName: 'b', name: 'b', type: 'stdio', command: 'b2', args: ['x'] }
+    )
+    expect(editOff.ok).toBe(true)
+    root = JSON.parse(fs.readFileSync(file, 'utf8'))
+    expect(root.mcpServers.b).toBeUndefined()
+    const stash = getSetting<Record<string, { command?: string }>>(db, MCP_DISABLED_KEY, {})
+    expect(stash.b?.command).toBe('b2')
+    expect(listMcpServers({ db, homeDir: home }).servers.find((s) => s.name === 'b')).toMatchObject({
+      enabled: false,
+      command: 'b2'
+    })
     expect(deleteMcpServer({ db, homeDir: home }, 'a').ok).toBe(true)
     expect(deleteMcpServer({ db, homeDir: home }, 'b').ok).toBe(true)
     root = JSON.parse(fs.readFileSync(file, 'utf8'))

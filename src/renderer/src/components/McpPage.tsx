@@ -149,7 +149,7 @@ export function McpPage(): JSX.Element {
         .split(/\r?\n/)
         .map((x) => x.trim())
         .filter((x) => x.length > 0)
-      if (editor.cwd.trim()) base.cwd = editor.cwd.trim()
+      base.cwd = editor.cwd.trim()
     } else {
       base.url = editor.url.trim()
     }

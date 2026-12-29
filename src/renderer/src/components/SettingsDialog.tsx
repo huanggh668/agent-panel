@@ -126,6 +126,7 @@ export const SettingsDialog = memo(function SettingsDialog({
   const webhookSeqRef = useRef(0)
   const upgradeOutputRef = useRef<HTMLDivElement | null>(null)
   const themeTouchedRef = useRef(false)
+  const prevWorkspacesRef = useRef(settings.workspaces)
 
   const nodeUnavailable = appInfo !== null && !appInfo.nodeAvailable
   const providerList = providers?.providers ?? []
@@ -148,6 +149,15 @@ export const SettingsDialog = memo(function SettingsDialog({
 
   // 主题下拉跟随外部 settings 更新，避免旧 draft 覆盖 TopBar 刚保存但尚未回包的主题；
   // 用户主动选了不同主题时保持 draft，直到双方重新一致（如保存成功回写或手动选回）。
+  // 左侧导航增删工作区会独立保存 settings.workspaces；同步到草稿，避免保存设置时用旧列表覆盖
+  useEffect(() => {
+    const prev = prevWorkspacesRef.current
+    if (prev === settings.workspaces) return
+    prevWorkspacesRef.current = settings.workspaces
+    if (JSON.stringify(prev ?? []) === JSON.stringify(settings.workspaces ?? [])) return
+    setDraft((d) => ({ ...d, workspaces: [...(settings.workspaces ?? [])] }))
+  }, [settings.workspaces])
+
   useEffect(() => {
     if (draft.theme === settings.theme) {
       themeTouchedRef.current = false

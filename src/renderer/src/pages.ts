@@ -43,6 +43,7 @@ export const PAGE_ICONS: Record<PageId, string> = {
 
 export const CARD_PREFS_KEY = 'agent-panel:card-prefs'
 export const ACTIVE_WORKSPACE_KEY = 'agent-panel:active-workspace'
+export const CARD_DRAG_MIME = 'application/x-agent-panel-card'
 
 export function workspaceName(dir: string): string {
   const parts = dir.split(/[\\/]+/).filter(Boolean)

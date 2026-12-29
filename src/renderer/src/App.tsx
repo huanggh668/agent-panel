@@ -16,7 +16,7 @@ import { AdoptionDialog } from './components/AdoptionDialog'
 import { QueueDrawer } from './components/QueueDrawer'
 import { SettingsDialog } from './components/SettingsDialog'
 import { AlertCenter } from './components/AlertCenter'
-import { ACTIVE_WORKSPACE_KEY, PAGE_LABELS, PAGE_ORDER, workspaceName, type PageId } from './pages'
+import { ACTIVE_WORKSPACE_KEY, CARD_DRAG_MIME, PAGE_LABELS, PAGE_ORDER, workspaceName, type PageId } from './pages'
 import { formatIpcError, isImeComposing, playBeep } from './utils'
 import { applyTheme, ThemeContext } from './theme'
 
@@ -110,10 +110,14 @@ export default function App(): JSX.Element {
 
   const explicitWorkspaces = settings?.workspaces ?? []
   const workspaces = explicitWorkspaces.length > 0 ? explicitWorkspaces : (settings?.recentWorkdirs ?? [])
-  const effectiveWorkspace =
-    activeWorkspace && workspaces.includes(activeWorkspace) ? activeWorkspace : (workspaces[0] ?? '')
+  const effectiveWorkspace = settings
+    ? activeWorkspace && workspaces.includes(activeWorkspace)
+      ? activeWorkspace
+      : (workspaces[0] ?? '')
+    : activeWorkspace
 
   useEffect(() => {
+    if (!settings) return
     if (effectiveWorkspace !== activeWorkspace) setActiveWorkspace(effectiveWorkspace)
     try {
       if (effectiveWorkspace) localStorage.setItem(ACTIVE_WORKSPACE_KEY, effectiveWorkspace)
@@ -121,7 +125,7 @@ export default function App(): JSX.Element {
     } catch {
       // 存储不可用时仅本次会话生效
     }
-  }, [effectiveWorkspace, activeWorkspace])
+  }, [settings, effectiveWorkspace, activeWorkspace])
 
   const selectWorkspace = useCallback((dir: string) => {
     setActiveWorkspace(dir)
@@ -153,8 +157,8 @@ export default function App(): JSX.Element {
         selectWorkspace(dir)
         return
       }
-      selectWorkspace(dir)
       await saveWorkspaceList([...list, dir])
+      selectWorkspace(dir)
     } catch (err) {
       console.error('添加工作区失败', err)
     }
@@ -267,6 +271,7 @@ export default function App(): JSX.Element {
   }
   const handleDrop = (e: ReactDragEvent<HTMLDivElement>): void => {
     const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : []
+    if (types.includes(CARD_DRAG_MIME)) return
     if (types.includes('Files')) {
       e.preventDefault()
       dragDepthRef.current = 0
@@ -433,7 +438,7 @@ export default function App(): JSX.Element {
           </div>
         </div>
         <SettingsDialog
-          key="page-models"
+          key="page-settings"
           settings={settings}
           providers={providers}
           versions={versions}

@@ -240,15 +240,15 @@ export function saveMcpServer(opts: McpOptions, rawInput: unknown): McpMutationR
     const disabled = loadDisabled(opts.db)
 
     let existing: Record<string, unknown> | null = null
+    let wasDisabled = false
     if (originalName) {
-      const found = hasOwn(enabled, originalName)
-        ? enabled[originalName]
-        : hasOwn(disabled, originalName)
-          ? disabled[originalName]
-          : undefined
+      const inEnabled = hasOwn(enabled, originalName)
+      const inDisabled = hasOwn(disabled, originalName)
+      const found = inEnabled ? enabled[originalName] : inDisabled ? disabled[originalName] : undefined
       if (found === undefined) return { ok: false, error: `未找到 MCP 服务：${originalName}` }
       if (!isPlainObject(found)) return { ok: false, error: `MCP 服务配置格式无效：${originalName}` }
       existing = found
+      wasDisabled = !inEnabled && inDisabled
       if (name !== originalName && (hasOwn(enabled, name) || hasOwn(disabled, name))) {
         return { ok: false, error: `MCP 服务已存在：${name}` }
       }
@@ -330,6 +330,14 @@ export function saveMcpServer(opts: McpOptions, rawInput: unknown): McpMutationR
       delete next.cwd
     }
 
+    if (wasDisabled) {
+      // 编辑已停用服务时保持停用状态，只更新 DB 暂存，不改写 ~/.claude.json
+      const nextDisabled = cloneValue(disabled) as Record<string, Record<string, unknown>>
+      if (originalName) delete nextDisabled[originalName]
+      defineOwn(nextDisabled, name, next)
+      saveDisabled(opts.db, nextDisabled)
+      return { ok: true }
+    }
     const nextEnabled = cloneValue(enabled) as Record<string, unknown>
     if (originalName) delete nextEnabled[originalName]
     defineOwn(nextEnabled, name, next)

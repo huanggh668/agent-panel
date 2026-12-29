@@ -8,7 +8,7 @@ import {
   reconcileQueueOrder,
   totalTokens
 } from '../utils'
-import { CARD_PREFS_KEY, workspaceName } from '../pages'
+import { CARD_DRAG_MIME, CARD_PREFS_KEY, workspaceName } from '../pages'
 import { SessionCard } from './SessionCard'
 
 interface Props {
@@ -216,7 +216,8 @@ export function OverviewPage({
     dragIdRef.current = id
     e.dataTransfer.effectAllowed = 'move'
     try {
-      e.dataTransfer.setData('text/plain', id)
+      e.dataTransfer.setData(CARD_DRAG_MIME, id)
+      e.dataTransfer.setData('text/plain', '')
     } catch {
       // 某些平台在 dragstart 中禁止 setData，忽略
     }
@@ -224,12 +225,15 @@ export function OverviewPage({
   const onDragOver = (id: string) => (e: React.DragEvent<HTMLDivElement>): void => {
     if (!dragIdRef.current) return
     e.preventDefault()
+    e.stopPropagation()
     e.dataTransfer.dropEffect = 'move'
-    if (dragOverId !== id) setDragOverId(id)
+    if (id !== dragIdRef.current && dragOverId !== id) setDragOverId(id)
   }
   const onDrop = (targetId: string) => (e: React.DragEvent<HTMLDivElement>): void => {
     e.preventDefault()
-    const dragId = dragIdRef.current ?? e.dataTransfer.getData('text/plain')
+    e.stopPropagation()
+    const dragId =
+      dragIdRef.current || (e.dataTransfer.getData(CARD_DRAG_MIME) || '').trim() || null
     dragIdRef.current = null
     setDragOverId(null)
     if (!dragId || dragId === targetId) return
