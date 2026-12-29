@@ -1,6 +1,6 @@
 # Agent Panel
 
-Windows 桌面端的 Claude Code / Codex / OpenCode / Pi（omp）会话管理面板：内嵌真实终端（PTY + xterm.js），统一新建任务与排队、实时监控进度与 token、四渠道告警、面板内原生模型/Provider 配置与全局默认切换、模型价格编辑、外部终端会话接管、CLI 版本升级、7 套可切换主题，以及新建任务窗口的原生 skills 提示与自动补全。
+Windows 桌面端的 Claude Code / Codex / OpenCode / Pi（omp）会话管理面板：MyCode 风格控制台布局（左侧导航与工作区、顶部面包屑/主题/新建、总览统计与实时动态、底部本机悬浮栏），内嵌真实终端（PTY + xterm.js），统一新建任务与排队、实时监控进度与 token、四渠道告警、面板内原生模型/Provider 配置与全局默认切换、模型价格编辑、外部终端会话接管、会话/技能/规范文件/MCP 管理页、独立终端窗口、CLI 版本升级、7 套可切换主题，以及新建任务窗口的原生 skills 提示与自动补全。
 
 设计规格：`docs/superpowers/specs/2026-12-25-agent-panel-design.md`  
 实现计划：`docs/superpowers/plans/2026-12-25-agent-panel.md`
@@ -87,9 +87,23 @@ node scripts/gen-assets.mjs
   - 监控以接管时刻的转录文件末尾为基线，**不重放、不计入归档前历史用量/事件**，只统计接管后的新动作、todo、token 与费用；旧对话由 CLI 在恢复的会话中呈现。接管任务结束后仍可用「恢复」按钮继续续接。
 - **错误提示**：非标准目录/无法识别的会话文件、明显属于 OpenCode 存储路径、路径不存在、Provider 不属于该 Agent、复制失败等都会返回明确中文提示；复制失败会回滚已创建的任务。
 
+## 控制台布局与页面
+
+- **左侧导航**：品牌 `Agent Panel.`（副标题「Agent 智慧控制台」）、总览（运行中徽标）、会话、技能、规范文件、MCP、告警（未读徽标）、模型配置、设置；工作区列表显示目录末段、完整路径与该目录任务数，当前工作区琥珀高亮，`＋ 添加工作区` 调目录选择写入 `settings.workspaces`，可移除；无显式工作区时回退显示最近使用目录；底部显示版本号。
+- **顶部栏**：面包屑 `Agent Panel. / <页面>`（会话详情追加 `/ 会话`）、并发/排队状态按钮（打开队列抽屉）、主题选择、橙色 `＋ 新建` 分裂按钮（下拉含「接管外部会话」）。
+- **底部悬浮栏**：`本机 · <hostname>`、当前工作区、`＋ 新建`、`Alt ← → 切换工作区` 提示。
+- **快捷键**：`Ctrl+N` 新建任务，`Ctrl+1..8` 依次切换 总览/会话/技能/规范文件/MCP/告警/模型配置/设置，`Alt+←/→` 切换工作区（输入框中不拦截页面/工作区切换；`Esc` 沿用各弹窗）。
+- **总览**：今日 Token 用量（总量、今日任务数、输入/输出/缓存读取/缓存写入堆叠条与公式）与运行画像（今日已完成、运行中/等待确认、今日预估费用、缓存命中率、最近 30 天每日用量柱状图与日均）；状态筛选 chips（全部/运行中/等待确认/待命/已完成/异常/排队/已取消，含数量）；会话卡片网格（状态点、标题、状态胶囊、置顶星标、Agent 徽标、工作区、Provider/模型、只读终端预览、当前动作/错误、耗时、Token/费用、归档按钮）；卡片点击打开会话，拖拽调整顺序，置顶与顺序持久化到 `localStorage['agent-panel:card-prefs']`，新任务按时间倒序补入；已归档任务不在总览显示。右侧「实时动态 LIVE」合并最近任务事件与告警（倒序最近 20 条，每 3 秒刷新），以及快捷操作（新建任务/接管外部会话/打开队列/告警中心/模型配置/设置）。
+- **会话**：表格展示全部任务（含已归档），支持状态筛选与标题/目录/模型/Provider 搜索，操作包括打开、恢复（满足 `canResumeTask`）、弹出独立窗口、归档/取消归档、删除（二次确认）。
+- **技能**：聚合当前工作区四个 Agent 的同名技能（记录 agents 与各来源 agent/scope/filePath）；左侧搜索与列表，右侧显示描述、来源路径、SKILL.md 内容（读取上限 64 KiB），支持刷新与定位/打开所在目录。
+- **规范文件**：管理全局（`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`）、工作区根（`<workspace>/CLAUDE.md`、`AGENTS.md`）与两层内项目级（跳过隐藏目录、`node_modules`、符号链接，最多 100 条）规范文件；不存在也列出可在编辑器中新建；保存前校验允许清单（拒绝路径穿越/非规范文件名）；工作区/项目文件原子写，全局文件先备份到 `backups/` 再原子写；内容上限 256 KiB，UTF-8 无 BOM。
+- **MCP**：管理 Claude Code `~/.claude.json` 的 `mcpServers`（保留其它顶层键与服务）；支持新增/编辑（名称 `^[A-Za-z0-9._-]{1,64}$`，stdio 需 command，http/sse 需 http(s) URL）、启停（停用的服务移到面板数据库 settings `mcp_disabled_claude`，启用时取回）、删除。每次写入前备份为 `~/.claude.json.bak` 并原子替换；解析失败时拒绝写入；环境变量/请求头的值不回传渲染层，仅返回键名，编辑时留空或填 `••••••••` 保留原值，`清空已有` 可移除全部。
+- **告警 / 模型配置 / 设置**：原 `AlertCenter` 与 `SettingsDialog` 嵌入页面（模型配置默认打开 models 页签，设置默认打开 general 页签，仍可切换其它页签）；设置 general 页新增工作区添加/移除；告警规则与 Webhook 仍在设置 → 告警。
+- **会话详情与独立窗口**：点击卡片/表格行或告警「查看」进入 `SessionView`，`← 返回` 回到当前页面；会话页「独立窗口」/会话详情「独立窗口」调用 `tasks:popout` 创建独立 BrowserWindow（`?popout=<taskId>`，使用 `PopoutApp` 渲染标题栏、状态与可交互终端，关闭即销毁；主进程 `panel:event` 同时广播到主窗口与全部独立窗口）。
+
 ## 主题
 
-顶栏 `✦` 按钮或「设置 → 通用 → 主题」可在 7 套主题间切换：`dark`（默认）、`cyberpunk`、`aurora`、`sunset`、`matrix`、`midnight`、`light`。顶栏切换即时生效；设置页的主题下拉属于设置草稿，点击「保存」后生效（取消则丢弃）。主题选择持久化在设置中，切换时界面与终端（xterm 调色板）更新而无需重建会话；宫格卡片包含状态点/边框动效、provider/model 标签、终端预览、状态胶囊、todo 进度与用量胶囊，终端预览不进入 Tab 焦点序列。
+顶栏 `✦` 按钮或「设置 → 通用 → 主题」可在 7 套主题间切换：`dark`（默认，2026-12-29 改为石墨琥珀：石墨灰底 + 琥珀橙强调 + 绿色运行态）、`cyberpunk`、`aurora`、`sunset`、`matrix`、`midnight`、`light`。顶栏切换即时生效；设置页的主题下拉属于设置草稿，点击「保存」后生效（取消则丢弃）。主题选择持久化在设置中，切换时界面与终端（xterm 调色板）更新而无需重建会话；`styles.css :root` 与 `themes.ts` 的 `dark` 严格一致，由主题单测校验。
 
 ## Skills 自动补全
 
@@ -114,7 +128,9 @@ node scripts/gen-assets.mjs
 - 模型配置与价格：保存在面板数据库 `panel.db` 的 `providers` 与 `model_prices` 表
 - 外部会话接管：来源路径记录在 `tasks.adopted_from`；Codex/Pi 选面板 Provider 时在 `codex-homes/<taskId>/sessions/`、`omp-homes/<taskId>/sessions/` 保留会话副本（原外部文件不动）
 - Claude `--settings` 文件（flag 模式）：`%APPDATA%\agent-panel\claude-hooks\settings.json`
-- 写回备份：`%APPDATA%\agent-panel\backups\`（设为默认时的全局配置备份 `config-<时间戳>/`，以及 Claude 全局 hooks 设置备份）
+- 写回备份：`%APPDATA%\agent-panel\backups\`（设为默认时的全局配置备份 `config-<时间戳>/`、Claude 全局 hooks 设置备份、全局规范文件保存前备份）
+- MCP：Claude `~/.claude.json`（写入前备份 `~/.claude.json.bak`；停用服务暂存在 `panel.db` settings key `mcp_disabled_claude`）
+- 工作区与卡片偏好：`panel.db` settings key `app` 的 `workspaces`；前端 `localStorage` 的 `agent-panel:active-workspace`、`agent-panel:card-prefs`
 
 开发模式与安装版共用上述 `%APPDATA%\agent-panel` 数据目录（且单实例互斥，不能同时运行）；验收后切换运行方式会沿用同一份任务/设置数据。
 
